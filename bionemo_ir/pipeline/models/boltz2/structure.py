@@ -335,6 +335,12 @@ def _parse_ccd_ligand_residue(
     and computes RDKit bounds, chiral, stereo-bond, and flatness constraints
     over the same index map.
 
+    The result depends on the molecule passed in. OSS Boltz-1 calls
+    ``parse_ccd_residue`` on the kekulized, explicit-H ``ccd.pkl`` molecule.
+    OSS Boltz-2 calls it on the aromatic, H-free molecule from ``mol_dir``
+    (only canonical residues come from ``ccd.pkl``). Callers must pass the one
+    that matches the model; see ``Boltz2ContextGenerator``.
+
     The third return value is a dict of constraint lists with keys
     ``rdkit_bounds``, ``chiral_atoms``, ``stereo_bonds``, ``planar_bonds``,
     ``planar_ring_5``, ``planar_ring_6``.

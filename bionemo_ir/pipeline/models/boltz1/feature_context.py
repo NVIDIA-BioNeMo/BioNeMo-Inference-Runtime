@@ -34,7 +34,12 @@ class Boltz1ContextGenerator(Boltz2ContextGenerator):
     Identical to Boltz2: structure + CCD + tokenization + MSA.
     Boltz1 has no template/extra-mol features, but the same context dict works
     because the feature generators simply don't request those fields.
+
+    CCD ligands stay on ``ccd.pkl``: OSS Boltz-1 parses them from it, whereas
+    OSS Boltz-2 reads them from ``mol_dir``.
     """
+
+    _ligands_from_mol_dir = False
 
     def __init__(
         self,

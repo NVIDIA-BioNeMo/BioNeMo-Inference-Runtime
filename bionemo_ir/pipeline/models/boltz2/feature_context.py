@@ -30,6 +30,7 @@ Builds the per-row context for the downstream feature pipeline:
 from __future__ import annotations
 
 import pickle
+from collections import ChainMap
 from pathlib import Path
 from typing import Any
 
@@ -70,7 +71,15 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
     CCD and molecules are loaded lazily on first call and cached for reuse.
     SMILES-derived ligand molecules are generated per-call (they are
     request-dependent) and merged into the returned molecules map.
+
+    CCD-coded ligands are parsed from ``mol_dir`` (aromatic bonds, no explicit
+    hydrogens), as OSS Boltz-2 does. ``ccd.pkl`` holds kekulized molecules with
+    explicit hydrogens and is used only for canonical residues and for any
+    ligand code absent from ``mol_dir``. Boltz-1 keeps ``ccd.pkl`` for ligands,
+    as OSS Boltz-1 does (``_ligands_from_mol_dir = False``).
     """
+
+    _ligands_from_mol_dir: bool = True
 
     def __init__(
         self,
@@ -108,6 +117,17 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
             self._ccd = _load_ccd(self._ccd_path)
         return self._ccd
 
+    def _load_ccd_ligands(self, parsed: InputParsed) -> dict[str, Any]:
+        """Load the ``ccd_ligand`` components of ``parsed`` from ``mol_dir``; absent codes are skipped."""
+        codes = {
+            code
+            for poly in parsed.get("polymers") or []
+            if (poly.get("polymer_type") or "").lower() == "ccd_ligand"
+            for code in str(poly.get("sequence") or "").split("_")
+            if code
+        }
+        return _load_molecules(self._mol_dir, sorted(codes))
+
     def _get_molecules(self, names: set[str]) -> dict[str, bytes]:
         """Return binary-serialized molecules, loading only uncached ones from mol_dir."""
         missing = names - self._molecules_cache.keys()
@@ -131,6 +151,8 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
             raise ValueError("mol_dir must be set and exist")
 
         ccd = self._get_ccd()
+        if self._ligands_from_mol_dir:
+            ccd = ChainMap(self._load_ccd_ligands(parsed), ccd)
         structure, extra_mols, constraints = build_structure_from_input(parsed, ccd)
         tokens, token_bonds = tokenize_structure(structure)
 

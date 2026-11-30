@@ -20,7 +20,7 @@ API, refer to [Python API](ref/api.md).
   - H200, H100, A100, L40S, GB200, and GB300 are release-qualified with measured
     speed, peak memory, and accuracy in the [benchmarks][benchmarks].
 
-- **Driver**: minimum version [580][driver-580].
+- **Driver**: minimum version [580][driver-580] (R615 on Vera Rubin).
   - The NVIDIA Container Toolkit (below) reads the CUDA version requirement off
     the image label and enforces it at `docker run`.
 
@@ -105,7 +105,7 @@ It installs the `dev` dependency group by default. Put the CUDA toolkit's
 wheel's version tag; it does not replace the CUDA compiler:
 
 ```bash
-CUDA_TAG=cu132 uv sync --locked
+CUDA_TAG=cu134 uv sync --locked
 ```
 
 ### Development container
@@ -250,10 +250,10 @@ extension enabled:
 
 ```bash
 # Configured host.
-CUDA_TAG=cu132 uv sync --locked
+CUDA_TAG=cu134 uv sync --locked
 
 # Development container.
-CUDA_TAG=cu132 uv pip install --no-deps -e .
+CUDA_TAG=cu134 uv pip install --no-deps -e .
 ```
 
 On a configured host, uv tracks `setup.py`, the CMake and C++ sources,
@@ -277,11 +277,11 @@ uv lock
 uv sync --locked
 ```
 
-The lock covers Python 3.12 on Linux x86_64 and aarch64. Resolution fails when a
-wheel-only dependency does not support either architecture. Upgrade
-deliberately with `uv lock --upgrade`, inspect the lock diff, then run the same
-locked sync and test gates; routine `uv lock` preserves versions already
-selected.
+The lock covers Python 3.12, 3.13, and 3.14 on Linux x86_64 and aarch64.
+Resolution fails when a wheel-only dependency does not support any of those
+targets. Upgrade deliberately with `uv lock --upgrade`, inspect the lock diff,
+then run the same locked sync and test gates; routine `uv lock` preserves
+versions already selected.
 
 ## Run
 

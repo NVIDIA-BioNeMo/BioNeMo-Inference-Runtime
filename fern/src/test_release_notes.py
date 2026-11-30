@@ -55,8 +55,14 @@ def _repo(path: Path) -> Path:
     return path
 
 
-def _commit(repo: Path, message: str) -> str:
-    _git(repo, "commit", "-q", "--allow-empty", "-m", message)
+def _commit(repo: Path, message: str, file_content: tuple[str, str] | None = None) -> str:
+    if file_content is not None:
+        name, content = file_content
+        (repo / name).write_text(content, encoding="utf-8")
+        _git(repo, "add", name)
+        _git(repo, "commit", "-q", "-m", message)
+    else:
+        _git(repo, "commit", "-q", "--allow-empty", "-m", message)
     return _git(repo, "rev-parse", "HEAD")
 
 
@@ -211,6 +217,55 @@ def test_pinned_public_tag_keeps_target_and_citation_checks(tmp_path: Path, monk
     assert verify_public_commits(repo, {}) == [
         f"GitHub tag v0.2.1 points at {public_first}; the mirror of release/0.2.1 is {public_later}"
     ]
+
+
+def test_cherry_picked_release_branch_commit_passes_without_exception(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    base = _commit(repo, "base", ("notes.txt", "base\n"))
+    _git(repo, "branch", "release-0.2.2")
+    unrelated = _commit(repo, "unrelated on main", ("other.txt", "other\n"))
+    docs_on_main = _commit(repo, "docs: add 0.2.2 changelog", ("changelog.txt", "## 0.2.2\n"))
+    public_base, public_unrelated, public_docs = _mirror(repo, [base, unrelated, docs_on_main])
+
+    _git(repo, "checkout", "-q", "release-0.2.2")
+    _git(repo, "cherry-pick", docs_on_main)
+    _git(repo, "tag", "release/0.2.2")
+
+    # Tagging GitHub at the mirrored cherry-picked commit or at the branch-cut mirror both pass.
+    _git(repo, "update-ref", f"{PUBLIC_TAGS}/v0.2.2", public_docs)
+    assert verify_public_commits(repo, {"0.2.2": release_notes.Note("0.2.2", "", (public_docs,))}) == []
+
+    _git(repo, "update-ref", f"{PUBLIC_TAGS}/v0.2.2", public_base)
+    assert verify_public_commits(repo, {}) == []
+
+    # An unrelated intermediate commit on main is still rejected.
+    _git(repo, "update-ref", f"{PUBLIC_TAGS}/v0.2.2", public_unrelated)
+    assert verify_public_commits(repo, {}) == [
+        f"GitHub tag v0.2.2 points at {public_unrelated}; the mirror of release/0.2.2 is {public_base}"
+    ]
+    assert verify_public_commits(repo, {"0.2.2": release_notes.Note("0.2.2", "", (public_unrelated,))}) == [
+        f"0.2.2: {public_unrelated} mirrors {unrelated}, which is not in release/0.2.2",
+        f"GitHub tag v0.2.2 points at {public_unrelated}; the mirror of release/0.2.2 is {public_base}",
+    ]
+
+
+def test_cherry_pick_trailer_handles_conflict_resolved_release_commit(tmp_path: Path) -> None:
+    repo = _repo(tmp_path / "repo")
+    base = _commit(repo, "base", ("notes.txt", "v1\n"))
+    _git(repo, "branch", "release-0.3.0")
+    main_commit = _commit(repo, "docs: prepare 0.3.0", ("notes.txt", "v1\n0.3.0-main\n"))
+    _, public_main_commit = _mirror(repo, [base, main_commit])
+
+    _git(repo, "checkout", "-q", "release-0.3.0")
+    _commit(
+        repo,
+        f"docs: prepare 0.3.0\n\n(cherry picked from commit {main_commit})",
+        ("notes.txt", "v1\n0.3.0-release-resolved\n"),
+    )
+    _git(repo, "tag", "release/0.3.0")
+    _git(repo, "update-ref", f"{PUBLIC_TAGS}/v0.3.0", public_main_commit)
+
+    assert verify_public_commits(repo, {"0.3.0": release_notes.Note("0.3.0", "", (public_main_commit,))}) == []
 
 
 def test_preview_site_puts_working_tree_first(tmp_path: Path) -> None:

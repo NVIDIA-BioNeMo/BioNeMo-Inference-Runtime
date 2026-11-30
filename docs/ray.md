@@ -22,9 +22,10 @@ structure prediction across several GPUs.
 
 ## Before You Begin
 
-Complete the [installation][installation] on a system with at least one
-supported GPU. Run the serial [Quickstart][quickstart] first to verify the
-wheel, checkpoint, and metadata.
+Complete the [installation][installation] with the `all` extra
+(`pip install "bionemo-ir[all]"`) on a system with at least one supported GPU.
+Run the serial [Quickstart][quickstart] first to verify the wheel, checkpoint,
+and metadata.
 
 [installation]: install.md
 [quickstart]: quickstart.md

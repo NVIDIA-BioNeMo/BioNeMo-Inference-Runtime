@@ -19,9 +19,10 @@ explain its inputs, configuration, and output.
 
 ## Before You Begin
 
-Complete the [installation][installation], including its system requirements. If
-you do not have a repository checkout, create `quickstart.py` and add the
-following code blocks in order.
+Complete the [installation][installation] with the `all` extra
+(`pip install "bionemo-ir[all]"`), including its system requirements. If you do
+not have a repository checkout, create `quickstart.py` and add the following
+code blocks in order.
 
 [installation]: install.md
 

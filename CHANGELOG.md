@@ -11,39 +11,86 @@ candidates are not listed.
 
 ## 0.3.0
 
-### Breaking Changes
-
-- **Model-only base install.** `pip install bionemo-ir` now installs the
-  models only. The data pipelines (input parsing, featurization, Ray
-  serving, and CIF output) need `pip install "bionemo-ir[all]"`, which
-  installs the same packages as a plain install did before.
-  `bionemo-ir[core]` names the model-only install. Without the extra, a
-  pipeline import fails with an error that names the command. Images and
-  scripts that run the data pipelines must change their install command to
-  `bionemo-ir[all]`.
-
 ### Compatibility
 
-- **Dependencies.** The `all` extra now requires opentelemetry-proto
-  1.45.2 or newer to include security fixes.
+- **Vera Rubin support.** BioIR now runs on NVIDIA Vera Rubin GPUs with
+  precompiled GPU binaries shipped in the wheel across attention, triangle
+  multiplication, outer-product mean, pair-weighted averaging, adaptive
+  normalization, and transition layers. Vera Rubin hosts require the R615
+  driver.
+- **Dependencies.** BioIR now requires PyTorch 2.13, setuptools 84.1.0, and
+  higher minimum versions for transitive runtime packages—including
+  `opentelemetry-proto` 1.45.2 in the `all` extra, Pillow, msgpack, filelock,
+  virtualenv, pyasn1, and Pydantic—to include known security fixes. Relaxed
+  upper bounds now allow `biotite` 2.x and `cuEquivariance` 0.14.0, and the
+  unused `datasets` dependency is removed.
+
+### Breaking Changes
+
+- **Model-only base install.** `pip install bionemo-ir` now installs only the
+  models. Running the data pipelines (input parsing, featurization, Ray
+  serving, and CIF output) requires `pip install "bionemo-ir[all]"`, which
+  installs the same packages a plain install previously pulled.
+  `bionemo-ir[core]` names the model-only install explicitly. Without the
+  `all` extra, importing a pipeline module fails with an error naming the
+  install command, so images and scripts that run data pipelines must switch
+  to `bionemo-ir[all]`.
+- **Prediction reuse by default.** `frame_reuse_period` now defaults to
+  `"auto"` on Protenix and OpenFold3. At 100, 150, 200, and 400 sampling
+  steps, both models reuse predictions with period 4 in the churn-free tail
+  and run exact at all other step counts. Because default outputs at those
+  step counts change, set `frame_reuse_period = 0` to restore the exact
+  sampler bit for bit.
+
+### Performance
+
+- **Vera Rubin acceleration.** Folding and design models run fused GPU paths
+  tuned for Vera Rubin across triangle attention, pair-biased attention,
+  windowed atom attention, attention epilogues, triangle multiplication,
+  dual-product paths, outer-product mean, gated sigmoid, adaptive
+  normalization, transition MLPs, LayerNorm-fused transitions, and
+  conditioned transition MLPs.
+- **Boltz-2 prediction reuse.** Boltz-2 supports opt-in prediction reuse
+  through `atom_diffusion.frame_reuse_period = "auto"` (default `0`, exact)
+  at 200 and 400 sampling steps without steering.
+- **Blackwell transitions.** LayerNorm-fused transitions run faster on B200,
+  B300, and Vera Rubin across the RFProteína pair track and SwiGLU
+  transitions.
+- **Protenix compact confidence.** In pipeline compact mode, Protenix skips
+  unused distogram, PDE, resolved heads, and chain summaries while keeping
+  pLDDT, PAE, global pTM/ipTM, clash scoring, and sample ranking unchanged.
+- **Lazy model imports.** Importing a model package or building a pipeline
+  loads only the requested model's modules rather than eagerly importing
+  every model family.
 
 ### Fixed Issues
 
-- **RFProteína checkpoint loading.** `load_local_weights("rfproteina")`
-  no longer unpickles the checkpoint with the default pickle module. It
-  reads the tensors through the same restricted unpickler as
-  `RFProteina`, which resolves only the tensor-rebuilding globals and
-  stubs every other one, so a crafted checkpoint cannot run code when it
-  is loaded. This is not PyTorch's `weights_only` mode: the loader still
-  passes `weights_only=False` together with that restricted pickle
-  module.
+- **Boltz-2 CCD ligand chemistry.** Boltz-2 now loads `ccd_ligand` components
+  from `mol_dir` instead of `ccd.pkl`, matching upstream Boltz-2's aromatic
+  bonds and implicit hydrogens. Canonical residues and any ligand code absent
+  from `mol_dir` still come from `ccd.pkl`, while Boltz-1 keeps reading
+  ligands from `ccd.pkl` to match upstream Boltz-1.
+- **Pair mutation in Boltz MSA.** `MSALayer` no longer mutates its input pair
+  tensor `z` in place before the outer residual sum reads it, preventing
+  double accumulation of the first outer-product mean update in Boltz-1 and
+  Boltz-2.
+- **Boltz single-window inputs.** `AtomEmbedding` now preserves the window
+  axis when an input has 32 or fewer atoms (`K = 1`), fixing a rank-mismatch
+  failure during structure prediction in Boltz-1 and Boltz-2.
+- **RFProteína checkpoint loading.** `load_local_weights("rfproteina")` no
+  longer unpickles the checkpoint with the default pickle module. It reads
+  the tensors through the same restricted unpickler as `RFProteina`, which
+  resolves only tensor-rebuilding globals and stubs all others so a crafted
+  checkpoint cannot execute arbitrary code. This is not PyTorch's
+  `weights_only` mode: the loader still passes `weights_only=False` alongside
+  that restricted unpickler.
+- **NGC CLI bootstrap.** `scripts/fetch_weights.sh` selects the pinned NGC CLI
+  package for the host's operating system and CPU architecture (Linux
+  x86_64/aarch64 and macOS) rather than assuming Linux x86_64.
 
 ## 0.2.2
 
 ### Compatibility
-
-- **Dependencies.** PyTorch 2.13 and setuptools 84.1.0 are now the minimum
-  versions required to include security fixes.
 
 - **RFProteína backends.** Select the execution backend with
   `inference_backend`: `eager`, `compile`, or `bioir`. `compile` remains

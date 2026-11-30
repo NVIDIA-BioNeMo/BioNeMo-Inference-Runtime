@@ -64,11 +64,11 @@ headers as well — [`docs/dev.md`][dev-prerequisites].
 
 ### Supported GPUs
 
-BioIR runs on the Ampere, Ada Lovelace, Hopper, and Blackwell GPUs listed in the
-[support matrix](docs/ref/support-matrix.md#gpus). The doc also shows which
-fused kernels apply to each architecture. [Benchmarks](docs/ref/benchmark.md)
-page shows detailed speedup, memory, and accuracy for these GPUs: H200, H100,
-A100, L40S, GB200, and GB300.
+BioIR runs on the Ampere, Ada Lovelace, Hopper, Blackwell, and Vera Rubin GPUs
+listed in the [support matrix](docs/ref/support-matrix.md#gpus). That page also
+shows which fused kernels apply to each architecture. The
+[Benchmarks](docs/ref/benchmark.md) page reports measured speedup, peak memory,
+and accuracy for H200, H100, A100, L40S, GB200, and GB300.
 
 ### Install
 
@@ -155,6 +155,10 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
   visible GPUs
 - [Accelerate a custom model](docs/advanced/accelerate-custom-model.md) — swap
   BioIR modules into your own PyTorch model
+- [Port a model to BioIR](docs/advanced/port-model.md) — implement an upstream
+  model natively with BioIR components
+- [Design proteins with RFProteína](docs/advanced/design-with-rfproteina.md) —
+  API and usage for the RFProteína numerical engine
 - [Port a data pipeline](docs/advanced/port-data-pipeline.md) — run a new model
   family through `build_processor`
 - [Validate a ported pipeline](docs/advanced/validate-data-pipeline.md) —
@@ -164,16 +168,23 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
   inputs/outputs
 - [Architecture](docs/ref/architecture.md) — five-stage pipeline and runtime
   design
+- [Sampling architecture](docs/ref/sampling.md) — EDM, frame-aware reuse, and
+  flow-matching samplers
+- [RFProteína architecture](docs/ref/rfproteina.md) — product-space design
+  model and kernel coverage
 - [Config architecture](docs/ref/config.md) — model `BaseConfig` tree and
   pipeline stage configs
 - [Support matrix](docs/ref/support-matrix.md) — models, GPUs, and fused kernels
 - [Token padding](docs/ref/token-padding.md) — what BioIR pads to a multiple
   of 8 tokens, and why it runs faster
+- [Custom structure oracles](docs/ref/oracles.md) — provider contract for
+  user-supplied structure oracles
 - [Benchmarks](docs/ref/benchmark.md) — measured speedup and memory against OSS
   PyTorch
 - [Model weights](docs/ref/model-weights.md) — checkpoint resolution and staging
 - [Docker images](docs/ref/docker-images.md) — development and runtime images
 - [Coding guidelines](docs/coding.md) — style, naming, and tooling
+- [Changelog](CHANGELOG.md) — release notes for each final version
 - [Folding example](examples/folding/README.md) — runnable `build_processor`
   demo
 
@@ -202,7 +213,6 @@ every listed template.
   samples, and per-model recycling.
 - Score written structures with OpenStructure lDDT and DockQ. Speedup is
   `OSS forward / BioIR forward`; above 1 favors BioIR.
-- Future work will add additional Blackwell-optimized kernels.
 
 ### Results
 
@@ -277,7 +287,7 @@ this software and the retrieved materials at your own risk.
 
 [gemmi-source]: https://github.com/project-gemmi/gemmi/tree/v0.7.5
 [cuda-badge]:
-https://img.shields.io/badge/CUDA-13.2-76B900.svg?style=flat&logo=nvidia&logoColor=white
+https://img.shields.io/badge/CUDA-13.4-76B900.svg?style=flat&logo=nvidia&logoColor=white
 [cuda-downloads]: https://developer.nvidia.com/cuda-downloads
 [docs-badge]:
   https://img.shields.io/badge/docs-latest-brightgreen.svg?style=flat
@@ -289,6 +299,6 @@ https://img.shields.io/badge/CUDA-13.2-76B900.svg?style=flat&logo=nvidia&logoCol
 [pypi-badge]: https://img.shields.io/pypi/v/bionemo-ir.svg?style=flat&label=PyPI
 [pytorch]: https://pytorch.org/
 [torch-badge]:
-https://img.shields.io/badge/PyTorch-%3E%3D2.11-EE4C2C.svg?style=flat&logo=pytorch&logoColor=white
+https://img.shields.io/badge/PyTorch-%3E%3D2.13-EE4C2C.svg?style=flat&logo=pytorch&logoColor=white
 [third-party-licenses]: LICENSES
 [third-party-notices]: THIRD_PARTY_NOTICES.md

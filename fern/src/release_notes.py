@@ -50,14 +50,12 @@ PUBLIC_REPOSITORY = "https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime
 PUBLIC_REMOTE_PREFIX = "refs/remotes/public-github"
 PUBLIC_MAIN = f"{PUBLIC_REMOTE_PREFIX}/main"
 PUBLIC_TAGS = f"{PUBLIC_REMOTE_PREFIX}/tags"
-# GitHub tags whose published targets differ from the internal ancestry map.
+# GitHub tags whose published targets differ from the internal history map.
 # v0.1.0 points at a standalone snapshot commit outside public main.
-# v0.2.1 and v0.2.2 point at the main commits cherry-picked onto their release branches.
 PUBLIC_TAG_EXCEPTIONS = {
     "0.1.0": "a768bda05e51855b70193e70310ad80a312e942c",
-    "0.2.1": "dc63a0990eefdf10f779d51b034c3ba6473bd6fd",
-    "0.2.2": "a7ab1d6455c2776a6f0f790da798555ac5d80bdb",
 }
+CHERRY_PICK_ORIGIN = re.compile(r"\(cherry picked from commit (?P<sha>[0-9a-f]{40})\)")
 CHANGELOG_HEADER = (
     "---\n"
     "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
@@ -261,15 +259,82 @@ def _ancestors(repo: Path, tag: str) -> set[str]:
     return set(_git(repo, "rev-list", tag).stdout.split())
 
 
-def public_release_commit(repo: Path, tag: str, contained: set[str] | None = None) -> str | None:
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    """Return whether ancestor is reachable from descendant."""
+    return _git(repo, "merge-base", "--is-ancestor", ancestor, descendant, check=False).returncode == 0
+
+
+def _patch_ids(repo: Path, commits: list[str]) -> dict[str, str]:
+    """Return {commit SHA: stable patch-id} for non-empty local commits."""
+    present = [
+        sha
+        for sha in dict.fromkeys(commits)
+        if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode == 0
+    ]
+    if not present:
+        return {}
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff-tree", "--stdin", "-p", "--root", "--format=commit %H"],
+        input="\n".join(present) + "\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    if not diff:
+        return {}
+    output = subprocess.run(
+        ["git", "-C", str(repo), "patch-id", "--stable"],
+        input=diff,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    ids: dict[str, str] = {}
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            ids[parts[1]] = parts[0]
+    return ids
+
+
+def _release_branch_cherry_picks(repo: Path, tag: str, base_origin: str | None) -> tuple[set[str], set[str]]:
+    """Return (cherry-pick trailer SHAs, stable patch-ids) for commits on a release branch."""
+    if base_origin is None:
+        return set(), set()
+    branch_commits = _git(repo, "rev-list", "--no-merges", f"{base_origin}..{tag}").stdout.split()
+    if not branch_commits:
+        return set(), set()
+    messages = _git(repo, "log", "--no-merges", "--format=%B", f"{base_origin}..{tag}").stdout
+    cherry_origins = {match.group("sha") for match in CHERRY_PICK_ORIGIN.finditer(messages)}
+    branch_patch_ids = set(_patch_ids(repo, branch_commits).values())
+    return cherry_origins, branch_patch_ids
+
+
+def _matches_cherry_pick(repo: Path, origin: str, cherry_origins: set[str], branch_patch_ids: set[str]) -> bool:
+    """Return whether an internal commit was cherry-picked onto the release branch."""
+    if origin in cherry_origins:
+        return True
+    if not branch_patch_ids:
+        return False
+    patch_id = _patch_ids(repo, [origin]).get(origin)
+    return patch_id is not None and patch_id in branch_patch_ids
+
+
+def public_release_commit(
+    repo: Path,
+    tag: str,
+    contained: set[str] | None = None,
+    origins: list[tuple[str, str]] | None = None,
+) -> str | None:
     """Return the newest public main commit whose source shipped in an internal tag.
 
-    That commit is what a GitHub release tag must point at. Commits made on an
+    That commit is the safest GitHub release tag target. Commits made on an
     internal release branch are not mirrored, so the public commit can trail
     the internal tag.
     """
     contained = _ancestors(repo, tag) if contained is None else contained
-    return next((sha for sha, origin in _origins(repo, PUBLIC_MAIN) if origin in contained), None)
+    origins = _origins(repo, PUBLIC_MAIN) if origins is None else origins
+    return next((sha for sha, origin in origins if origin in contained), None)
 
 
 def verify_public_commits(repo: Path, notes: dict[str, Note]) -> list[str]:
@@ -279,9 +344,24 @@ def verify_public_commits(repo: Path, notes: dict[str, Note]) -> list[str]:
     public_refs = _git(repo, "for-each-ref", "--format=%(refname)", PUBLIC_REMOTE_PREFIX).stdout.split()
     if PUBLIC_MAIN not in public_refs:
         return [f"public history is not fetched; expected {PUBLIC_MAIN}"]
+    origins = _origins(repo, PUBLIC_MAIN)
     for index, (version, tag) in enumerate(releases):
         contained = _ancestors(repo, tag)
         previous = _ancestors(repo, releases[index + 1][1]) if index + 1 < len(releases) else set()
+        base = next(((sha, origin) for sha, origin in origins if origin in contained), None)
+        base_sha, base_origin = base if base is not None else (None, None)
+        cherry_picks: tuple[set[str], set[str]] | None = None
+
+        def is_cherry_picked(
+            origin: str,
+            release_tag: str = tag,
+            release_base: str | None = base_origin,
+        ) -> bool:
+            nonlocal cherry_picks
+            if cherry_picks is None:
+                cherry_picks = _release_branch_cherry_picks(repo, release_tag, release_base)
+            return _matches_cherry_pick(repo, origin, *cherry_picks)
+
         for sha in notes[version].commits if version in notes else ():
             if not _git(repo, "for-each-ref", "--contains", sha, PUBLIC_REMOTE_PREFIX, check=False).stdout.strip():
                 errors.append(f"{version}: {sha} is not in public GitHub history")
@@ -290,17 +370,31 @@ def verify_public_commits(repo: Path, notes: dict[str, Note]) -> list[str]:
             if origin is None:
                 if PUBLIC_TAG_EXCEPTIONS.get(version) != sha:
                     errors.append(f"{version}: {sha} has no GitOrigin-RevId trailer")
-            elif origin not in contained:
-                errors.append(f"{version}: {sha} mirrors {origin}, which is not in {tag}")
             elif origin in previous:
                 errors.append(f"{version}: {sha} mirrors {origin}, which already shipped in {releases[index + 1][1]}")
+            elif origin not in contained and not is_cherry_picked(origin):
+                errors.append(f"{version}: {sha} mirrors {origin}, which is not in {tag}")
         public_tag = f"{PUBLIC_TAGS}/v{version}"
         if public_tag not in public_refs:
             continue
         actual = _git(repo, "rev-parse", f"{public_tag}^{{commit}}").stdout.strip()
-        expected = PUBLIC_TAG_EXCEPTIONS.get(version) or public_release_commit(repo, tag, contained)
-        if actual != expected:
-            errors.append(f"GitHub tag v{version} points at {actual}; the mirror of {tag} is {expected}")
+        if version in PUBLIC_TAG_EXCEPTIONS:
+            expected = PUBLIC_TAG_EXCEPTIONS[version]
+            if actual != expected:
+                errors.append(f"GitHub tag v{version} points at {actual}; the mirror of {tag} is {expected}")
+            continue
+        if actual == base_sha:
+            continue
+        actual_origin = _origin(repo, actual)
+        if (
+            base_sha is not None
+            and actual_origin is not None
+            and _is_ancestor(repo, base_sha, actual)
+            and _is_ancestor(repo, actual, PUBLIC_MAIN)
+            and is_cherry_picked(actual_origin)
+        ):
+            continue
+        errors.append(f"GitHub tag v{version} points at {actual}; the mirror of {tag} is {base_sha}")
     return errors
 
 

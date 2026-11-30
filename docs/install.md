@@ -20,7 +20,7 @@ The release wheel has the following software and hardware requirements:
   or RHEL 8.
 - **CPU architecture:** x86_64 (amd64) or aarch64 (arm64).
 - **GPU:** An NVIDIA GPU listed in the [support matrix][support-matrix].
-- **NVIDIA Driver:** [580][driver-580] or higher.
+- **NVIDIA Driver:** [580][driver-580] or higher (R615 on Vera Rubin).
 - **Python:** CPython 3.12, 3.13, or 3.14. Release wheels use `cp312-abi3`.
 - **Build tools:** A C/C++ compiler and the active Python's development headers.
   See [Install Build Tools][build-tools].
@@ -45,15 +45,16 @@ speed, peak memory, and accuracy in the [benchmarks][benchmarks].
 [benchmarks]: ref/benchmark.md
 
 BioIR also runs on other NVIDIA GPUs, including Ampere, Ada Lovelace, Hopper,
-and Blackwell. The [support matrix][support-matrix] distinguishes backend
-compatibility from release qualification and lists the optimized kernels for
-each architecture.
+Blackwell, and Vera Rubin. The [support matrix][support-matrix] distinguishes
+backend compatibility from release qualification and lists the optimized
+kernels for each architecture.
 
 ### Driver Requirements
 
-Use NVIDIA driver 580 or newer. BioIR is built against CUDA 13.2, but the wheel
-does not need an NGC image or a CUDA Toolkit installed on the host. It requires
-the driver-provided `libcuda.so.1`.
+Use NVIDIA driver 580 or newer (Vera Rubin requires the R615 driver; the CUDA
+13.4 preview driver is not enough). BioIR is built against CUDA 13.4, but the
+wheel does not need an NGC image or a CUDA Toolkit installed on the host. It
+requires only the driver-provided `libcuda.so.1`.
 
 <Error>
 Drivers older than 580 are unsupported. The CUDA forward-compatibility shim
@@ -279,7 +280,7 @@ BioIR has two install options:
 | Command                         | Installs                                                                                                                 |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
 | `pip install "bionemo-ir[all]"` | The models and the data pipelines: input parsing, featurization, Ray serving, and CIF output. The Quickstart needs this. |
-| `pip install bionemo-ir`        | The models only. Use it when your own code prepares the input tensors and handles the output, as RFD4-Proteina does.     |
+| `pip install bionemo-ir`        | The models only. Use it when your own code prepares the input tensors and handles the output, as RFProteína does.        |
 
 `pip install "bionemo-ir[core]"` is the same as `pip install bionemo-ir`. A pip
 extra can only add packages, so the model-only install is the default and the

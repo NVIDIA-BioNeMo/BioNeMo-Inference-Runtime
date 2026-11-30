@@ -13,15 +13,18 @@ at [docs.nvidia.com/bionemo/inference-runtime][site].
 - [`install.md`](install.md) — requirements and release-wheel installation
 - [`quickstart.md`](quickstart.md) — serial Boltz-2 prediction
 - [`ray.md`](ray.md) — multi-GPU Boltz-2 prediction
-- [`advanced/`](advanced/) — accelerate a custom model with BioIR modules,
-  and port and validate a new model's data pipeline
+- [`advanced/`](advanced/) — accelerate a custom model, port a model or data
+  pipeline, validate a ported pipeline, and use the RFProteína numerical engine
 - [`dev.md`](dev.md) — build, test, and contribute
 - [`coding.md`](coding.md) — style, naming, and tooling
 - [`contributing.md`](contributing.md),
   [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md) —
   community policies
-- [`ref/`](ref/) — API, architecture, config, images, support, model weights,
-  token padding, and benchmarks
+- [`ref/`](ref/) — API, architecture, sampling, RFProteína, config, images,
+  support matrix, model weights, token padding, custom structure oracles,
+  system information, GPU stack, and benchmarks
+- [`release-notes/`](release-notes/) — release notes landing page populated
+  from `CHANGELOG.md`
 - [`assets/`](assets/) — images and other media referenced by these pages
 
 The linked Markdown files and `ref/` are the public sources. `fern/` at the

@@ -19,9 +19,9 @@ A runnable wrapper around (1) lives at
 Supported models, GPUs, and fused kernels:
 [Support Matrix](support-matrix.md).
 
-`import bionemo_ir` registers every model factory. Any import that
-pulls in `bionemo_ir.registry` or `bionemo_ir.models.*` does this
-transitively.
+`import bionemo_ir` registers every model factory. Model packages resolve their
+exports lazily, so importing one model class or building a pipeline loads only
+that model's code rather than every model family.
 
 ## When to Use Which API
 
@@ -446,11 +446,12 @@ Inherits `ProcessorConfig`. Pass only documented fields.
 | `runtime_env`                                                                                    | `None`   | Ray runtime env                                                        |
 | `accelerator_type`                                                                               | `None`   | Optional Ray accelerator label                                         |
 
-`compact_confidence=True` copies the resolved model config and enables its
-compact confidence contract. It preserves the fields consumed by the built-in
-postprocessor. `False` leaves the supplied model config unchanged; direct model
-constructors retain their raw defaults. Custom factories without a compact
-configuration retain their existing behavior.
+`compact_confidence=True` (the pipeline default) copies the resolved model
+config and sets `compact_output=True` on every supported model, keeping the
+fields that the built-in postprocessor reads. Setting `compact_confidence=False`
+leaves the supplied model config unchanged, and direct model constructors also
+retain their raw defaults. Custom factories without a compact configuration
+retain their existing behavior.
 
 - OpenFold2 and AlphaFold2 stream PAE/TM projections and skip distogram,
   masked-MSA, and resolved heads. Multimer scores and optional TM heads retain
@@ -461,8 +462,9 @@ configuration retain their existing behavior.
   heads. Batched confidence configurations retain raw outputs. Per-sample
   compact inference preserves coordinate-dtype quantization and pLDDT-based
   sample selection.
-- Protenix sets `ProtenixConfig.compact_output`, which drops trunk archives
-  and keeps the per-atom confidence its postprocessor reads.
+- Protenix drops trunk archives, skips unused distogram, PDE, and resolved
+  heads, and omits unused chain summaries while keeping pLDDT, PAE, global
+  pTM/ipTM, and clash checks for sample ranking.
 - Boltz-2 affinity inherits Boltz-2 confidence reduction. It still requires an
   external feature pipeline.
 

@@ -189,52 +189,56 @@ See the [two API examples](../advanced/design-with-rfproteina.md).
 Counts are per trunk pass, so multiply by the caller's total trunk passes
 — 180 for that front-loaded medium schedule — for a full design.
 
-| Component                       | Backend           | Per pass  | Fused work                                   |
-| ------------------------------- | ----------------- | --------- | -------------------------------------------- |
-| LayerNorm / RMSNorm             | Triton rewrite    | all sites | norm, optional transpose and pad             |
-| AdaLN                           | CuTeDSL to CUBIN  | 28        | norm, sigmoid scale, bias                    |
-| Pair-biased attention           | CuTeDSL to CUBIN  | 14        | left-masked attention                        |
-| Pair-bias projection            | Triton            | 14        | norm, project, moveaxis, pad                 |
-| Gated sigmoid                   | CuTeDSL to CUBIN  | 42        | gate GEMM, sigmoid, multiply                 |
-| SwiGLU transition               | CuTeDSL or Triton | 14        | dual GEMM, SiLU, multiply                    |
-| Triangle multiplication, SM90   | CuTeDSL KF chain  | 14        | folded norms, gate, contraction, output gate |
-| Triangle input gate, other SMs  | CuTeDSL `x_x`     | 14        | dual GEMM, sigmoid, mask, transpose          |
-| Triangle contraction, other SMs | `torch.einsum`    | 14        | —                                            |
-| Triangle output gate, other SMs | CuTeDSL `x0_x1`   | 14        | dual GEMM, sigmoid                           |
-| Pair transition                 | CuTeDSL to CUBIN  | 7         | both linears, ReLU, mask, residual           |
-| Masked residual                 | Triton            | 28        | add, mask                                    |
-| Dense projections               | cuBLAS            | —         | —                                            |
+| Component                                          | Backend           | Per pass   | Fused work                                               |
+| -------------------------------------------------- | ----------------- | ---------- | -------------------------------------------------------- |
+| LayerNorm / RMSNorm                                | Triton rewrite    | all sites  | norm, optional transpose and pad                         |
+| AdaLN                                              | CuTeDSL to CUBIN  | 28         | norm, sigmoid scale, bias                                |
+| Pair-biased attention                              | CuTeDSL to CUBIN  | 14         | left-masked attention                                    |
+| Attention epilogue (BF16)                          | CuTeDSL to CUBIN  | 14         | attention gate, output projection, adaLN-zero gate, add  |
+| Pair-bias projection                               | Triton            | 14         | norm, project, moveaxis, pad                             |
+| Gated sigmoid                                      | CuTeDSL to CUBIN  | 14 (or 28) | transition output gate (plus attention gate on fallback) |
+| SwiGLU transition                                  | CuTeDSL or Triton | 14         | dual GEMM, SiLU, multiply                                |
+| Triangle multiplication, SM90, SM100, SM103, SM107 | CuTeDSL KF chain  | 14         | folded norms, gate, contraction, output gate, masked add |
+| Triangle input gate, other SMs                     | CuTeDSL `x_x`     | 14         | dual GEMM, sigmoid, mask, transpose                      |
+| Triangle contraction, other SMs                    | `torch.einsum`    | 14         | —                                                        |
+| Triangle output gate, other SMs                    | CuTeDSL `x0_x1`   | 14         | dual GEMM, sigmoid                                       |
+| Pair transition                                    | CuTeDSL to CUBIN  | 7          | both linears, ReLU, mask, residual                       |
+| Masked residual                                    | Triton            | 14 (or 28) | add, mask (28 when triangle multiplication is unfused)   |
+| Dense projections                                  | cuBLAS            | —          | —                                                        |
 
-Three points matter more than the individual rows. The triangle multiplication
-has two implementations, and on SM90 — the released deployment target — it runs
-as the fused KF chain described below rather than as three separate steps; the
-`x_x` gate, `torch.einsum` contraction, and `x0_x1` gate are what the other SMs
-run, where the dual-GEMM kernels fuse the gates on either side of the
-contraction but not the contraction itself. Dense projections stay on cuBLAS,
-because a library GEMM at these widths is already near roofline. And the
-highest-count entry is not a GEMM but the gated sigmoid, at 42 invocations per
-pass, a direct consequence of the architecture carrying three gates per layer.
+Three points matter more than the individual rows. First, triangle
+multiplication has two implementations: on SM90, SM100, SM103, and SM107 it
+runs as the fused KF chain described below, which also absorbs the masked
+residual, whereas other SMs run the `x_x` gate, `torch.einsum` contraction,
+`x0_x1` gate, and Triton masked residual. Second, on SM80, SM86, SM89, SM90,
+SM100, SM103, and SM107 in BF16, the attention epilogue fuses each trunk
+layer's attention gate, output projection, adaLN-zero gate, and residual add,
+leaving 14 standalone gated-sigmoid calls for the transition output gates (or
+28 when the epilogue falls back). Third, dense projections stay on cuBLAS,
+because a library GEMM at these widths is already near roofline.
 
-### Triangle multiplication on SM90
+### Triangle multiplication on SM90, SM100, SM103, and SM107
 
-On SM90 a supported node replaces the whole gate–contract–gate sequence with a
-three-kernel chain, `trimul_kf_k1` into `trimul_kf_k2` into `trimul_kf_k3`:
+On SM90, SM100, SM103, and SM107, a supported node replaces the whole
+gate–contract–gate sequence with a three-kernel chain, `trimul_kf_k1` into
+`trimul_kf_k2` into `trimul_kf_k3`:
 
 - **K1** applies the input projection with the input LayerNorm folded into its
   weights, producing the gated operands.
 - **K2** performs the contraction itself, compiled for one hidden width and one
   direction (outgoing or incoming).
-- **K3** applies the output gate and projection with both LayerNorms folded
-  into its weights.
+- **K3** applies the output gate, output projection, and masked residual with
+  both LayerNorms folded into its weights.
 
-Folding the norms into the projection weights is what removes the separate
-normalization passes, and K2 is the reason the contraction is no longer an
-`einsum` round trip on this architecture. The chain engages when the device is
-SM90, the dtype is BF16, the owning model pads token axes to multiples of 8,
+Folding the norms into the projection weights removes the separate
+normalization passes, and K2 replaces the `einsum` round trip on these
+architectures. The chain engages when the device is SM90, SM100, SM103, or
+SM107, the dtype is BF16, the owning model pads token axes to multiples of 8,
 and a tuned tile ships for the node's `(dim, hidden_dim)` pair. RFProteína's
 released pair width of 384 with a triangle width of 256 is one of those pairs,
-so an H100 design run takes this path; a node that misses any condition falls
-back to the three-step form in the table above.
+so runs on Hopper, Blackwell datacenter GPUs, and Vera Rubin take this path;
+any node that misses a condition falls back to the three-step form in the table
+above.
 
 ### Dual-GEMM gates
 
@@ -270,32 +274,30 @@ is fused.
 ### Dispatch and fallback
 
 Every custom path is selected at runtime. For a dual-GEMM call: use CuTeDSL if
-a tuned configuration exists for this `(K, N, gate)` on this SM and the mask is
-left-aligned; otherwise, if the gate is not a sigmoid, fall back to two plain
-GEMMs; otherwise try cuEquivariance for the shapes it covers; otherwise fall
-back to two plain GEMMs. The attention backend is chosen the same way, with
-CuTeDSL on SM80, SM86, SM89, and SM90 in half precision and
-`F.scaled_dot_product_attention` everywhere else.
+a tuned configuration and packaged CUBIN exist for this `(K, N, gate)` on this
+SM and the mask is left-aligned; otherwise, if the gate is not a sigmoid, fall
+back to two plain GEMMs; otherwise try cuEquivariance for the shapes it covers;
+otherwise fall back to two plain GEMMs. The attention backend is chosen the
+same way, with CuTeDSL on SM80, SM86, SM89, SM90, SM100, SM103, and SM107 in
+half precision and `F.scaled_dot_product_attention` everywhere else.
 
 The pair transition tries two fused kernels, then ordinary linears.
 `transition_mlp_w_norm` runs first. It folds the LayerNorm into the first
-linear and keeps the ReLU, the mask, and any residual in that launch. It
-ships on SM90, SM100, and SM103. When that kernel declines,
-`transition_mlp` runs the LayerNorm on its own, then both linears, the
-ReLU, the mask, and any residual in one launch, with the hidden activation
-on chip. That second kernel uses `cp.async` on SM80, SM86, and SM89, TMA
-on SM90, and `tcgen05` on SM100 and SM103. With no tuned tile for
-`(width, hidden)` on either kernel, the layer uses ordinary linears. The
-released pair width of 384 with an expansion of 2 takes
-`transition_mlp_w_norm` on SM90, SM100, and SM103, and `transition_mlp` on
-SM80, SM86, and SM89. The token transition at 768 by 3072 has no such
-tile, which is the fallback in action rather than a gap.
+linear and keeps the ReLU, the mask, and any residual in that launch. It ships
+on SM90, SM100, SM103, and SM107. When that kernel declines, `transition_mlp`
+runs the LayerNorm on its own, then both linears, the ReLU, the mask, and any
+residual in one launch, with the hidden activation on chip. That second kernel
+uses `cp.async` on SM80, SM86, and SM89, TMA on SM90, and `tcgen05` on SM100,
+SM103, and SM107. With no tuned tile for `(width, hidden)` on either kernel,
+the layer uses ordinary linears. The released pair width of 384 with an
+expansion of 2 takes `transition_mlp_w_norm` on SM90, SM100, SM103, and SM107,
+and `transition_mlp` on SM80, SM86, and SM89. The token transition at 768 by
+3072 has no such tile, which is the fallback in action rather than a gap.
 
-One property inverts the usual expectation that a missing fast path degrades
-gracefully. Dispatch commits to CuTeDSL based on the presence of a *tuning*
-configuration, but execution needs a compiled *CUBIN*. In a source-free
-deployment, a shape that has tuning but no packed binary raises rather than
-falling back to PyTorch. Tuning and packaging must be kept in step.
+In a source-free wheel, dispatch checks that a precompiled CUBIN ships for the
+current SM, dtype, and shape before selecting CuTeDSL, and falls back to
+cuEquivariance or PyTorch otherwise. Setting `CUTEDSL_FORCE_CUBIN=1` turns a
+missing binary into an error instead of falling back.
 
 ## Measured results
 

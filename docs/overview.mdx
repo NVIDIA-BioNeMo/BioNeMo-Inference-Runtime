@@ -69,8 +69,10 @@ BioIR provides the following key capabilities:
 
 BioIR supports two inference workflows:
 
-1. **Run a supported model end to end.** Run OpenFold2, AlphaFold2, OpenFold3,
-   Boltz-1, or Boltz-2 through the complete prediction pipeline.
+1. **Run a supported model end to end.** Run supported folding models (listed
+   in the [support matrix](ref/support-matrix.md)) through the complete
+   prediction pipeline. BioIR also provides the numerical engine for RFProteína
+   protein design ([RFProteína architecture](ref/rfproteina.md)).
 2. **Accelerate a custom model.** Keep your architecture and replace matching
    components with optimized BioIR modules, such as a Pairformer stack or
    diffusion transformer [^alphafold3].

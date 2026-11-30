@@ -30,11 +30,11 @@ surface, refer to the [API reference][api].
 Choose a workflow based on whether BioIR runs the complete prediction path or
 supplies optimized building blocks to your architecture:
 
-- **Workflow 1—run end-to-end structure prediction.** Run OpenFold2, AlphaFold2,
-  OpenFold3, Boltz-1, or Boltz-2 from supported biomolecular inputs. BioIR
-  writes the resulting PDB or mmCIF structures. Start with [the end-to-end
-  folding pipeline](#workflow-1-the-end-to-end-folding-pipeline) and run it with
-  [`build_processor`][api].
+- **Workflow 1—run end-to-end structure prediction.** Run any supported folding
+  model (listed in the [support matrix][support-matrix]) from biomolecular
+  inputs. BioIR writes the resulting PDB or mmCIF structures. Start with [the
+  end-to-end folding pipeline](#workflow-1-the-end-to-end-folding-pipeline) and
+  run it with [`build_processor`][api].
 - **Workflow 2—accelerate a custom model.** Keep your architecture and replace
   matching components with BioIR modules such as a Pairformer stack, diffusion
   transformer, or Evoformer. Your complete model does not need to belong to a
@@ -165,16 +165,22 @@ family picks the pieces it needs and wires them in `modeling.py`.
 `_torch/layers/transformers/` composes those into the stacks a family assembles
 from:
 
-| Module                     | Stacks                                                                    |
-| -------------------------- | ------------------------------------------------------------------------- |
-| `pairformer.py`            | `PairformerModule` (V1/V2 layers), `PairformerNoSeqModule`                |
-| `evoformer.py`             | `EvoformerStack`, `EvoformerBlock`                                        |
-| `diffusion_transformer.py` | `DiffusionTransformerLayer` + `Boltz` / `OpenFold3` / `Protenix` variants |
-| `atom.py`                  | `AtomTransformer`, `AtomAttentionEncoder`, `AtomAttentionDecoder`         |
+| Module                         | Stacks                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------- |
+| `pairformer.py`                | `PairformerModule` (V1/V2 layers), `PairformerNoSeqModule`                |
+| `evoformer.py`                 | `EvoformerStack`, `EvoformerBlock`                                        |
+| `msa_module.py`                | `MSAModuleStack`                                                          |
+| `template_pair.py`             | `TemplatePairStack`                                                       |
+| `diffusion_transformer.py`     | `DiffusionTransformerLayer` + `Boltz` / `OpenFold3` / `Protenix` variants |
+| `atom.py`                      | `AtomTransformer`, `AtomAttentionEncoder`, `AtomAttentionDecoder`         |
+| `blocks.py`                    | `ConditionedTransformerBlock`, `PairUpdateBlock`                          |
+| `local_latents_transformer.py` | `LocalLatentsTransformer`                                                 |
 
 Only `transformers/__init__.py` re-exports a public surface (`EvoformerStack`,
-`PairformerModule`, the two diffusion transformers); `layers/__init__.py`
-exports nothing, so primitives are imported from their module directly.
+`PairformerModule`, `ConditionedTransformerBlock`, `PairUpdateBlock`,
+`BoltzDiffusionTransformer`, `OpenFold3DiffusionTransformer`,
+`LocalLatentsTransformer`). By contrast, `layers/__init__.py` exports nothing,
+so import primitives directly from their module.
 
 ### Modules, Adapters, and Weight Conversion
 
@@ -191,10 +197,11 @@ consequences:
   on `load_state_dict`. `recursive_calling_load_weights` in
   `_torch/utils.py` walks the tree depth-first and calls it where
   present.
-- Converters are per component, not per model. `models/boltz1/convert.py` holds
-  the shared building-block helpers (`convert_hf_*` and `get_*_weights`); the
-  Boltz-2 and OpenFold3 converters import those rather than reimplementing
-  them. New conversion code is needed only for a genuinely different layout.
+- Converters are per component, not per model. `models/convert_utils.py` holds
+  shared building-block helpers (`convert_hf_*` and `get_*_weights`,
+  re-exported by `models/boltz1/convert.py`) for Boltz-style checkpoints; model
+  families that share that layout reuse them rather than reimplementing them.
+  New conversion code is needed only for a genuinely different layout.
 
 Checkpoints themselves resolve through `hubs/`: `load_weights` tries
 the local hub, then Hugging Face, unless `hub=` pins one. `hubs/metadata.py`
@@ -480,15 +487,16 @@ become coordinates. It holds `modeling.py` (the top-level module, its
 (the config tree and `PRETRAINED_CONFIG_REGISTRY`), and `convert.py` (upstream
 checkpoint names → internal ones).
 
-Five families exist today, and the two trees do not line up one-to-one:
+These model families are supported:
 
-| `models/<family>/` | Module classes             | `pipeline/models/` | Model keys served                          |
-| ------------------ | -------------------------- | ------------------ | ------------------------------------------ |
-| `boltz1/`          | `Boltz1`                   | yes                | `boltz-1`                                  |
-| `boltz2/`          | `Boltz2`, `Boltz2Affinity` | yes                | `boltz-2`, `boltz-2-affinity`              |
-| `openfold2/`       | `OpenFold2`                | yes                | every `openfold2_*` and `alphafold2_*` key |
-| `openfold3/`       | `OpenFold3`                | yes                | `openfold3`                                |
-| `protenix/`        | `Protenix`                 | yes                | `protenix-v2`                              |
+| `models/<family>/` | Module classes                  | `pipeline/models/` | Model keys served                          |
+| ------------------ | ------------------------------- | ------------------ | ------------------------------------------ |
+| `boltz1/`          | `Boltz1`                        | yes                | `boltz-1`                                  |
+| `boltz2/`          | `Boltz2`, `Boltz2Affinity`      | yes                | `boltz-2`, `boltz-2-affinity`              |
+| `openfold2/`       | `OpenFold2`                     | yes                | every `openfold2_*` and `alphafold2_*` key |
+| `openfold3/`       | `OpenFold3`                     | yes                | `openfold3`                                |
+| `protenix/`        | `Protenix`                      | yes                | `protenix-v2`                              |
+| `rfproteina/`      | `RFProteina`, `RFProteinaTrunk` | no                 | `rfproteina` (`GenerativeSupportMatrix`)   |
 
 `openfold2/` is one compute path behind many keys: the AlphaFold2 and
 AlphaFold2-multimer keys are `OpenFold2` with a different pretrained config,
@@ -537,18 +545,18 @@ rather than failing the batch — a bad request does not take down the run.
 
 ## Repository Map
 
-| Path                   | What lives there                                                          |
-| ---------------------- | ------------------------------------------------------------------------- |
-| `bionemo_ir/pipeline/` | stages, processors, engine, per-model data paths                          |
-| `bionemo_ir/models/`   | compute path for `boltz1`, `boltz2`, `openfold2`, `openfold3`, `protenix` |
-| `bionemo_ir/_torch/`   | layers, transformers, attention backends, fused ops, graph optimization   |
-| `bionemo_ir/configs/`  | `BaseConfig`, `AcceleratedConfig`, `EngineConfig`                         |
-| `bionemo_ir/data/`     | schemas, parsers (FASTA/A3M), writers (PDB/CIF)                           |
-| `bionemo_ir/hubs/`     | checkpoint + metadata resolution, `FoldingSupportMatrix`                  |
-| `bionemo_ir/runtime/`  | backend / buffer helpers                                                  |
-| `cpp/`                 | native extension build (CMake)                                            |
-| `3rdparty/`            | git submodules: upstream refs (`openfold-3`, `protenix`) and `cutlass`    |
-| `examples/`, `tests/`  | folding demos + sample data; GPU test suite                               |
+| Path                   | What lives there                                                        |
+| ---------------------- | ----------------------------------------------------------------------- |
+| `bionemo_ir/pipeline/` | stages, processors, engine, per-model data paths                        |
+| `bionemo_ir/models/`   | per-family compute paths (configs, modules, weight converters)          |
+| `bionemo_ir/_torch/`   | layers, transformers, attention backends, fused ops, graph optimization |
+| `bionemo_ir/configs/`  | `BaseConfig`, `AcceleratedConfig`, `EngineConfig`                       |
+| `bionemo_ir/data/`     | schemas, parsers (FASTA/A3M), writers (PDB/CIF)                         |
+| `bionemo_ir/hubs/`     | checkpoint and metadata resolution, support matrices                    |
+| `bionemo_ir/runtime/`  | backend and buffer helpers                                              |
+| `cpp/`                 | native extension build (CMake)                                          |
+| `3rdparty/`            | git submodules: pinned upstream references and `cutlass`                |
+| `examples/`, `tests/`  | folding demos and sample data; GPU test suite                           |
 
 ## Related
 
@@ -563,8 +571,13 @@ rather than failing the batch — a bad request does not take down the run.
 - [Coding guidelines][coding] — the rules this code is written to.
 - [Advanced guides][custom-model] — accelerate a custom model, and port and
   validate a new model's data pipeline.
-- [Agent skills][skills] — automated versions of the patterns above.
+- [Agent skills][nvidia-skills] — install BioIR's published skills
+  (`bioir-model-onboard`, `bioir-make-data-pipeline`, `bioir-bench-perf-oss`)
+  without cloning this repository; see [docs.nvidia.com/skills][skills-docs]
+  for setup instructions, or browse the source playbooks in [`skills/`][skills]
+  and [`.agents/skills/`][agent-skills].
 
+[agent-skills]: ../../.agents/skills
 [api]: api.md
 [benchmarks]: benchmark.md
 [coding]: ../coding.md
@@ -573,8 +586,10 @@ rather than failing the batch — a bad request does not take down the run.
 [devguide]: ../dev.md
 [mem-opt]: ../../.agents/skills/scan-mem-opt-patterns/SKILL.md
 [model-weights]: model-weights.md
+[nvidia-skills]: https://github.com/NVIDIA/skills
 [overview]: ../overview.mdx
 [port-pipeline]: ../advanced/port-data-pipeline.md
 [ray-data]: https://docs.ray.io/en/latest/data/data.html
-[skills]: ../../.agents/skills
+[skills]: ../../skills
+[skills-docs]: https://docs.nvidia.com/skills
 [support-matrix]: support-matrix.md

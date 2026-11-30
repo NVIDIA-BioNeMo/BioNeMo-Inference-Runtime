@@ -398,6 +398,33 @@ def test_refolds_for_a_call_from_another_device(reference_op) -> None:
     assert layer._w_norm_pack.device == z.device
 
 
+@pytest.mark.parametrize("site", _SMALL, ids=str)
+def test_keeps_pack_synced_across_device_moves(reference_op, site) -> None:
+    """Moving a loaded layer whose LayerNorm started on CPU to CUDA syncs the pack before the first forward."""
+    layer = _layer(site).eval()
+    state = _released_state(layer, 6)
+    with torch.no_grad():
+        for name, param in layer.named_parameters():
+            param.copy_(state[name].to(device=param.device, dtype=param.dtype))
+    layer.post_load_weights()
+    # Models load weights before calling ``model.to("cuda")``, which moves the LayerNorm from CPU to CUDA.
+    layer.to("cuda")
+    pack = layer._w_norm_pack
+    assert pack is not None and pack.device.type == "cuda"
+    z, mask = _inputs(site, "rows")
+    _changed(layer, z, mask)
+    assert layer._w_norm_pack is pack
+
+    # Offloading to CPU clears the GPU pack without folding on CPU; moving back to CUDA refolds eagerly.
+    layer.cpu()
+    assert layer._w_norm_pack is None
+    layer.cuda()
+    refolded = layer._w_norm_pack
+    assert refolded is not None and refolded.device.type == "cuda"
+    _changed(layer, z, mask)
+    assert layer._w_norm_pack is refolded
+
+
 def test_does_not_keep_a_fold_made_under_graph_capture(reference_op) -> None:
     """A fold recorded into a graph holds its values only when the graph replays, so eager calls refold."""
     site = _SMALL[2]

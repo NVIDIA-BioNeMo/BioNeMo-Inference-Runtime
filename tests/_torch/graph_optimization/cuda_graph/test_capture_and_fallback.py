@@ -148,6 +148,55 @@ def test_first_capture_preparation_preserves_rng() -> None:
     assert not tracker.fallback_to_eager_by_key
 
 
+def test_first_capture_verification_waits_for_warmup_stream() -> None:
+    """Verification must wait for the overlapping warmup stream before reading lazy module state.
+
+    First-call capture leaves the last warmup queued on ``warmup_stream`` while recording.
+    A module that lazily populates a cached GPU tensor on its first call (such as folded
+    weights) would otherwise race with verification running on the caller's stream.
+    """
+
+    class _LazyCacheRegion(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cached_scale: torch.Tensor | None = None
+            self.eager_outputs: list[torch.Tensor] = []
+
+        def forward(self, value: torch.Tensor) -> torch.Tensor:
+            if self.cached_scale is None and not torch.cuda.is_current_stream_capturing():
+                scale = torch.zeros_like(value)
+                # Keep warmup_stream busy before writing the lazy cache so verification
+                # on the caller's stream would read the zero tensor without stream ordering.
+                torch.cuda._sleep(50_000_000)
+                scale.fill_(3.0)
+                self.cached_scale = scale
+            assert self.cached_scale is not None
+            out = value * self.cached_scale
+            if not torch.cuda.is_current_stream_capturing():
+                self.eager_outputs.append(out)
+            return out
+
+    region = _LazyCacheRegion().cuda().eval()
+    tracker = CUDAGraphOptimizationTracker(_early_config(verify_capture=True), region).eval()
+    value = torch.ones(2, 8, device="cuda")
+    try:
+        with torch.inference_mode():
+            first = tracker(value)
+            second = tracker(value * 2.0)
+        torch.testing.assert_close(first, value * 3.0, rtol=0, atol=0)
+        torch.testing.assert_close(second, value * 6.0, rtol=0, atol=0)
+        assert len(region.eager_outputs) == 2
+        for out in region.eager_outputs:
+            torch.testing.assert_close(out, value * 3.0, rtol=0, atol=0)
+        assert tracker.execution_counts["capture"] == 1
+        assert tracker.execution_counts["replay"] == 1
+        assert not tracker.fallback_to_eager_by_key
+        state = next(iter(tracker.graph_state_by_key.values()))
+        assert state.preparation_state == CUDAGraphPreparationState.GRAPH_VERIFIED
+    finally:
+        tracker.reset()
+
+
 class _MutatingRandomRegion(nn.Module):
     """Mutate a positional input and a state kwarg, returning both as aliases."""
 

@@ -796,6 +796,12 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             Whether outputs match.
         """
         state = self.graph_state_by_key[input_key]
+        # First-call capture overlaps recording with the last warmup on ``warmup_stream``
+        # without joining the caller's stream first. Wait for that warmup before running
+        # verification on the current stream so eager execution and replay cannot race
+        # with lazy caches (such as folded weights) or module-owned buffers written there.
+        if state.warmup_stream is not None:
+            torch.cuda.current_stream(state.warmup_stream.device).wait_stream(state.warmup_stream)
         devices = _rng_devices(container_device((args, kwargs)))
         with torch.random.fork_rng(devices=devices):
             eager_out = self._f_capture(

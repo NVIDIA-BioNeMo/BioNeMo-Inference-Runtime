@@ -23,6 +23,8 @@ Each layer runs a call on the first path that accepts it:
 3. The PyTorch modules.
 """
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 
@@ -157,6 +159,37 @@ class _LayerNormFusedPath:
         """Refold the LayerNorm-fused kernel's weights from the loaded ones."""
         self._w_norm_pack = self._fold_w_norm_weights()
         self._w_norm_state = self._w_norm_weight_state(self._w_norm_parts())
+
+    def _apply(self, fn: Callable, recurse: bool = True) -> nn.Module:
+        """Keep the folded pack and its weight state aligned across ``to()`` / ``cuda()`` / dtype transforms."""
+        result = super()._apply(fn, recurse=recurse)
+        if not recurse or getattr(self, "_w_norm_op", None) is None:
+            return result
+        parts = self._w_norm_parts()
+        _, linear_1, linear_2 = parts
+        if not (linear_1._weights_created and linear_2._weights_created):
+            return result
+        state = self._w_norm_weight_state(parts)
+        if (
+            state is not None
+            and state == self._w_norm_state
+            and (self._w_norm_pack is None or self._w_norm_pack.device == linear_1.weight.device)
+        ):
+            return result
+        # Fold eagerly only when every weight sits on the same CUDA device; moving to CPU or meta
+        # drops any stale GPU pack without running the CUDA-only fold on CPU.
+        target = linear_1.weight.device
+        if target.type != "cuda" or any(
+            p.device != target
+            for module in parts
+            for name in ("weight", "bias")
+            if (p := module._parameters.get(name)) is not None
+        ):
+            self._w_norm_pack = None
+            self._w_norm_state = None
+            return result
+        self.post_load_weights()
+        return result
 
     def _forward_w_norm(
         self, x: torch.Tensor, mask: torch.Tensor | None, *, residual: bool, inplace: bool = False

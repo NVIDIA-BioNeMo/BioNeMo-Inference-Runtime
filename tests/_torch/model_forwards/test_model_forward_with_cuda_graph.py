@@ -364,8 +364,8 @@ def _build_workflow_config(
     )
 
 
-def _graph_states(processor) -> list[tuple]:
-    """Return the per-key ``(preparation_state, fallback_to_eager)`` tuples.
+def _find_tracker(processor) -> CUDAGraphOptimizationTracker:
+    """Return the ``CUDAGraphOptimizationTracker`` of the enabled region.
 
     Reaches into the serial processor's in-process folding engine and searches
     the model for the ``CUDAGraphOptimizationTracker`` of the enabled region (the
@@ -385,6 +385,12 @@ def _graph_states(processor) -> list[tuple]:
     assert isinstance(tracker, CUDAGraphOptimizationTracker), (
         f"expected the enabled region to own a CUDAGraphOptimizationTracker, found {type(tracker).__name__}"
     )
+    return tracker
+
+
+def _graph_states(processor) -> list[tuple]:
+    """Return the per-key ``(preparation_state, fallback_to_eager)`` tuples."""
+    tracker = _find_tracker(processor)
     return [
         (s.preparation_state, tracker.fallback_to_eager_by_key.get(k, False))
         for k, s in tracker.graph_state_by_key.items()
@@ -594,10 +600,18 @@ def _assert_cuda_graph_parity(
 
         # The region must have captured AND verified one graph per target (each
         # is a distinct input shape), with no eager fallback.
+        tracker = _find_tracker(cudagraph_proc)
         states = _graph_states(cudagraph_proc)
         _assert_graph_verified_and_no_eager_fallback(states)
+        assert not tracker.fallback_to_eager_by_key, (
+            f"expected no eager fallback for {model_source}/{module_name}, "
+            f"got {len(tracker.fallback_to_eager_by_key)} reverted key(s) "
+            f"(execution_counts={dict(tracker.execution_counts)}, "
+            f"fallback_keys={list(tracker.fallback_to_eager_by_key)})"
+        )
         assert len(states) == len(sample_ids), (
-            f"expected {len(sample_ids)} captured graphs (one per target), got {len(states)}"
+            f"expected {len(sample_ids)} captured graphs (one per target), got {len(states)} "
+            f"(execution_counts={dict(tracker.execution_counts)})"
         )
 
         # --- Parity: cuda-graph predictions must match the original ------------

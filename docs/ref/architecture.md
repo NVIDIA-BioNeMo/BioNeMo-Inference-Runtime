@@ -34,7 +34,7 @@ supplies optimized building blocks to your architecture:
   model (listed in the [support matrix][support-matrix]) from biomolecular
   inputs. BioIR writes the resulting PDB or mmCIF structures. Start with [the
   end-to-end folding pipeline](#workflow-1-the-end-to-end-folding-pipeline) and
-  run it with [`build_processor`][api].
+  run it with [`build_workflow`][api].
 - **Workflow 2—accelerate a custom model.** Keep your architecture and replace
   matching components with BioIR modules such as a Pairformer stack, diffusion
   transformer, or Evoformer. Your complete model does not need to belong to a
@@ -42,10 +42,11 @@ supplies optimized building blocks to your architecture:
   models](#workflow-2-optimized-modules-for-custom-models), then follow the
   conversion process in [Accelerate a Custom Model][custom-model].
 
-These workflows map to the repository's two model trees. Workflow 1 combines the
-data path in `bionemo_ir/pipeline/` with the compute path in
-`bionemo_ir/models/<family>/`. Workflow 2 uses the compute path and shared
-layers in `bionemo_ir/_torch/` without the pipeline.
+These workflows map to the repository's model packages. Workflow 1 runs the
+folding stages in `bionemo_ir/experimental/workflows/tasks/folding/` over a
+family's data path and compute path, both in `bionemo_ir/models/<family>/`.
+Workflow 2 uses the compute path and shared layers in `bionemo_ir/_torch/`
+without the pipeline.
 
 To add a native model implementation, follow [Port a Model to
 BioIR](../advanced/port-model.md). That contributor workflow builds the
@@ -86,18 +87,18 @@ flowchart TD
     IN[InputRequest JSON<br/>FASTA / A3M MSA] --> P[ParserStage]
     P --> T[TokenizerStage]
     T --> F[FeatureGeneratorStage]
-    F --> E[FoldingEngineStage]
+    F --> E[ProgramStage / FoldingEngine]
     E --> W[WriterStage]
     W --> OUT[PDB / mmCIF<br/>scores JSON]
 ```
 
-| Stage                   | Turns                    | Into                    | Source                         |
-| ----------------------- | ------------------------ | ----------------------- | ------------------------------ |
-| `ParserStage`           | `InputRequest` + files   | parsed records          | `parser_stage.py`              |
-| `TokenizerStage`        | parsed records           | token context           | `tokenizer_stage.py`           |
-| `FeatureGeneratorStage` | token context            | feature dict of tensors | `feature_generator_stage.py`   |
-| `FoldingEngineStage`    | feature dict             | `FoldingOutput`         | `engine_stage.py`              |
-| `WriterStage`           | `FoldingOutput`          | PDB / mmCIF + scores    | `writer_stage.py`              |
+| Stage                   | Turns                    | Into                    | Source                       |
+| ----------------------- | ------------------------ | ----------------------- | ---------------------------- |
+| `ParserStage`           | `InputRequest` + files   | parsed records          | `parser_stage.py`            |
+| `TokenizerStage`        | parsed records           | token context           | `tokenizer_stage.py`         |
+| `FeatureGeneratorStage` | token context            | feature dict of tensors | `feature_generator_stage.py` |
+| `ProgramStage`          | feature dict             | `FoldingOutput`         | `stage.py` / `engine.py`     |
+| `WriterStage`           | `FoldingOutput`          | PDB / mmCIF + scores    | `writer_stage.py`            |
 
 **Parser.** Materializes what the request references: FASTA through
 `data/parsers/fasta.py`, A3M MSAs through `data/parsers/a3m.py`.
@@ -127,25 +128,27 @@ JSON-encoded **strings**, so PyArrow sees one column type across rows.
 
 ### Ray and Serial Processors
 
-`build_processor` in `engine_proc.py` takes an
-`EngineProcessorConfig` and selects the executor:
+`build_workflow` takes a `WorkflowConfig` and selects the executor from
+`execution.backend`:
 
-- `executor_backend="ray"` → `Processor`, the stages as a distributed Ray Data
+- `backend="ray"` → `Processor`, running the stages as a distributed Ray Data
   pipeline. This is the throughput path.
-- `executor_backend=None` (default) → `PipelinedSerialProcessor`
-  (`pipeline/processor/pipelined.py`). Inference stays on the calling thread;
+- `backend="pipelined"` (default) → `PipelinedSerialProcessor`
+  (`workflows/processor/pipelined.py`). Inference stays on the calling thread;
   CPU preparation runs on a worker thread alongside inference. Device outputs
   buffer for the entire call; writer work starts after all device batches
   succeed, so an engine exception leaves no partial writer output. Output
-  order and per-row errors match the serial processor.
+  order and per-row errors match the inline processor.
+- `backend="inline"` → `SerialProcessor`, running every stage sequentially on
+  the calling thread.
 
 The staged Ray layout exists to hide latency and scale the bottleneck: the
-CPU-bound stages (parse, tokenize, featurize, write) overlap with GPU
-inference, and the engine stage scales independently by adding replicas.
-`EngineProcessorConfig.create_default_replica_mode_config` builds a Ray config
-that places one engine per visible GPU. Per-row timings under Ray are therefore
-not comparable to serial numbers — use serial to ask "what does the model
-cost?" and Ray to ask "what does the system deliver?".
+CPU-bound stages (parse, tokenize, featurize, write) overlap with GPU inference,
+and the engine stage scales independently by adding replicas. Omitting
+`EngineStageConfig.compute` under Ray automatically sizes one replica per
+visible GPU. Per-row timings under Ray are therefore not comparable to serial
+numbers — use serial to ask "what does the model cost?" and Ray to ask "what
+does the system deliver?".
 
 ## Workflow 2: Optimized Modules for Custom Models
 
@@ -390,10 +393,10 @@ layer, refer to the [pairwise memory optimization patterns][mem-opt].
 
 ## Config Propagation
 
-Model configs (`BaseConfig`) and pipeline configs (`EngineProcessorConfig`
-and the `*StageConfig` types) are two trees. How they are laid out, what
-propagates, and how they meet at the engine is in
-[config architecture][config].
+Model configs (`BaseConfig`) and workflow configs
+(`WorkflowConfig`, `FoldingEngineSpec`, `FoldingStagesSpec`, `ExecutionSpec`,
+and `*StageConfig`) are two trees. How they are laid out, what propagates, and
+how they meet at the engine is in [config architecture][config].
 
 `BaseConfig` in `configs/base.py` is a pydantic model with
 `extra = "allow"`, so a family adds fields without touching the base. Shared
@@ -418,16 +421,24 @@ BioIR or debugging it, and not before.
 ### Registry and Factory Model
 
 Per-model components resolve through `registry.py`, not through
-conditionals in the stages. Each family has a `ModelComponentsFactory` exposing
-`get_model_class`, `get_tokenizer`, `get_feature_factory`,
-`get_postprocessor`, `get_default_runtime_args`, and
-`get_supported_model_names`. `register_all_factories` runs as an import side
-effect of `import bionemo_ir`, so the registry is populated before any
-stage runs.
+conditionals in the stages. Each family defines its factories in
+`bionemo_ir/models/<family>/factory.py`. Every built-in factory subclasses
+`ModelComponentsFactory`, the contract in
+`bionemo_ir/experimental/workflows/components.py`, and exposes
+`get_model_class`, `get_default_runtime_args`, and
+`get_supported_model_names`. Folding factories add the multi-stage hooks
+(`get_tokenizer`, `get_feature_factory`, `get_postprocessor`), design
+factories add the task-adapter hooks (`get_featurizer`,
+`build_postprocessor`, `create_model`, `capabilities`, `validate_args`), and
+scoring factories combine whichever hooks their pipeline uses.
+`register_all_factories` runs as an import side effect of `import bionemo_ir`,
+so the registry is populated before any stage runs. A factory imports its
+components and its network only when asked for them, so registering every
+model loads no network.
 
 Registered factories: `OpenFold2Factory`, `OpenFold2MultimerFactory`,
 `Boltz1Factory`, `Boltz2Factory`, `Boltz2AffinityFactory`, `OpenFold3Factory`,
-and `ProtenixFactory`.
+`ProtenixFactory`, and `RFProteinaFactory`.
 
 `OptimizedModuleSetterMixin` scopes isolated Triton compilers to model
 construction. It wraps the constructor of every model class that uses it,
@@ -463,40 +474,52 @@ Boltz-style names onto its own cycle / rollout knobs). AlphaFold2 / OpenFold2
 take no extra runtime args — recycle count comes from the feature axis.
 
 Every key in `FoldingSupportMatrix` (`hubs/support_matrix.py`) is registered to
-a factory, but registration does not guarantee a usable end-to-end pipeline.
-`Boltz2AffinityFactory` exposes its model class while raising
-`NotImplementedError` for the tokenizer, feature factory, and postprocessor.
+a factory, though registration does not guarantee a usable end-to-end pipeline.
 `ProtenixFactory` supplies a native tokenizer, feature factory, and
-postprocessor. It defaults to the release runner's nine recycles (ten trunk
+postprocessor; it defaults to the release runner's nine recycles (ten trunk
 cycles), 200 diffusion steps, and five samples, selecting the highest upstream
-ranking score.
+ranking score. Generative design models register in `GenerativeSupportMatrix`
+(for example `rfproteina` via `RFProteinaFactory`) and expose their model
+class (`RFProteina`, implementing `GenerativeModel` directly alongside
+`partial_simulation`), featurizer, and postprocessor for `DesignAdapter`.
+Forward-scoring models register in `ScoringSupportMatrix` (for example
+`boltz-2-affinity` via `Boltz2AffinityFactory`) and expose their model class
+(`Boltz2Affinity`), tokenizer, feature factory, featurizer, and postprocessor
+for `ScoringAdapter`.
 
-### The Two Trees a Model Family Occupies
+### The Two Halves of a Model Package
 
-A family lives in two directories that answer different questions.
+A family lives in one package, `bionemo_ir/models/<family>/`, whose two
+halves answer different questions.
 
-`bionemo_ir/pipeline/models/<model>/` is the **data path** — how a
-request becomes a feature dict. It holds subclasses of the base classes in
-`pipeline/base.py` (context generators, transforms, feature
-generators, collators, tokenizer, feature factory, postprocessor) plus the
-pydantic `*Spec` objects that declare them in order.
+The **compute path** is how features become coordinates. It holds
+`modeling.py` (the top-level module, its `load_weights`,
+`get_pretrained_config`), `config.py` (the config tree and
+`PRETRAINED_CONFIG_REGISTRY`), and `convert.py` (upstream checkpoint names →
+internal ones).
 
-`bionemo_ir/models/<family>/` is the **compute path** — how features
-become coordinates. It holds `modeling.py` (the top-level module, its
-`load_weights`, `get_pretrained_config`), `config.py`
-(the config tree and `PRETRAINED_CONFIG_REGISTRY`), and `convert.py` (upstream
-checkpoint names → internal ones).
+The **data path**, in `components/`, is how a request becomes a feature
+dict. For folding and scoring families, it holds subclasses of the base classes
+in `bionemo_ir/experimental/workflows/components.py` (context generators,
+transforms, feature generators, collators, tokenizer, feature factory,
+postprocessor) plus the pydantic `*Spec` objects that declare them in order. For
+generative design (`rfproteina/`), it holds the model's featurizer, sampler
+schedule, and restore/postprocessor alongside `modeling.py` (`RFProteina`, which
+runs directly under `DesignEngine`). Both halves
+read `const.py`. The package loads its network only when you use it, so the CPU
+stages import `components` without it.
 
 These model families are supported:
 
-| `models/<family>/` | Module classes                  | `pipeline/models/` | Model keys served                          |
-| ------------------ | ------------------------------- | ------------------ | ------------------------------------------ |
-| `boltz1/`          | `Boltz1`                        | yes                | `boltz-1`                                  |
-| `boltz2/`          | `Boltz2`, `Boltz2Affinity`      | yes                | `boltz-2`, `boltz-2-affinity`              |
-| `openfold2/`       | `OpenFold2`                     | yes                | every `openfold2_*` and `alphafold2_*` key |
-| `openfold3/`       | `OpenFold3`                     | yes                | `openfold3`                                |
-| `protenix/`        | `Protenix`                      | yes                | `protenix-v2`                              |
-| `rfproteina/`      | `RFProteina`, `RFProteinaTrunk` | no                 | `rfproteina` (`GenerativeSupportMatrix`)   |
+| `models/<family>/` | Module classes                  | `components/` | Model keys served                           |
+| ------------------ | ------------------------------- | ------------- | ------------------------------------------- |
+| `boltz1/`          | `Boltz1`                        | yes           | `boltz-1`                                   |
+| `boltz2/`          | `Boltz2`                        | yes           | `boltz-2`                                   |
+| `boltz2_affinity/` | `Boltz2Affinity`                | yes (scoring) | `boltz-2-affinity` (`ScoringSupportMatrix`) |
+| `openfold2/`       | `OpenFold2`                     | yes           | every `openfold2_*` and `alphafold2_*` key  |
+| `openfold3/`       | `OpenFold3`                     | yes           | `openfold3`                                 |
+| `protenix/`        | `Protenix`                      | yes           | `protenix-v2`                               |
+| `rfproteina/`      | `RFProteina`, `RFProteinaTrunk` | yes (design)  | `rfproteina` (`GenerativeSupportMatrix`)    |
 
 `openfold2/` is one compute path behind many keys: the AlphaFold2 and
 AlphaFold2-multimer keys are `OpenFold2` with a different pretrained config,
@@ -522,9 +545,9 @@ pipeline keeps the same shape from one request to the next:
   `SampleRepeater` re-runs a sub-list of collators and stacks the results,
   which is how resampling over one context is expressed.
 
-`TokenizerBase` and `FeatureFactoryBase` in `pipeline/base.py`
-document the order these run in
-(`context_generator → merger → transform` and
+`TokenizerBase` and `FeatureFactoryBase` in
+`bionemo_ir/experimental/workflows/components.py` document the order these run
+in (`context_generator → merger → transform` and
 `pre_init → feature_generator → merger → collator`).
 
 ### The Packed `__data__` Column
@@ -538,25 +561,33 @@ schema inference that is slow and error-prone. Only `__inference_error__` and
 
 The terminal writer stage sets `pack_output = False` and emits flat
 Arrow-friendly columns, since its output schema is flat. Packing lives in
-`pipeline/stages/base.py`; use `unpack_pipeline_row` there to read
+`workflows/stage.py`; use `unpack_pipeline_row` there to read
 packed rows. The same file also records per-stage wall time into
 `stage_timing_s` and captures per-row exceptions into `__inference_error__`
 rather than failing the batch — a bad request does not take down the run.
 
 ## Repository Map
 
-| Path                   | What lives there                                                        |
-| ---------------------- | ----------------------------------------------------------------------- |
-| `bionemo_ir/pipeline/` | stages, processors, engine, per-model data paths                        |
-| `bionemo_ir/models/`   | per-family compute paths (configs, modules, weight converters)          |
-| `bionemo_ir/_torch/`   | layers, transformers, attention backends, fused ops, graph optimization |
-| `bionemo_ir/configs/`  | `BaseConfig`, `AcceleratedConfig`, `EngineConfig`                       |
-| `bionemo_ir/data/`     | schemas, parsers (FASTA/A3M), writers (PDB/CIF)                         |
-| `bionemo_ir/hubs/`     | checkpoint and metadata resolution, support matrices                    |
-| `bionemo_ir/runtime/`  | backend and buffer helpers                                              |
-| `cpp/`                 | native extension build (CMake)                                          |
-| `3rdparty/`            | git submodules: pinned upstream references and `cutlass`                |
-| `examples/`, `tests/`  | folding demos and sample data; GPU test suite                           |
+| Path                                               | What lives there                                                                                |
+| -------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `bionemo_ir/experimental/workflows/`               | workflow contracts and programs; component contracts in `components.py`                         |
+| `bionemo_ir/experimental/workflows/stage.py`       | stage machinery, shared stage settings, program stage (`ProgramStage`)                          |
+| `bionemo_ir/experimental/workflows/processor/`     | executors (`base`, `pipelined`, `utils`)                                                        |
+| `bionemo_ir/experimental/workflows/adapter.py`     | `ProcessorAdapter` (`prep -> model -> post`) and adapter registry                               |
+| `bionemo_ir/experimental/workflows/config.py`      | `WorkflowConfig`, `ScorerSpec`, and strict section models                                       |
+| `bionemo_ir/experimental/workflows/workflow.py`    | `build_workflow`, `Workflow`, `WorkflowScorer`                                                  |
+| `bionemo_ir/experimental/workflows/tasks/folding/` | folding stages, `FoldingEngine`, `FoldingAdapter`, `FoldingEngineSpec`                          |
+| `bionemo_ir/experimental/workflows/tasks/design/`  | model-agnostic `DesignEngine`, `DesignAdapter`, stages, `DesignMetricsProvider`                 |
+| `bionemo_ir/experimental/workflows/tasks/scoring/` | model-agnostic `ScoringEngine`, `ScoringAdapter`, reader and writer stages                      |
+| `bionemo_ir/models/`                               | per family: network, `const.py`, data path (`components/`), `factory.py`                        |
+| `bionemo_ir/_torch/`                               | layers, transformers, attention backends, fused ops, graph optimization                         |
+| `bionemo_ir/configs/`                              | `BaseConfig`, `AcceleratedConfig`, `EngineConfig`                                               |
+| `bionemo_ir/data/`                                 | schemas (`basic`, `design`, `provider`, `scoring`), FASTA/A3M/CIF parsers, writers, `features/` |
+| `bionemo_ir/hubs/`                                 | checkpoint and metadata resolution, support matrices                                            |
+| `bionemo_ir/runtime/`                              | backend and buffer helpers                                                                      |
+| `cpp/`                                             | native extension build (CMake)                                                                  |
+| `3rdparty/`                                        | git submodules: pinned upstream references and `cutlass`                                        |
+| `examples/`, `tests/`                              | folding and design demos and sample data; CPU/GPU test suites                                   |
 
 ## Related
 

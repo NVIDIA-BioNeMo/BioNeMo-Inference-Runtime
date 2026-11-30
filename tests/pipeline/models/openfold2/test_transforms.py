@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold2.transforms import (
+from bionemo_ir.models.openfold2.components.transforms import (
     CastTo64BitInts,
     CorrectMsaRestypes,
     FixTemplatesAatype,

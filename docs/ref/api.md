@@ -9,7 +9,7 @@
 This is the public Python API for structure prediction with BioNeMo Inference
 Runtime (BioIR). It covers the two supported ways to run a model:
 
-1. **`build_processor`** — parse sequences and MSAs, featurize, run inference,
+1. **`build_workflow`** — parse sequences and MSAs, featurize, run inference,
    and write PDB/CIF. This is the production entry point.
 2. **Model constructor + `forward`** — construct an `nn.Module`, load weights,
    and call it on a feature dict you already have.
@@ -27,20 +27,19 @@ that model's code rather than every model family.
 
 | Goal                                                                                              | API                                                 |
 | ------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| Sequences / MSAs → PDB or CIF, including Ray multi-GPU                                            | [`build_processor`](#build_processor)               |
+| Sequences / MSAs → PDB or CIF, including Ray multi-GPU                                            | [`build_workflow`](#build_workflow)                 |
 | Inference on a feature dict you already have (custom dataloader, composing models) — not training | [Model constructor](#model-constructor-and-forward) |
 | Swap a Pairformer / DiT / Evoformer in *your* architecture, or port pairwise memory optimizations | [Custom architectures](#custom-architectures)       |
 
 Tokenizer and feature-factory objects from the registry are **pipeline specs**,
-not callables. They are wired by `build_processor`. There is no
+not callables. They are wired by `build_workflow`. There is no
 `tokenizer(request)` / `features.generate_features(...)` helper on the public
 surface; going from an [`InputRequest`](#input-requests) to a feature dict is
-what the processor is for.
+what the workflow processor is for.
 
 ## Input Requests
 
-The processor consumes a list of row dicts. Each row must include `record`,
-an [`InputRequest`][inputrequest]:
+Each folding prediction takes an [`InputRequest`][inputrequest]:
 
 ```python
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
@@ -282,17 +281,18 @@ dir; there is no bundled DNA JSON — DNA is the RNA shape with ACGT):
 Per-model coverage (monomer / MSA / templates / nucleic acids / ligands):
 [support matrix — models and data pipeline](support-matrix.md#models-and-data-pipeline).
 
-## `build_processor`
+## `build_workflow`
 
-`build_processor(config)` in
-`bionemo_ir.pipeline.processor.engine_proc` builds a five-stage pipeline:
+`build_workflow(config)` in `bionemo_ir.experimental.workflows` compiles a
+`WorkflowConfig` into a runnable `Workflow` backed by a five-stage pipeline:
 
 ```text
-Parser → Tokenizer → Feature generator → Folding engine → Writer
+Parser → Tokenizer → Feature generator → ProgramStage (FoldingEngine) → Writer
 ```
 
-It returns a `SerialProcessor` when `config.executor_backend is None`, or a
-Ray `Processor` when `config.executor_backend == "ray"`.
+`execution.backend` selects `"pipelined"` (default, overlapping CPU prep threads
+with the calling GPU thread), `"inline"` (single-threaded in-process serial
+execution), or `"ray"` (distributed Ray Data).
 
 Metadata (Boltz CCD + mols) and per-model `runtime_args` are filled in
 automatically if you omit them. Protenix CCD metadata resolves from local
@@ -304,19 +304,17 @@ User-supplied keys win over registry defaults.
 The sequence is the bundled T1031 monomer (same as
 [`examples/folding/run_demo.py`](../../examples/folding/run_demo.py)). The
 unpaired MSA is inlined as the query so the example runs without extra files;
-pass `MSARecord(path=...)` for a real a3m. `executor_backend` defaults to
-serial (`None`). Other Boltz-2 `runtime_args` come from the registry; only
-the sampling-step override is shown.
+pass `MSARecord(path=...)` for a real a3m. `ExecutionSpec(backend="inline")`
+runs every stage sequentially in process. Other Boltz-2 `runtime_args` come
+from the registry; only the sampling-step override is shown.
 
 ```python
 import json
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.processor.engine_proc import (
-    EngineProcessorConfig,
-    build_processor,
-)
-from bionemo_ir.pipeline.stages.configs import (
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
     FeatureGeneratorStageConfig,
     WriterStageConfig,
 )
@@ -336,24 +334,29 @@ request = InputRequest(
         )
     ],
 )
-rows = [{"record": request, "__record_id": request["input_id"]}]
 
-config = EngineProcessorConfig(
-    model_source="boltz-2",
-    runtime_args={"num_sampling_steps": 50},
-    feature_generator_stage=FeatureGeneratorStageConfig(
-        init_context={"random_seed": 42},
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(
+        model_source="boltz-2",
+        runtime_args={"num_sampling_steps": 50},
     ),
-    writer_stage=WriterStageConfig(output_path="output", format="cif"),
+    stages=FoldingStagesSpec(
+        feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": 42}),
+        writer=WriterStageConfig(output_path="output", format="cif"),
+    ),
+    execution=ExecutionSpec(backend="inline"),
 )
-row = build_processor(config)(rows)[0]
+with build_workflow(config) as workflow:
+    [result] = workflow.run([request])
+row = result.candidates[0].payload
 scores = json.loads(row["scores"])
 
 print(row["output_path"])  # output/T1031.cif
 print(scores["ptm"], round(sum(scores["plddt"]) / len(scores["plddt"]), 2))
 ```
 
-Each input row:
+Callers passing raw row dicts or an existing Ray `Dataset` can retrieve the
+row-level processor with `workflow.as_processor()`. Each input row has:
 
 | Key           | Required    | Meaning                                                                                                |
 | ------------- | ----------- | ------------------------------------------------------------------------------------------------------ |
@@ -368,7 +371,7 @@ Each input row:
 Ray is the recommended executor for **large inference on a GPU cluster**. Staged
 `map_batches` overlaps parser / tokenizer / featurizer / writer with GPU
 forwards, so pre- and post-processing latency is hidden behind the engine.
-Serial (`executor_backend=None`) automatically overlaps CPU preparation on a
+The default `"pipelined"` backend automatically overlaps CPU preparation on a
 worker thread with inference on the calling thread, without Ray. Device
 outputs buffer for the entire call; writer work starts after all device
 batches succeed. `stage_timing_s` holds each stage's own wall time; those
@@ -376,7 +379,9 @@ values no longer add up to the request's wall time.
 
 ```python
 import ray
-from bionemo_ir.pipeline.stages.configs import (
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
     EngineStageConfig,
     FeatureGeneratorStageConfig,
     ParallelismMode,
@@ -385,66 +390,51 @@ from bionemo_ir.pipeline.stages.configs import (
     WriterStageConfig,
 )
 
-config = EngineProcessorConfig(
-    model_source="boltz-2",
-    executor_backend="ray",
-    parser_stage=ParserStageConfig(compute=4),
-    tokenizer_stage=TokenizerStageConfig(compute=4, num_cpus=2),
-    feature_generator_stage=FeatureGeneratorStageConfig(
-        compute=8, num_cpus=4, init_context={"random_seed": 42}
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(model_source="boltz-2"),
+    stages=FoldingStagesSpec(
+        parser=ParserStageConfig(compute=4),
+        tokenizer=TokenizerStageConfig(compute=4, num_cpus=2),
+        feature_generator=FeatureGeneratorStageConfig(
+            compute=8, num_cpus=4, init_context={"random_seed": 42}
+        ),
+        engine=EngineStageConfig(
+            parallelism_mode=ParallelismMode.REPLICA,
+            compute=4,          # number of engine actors
+            num_gpus=1.0,       # GPUs reserved per actor
+            num_cpus=4,
+        ),
+        writer=WriterStageConfig(compute=4, output_path="output", format="cif"),
     ),
-    engine_stage=EngineStageConfig(
-        parallelism_mode=ParallelismMode.REPLICA,
-        compute=4,          # number of engine actors
-        num_gpus=1.0,       # GPUs reserved per actor
-        num_cpus=4,
-    ),
-    writer_stage=WriterStageConfig(
-        compute=4, output_path="output", format="cif"
-    ),
+    execution=ExecutionSpec(backend="ray"),
 )
-processor = build_processor(config)  # calls ray.init() if needed
-
-ds = ray.data.from_items(rows)
-out_rows = list(processor(ds).materialize().iter_rows())
+with build_workflow(config) as workflow:  # calls ray.init() if needed
+    results = workflow.run(requests)
+    # Or feed an existing Ray Dataset directly:
+    # out_rows = list(workflow.as_processor()(ray.data.from_items(rows)).materialize().iter_rows())
 ```
 
 `EngineStageConfig.compute * num_gpus` must not exceed visible GPUs, or
-`build_processor` raises `ValueError`.
+`build_workflow` raises `ValueError`. When `EngineStageConfig.compute` is
+omitted under Ray, BioIR sizes one engine actor per `num_gpus` across all
+visible GPUs.
 
-One-replica-per-GPU helper:
+### `WorkflowConfig` and `FoldingEngineSpec`
 
-```python
-config = EngineProcessorConfig.create_default_replica_mode_config(
-    model_source="boltz-2",
-    output_dir="output",
-    output_format="cif",
-)
-```
+`WorkflowConfig` splits model, stage, program, and execution settings cleanly.
+Pass only documented fields (`extra="forbid"`).
 
-That sets `executor_backend="ray"` and sizes CPU stages from
-`torch.cuda.device_count()`.
-
-### `EngineProcessorConfig`
-
-Inherits `ProcessorConfig`. Pass only documented fields.
-
-| Field                                                                                            | Default  | Role                                                                   |
-| ------------------------------------------------------------------------------------------------ | -------- | ---------------------------------------------------------------------- |
-| `model_source`                                                                                   | required | FoldingSupportMatrix key                                               |
-| `executor_backend`                                                                               | `None`   | `None` = serial; `"ray"` = Ray Data                                    |
-| `engine_kwargs`                                                                                  | `{}`     | Passed into the folding engine (refer to the following)                |
-| `runtime_args`                                                                                   | `{}`     | Merged on top of factory defaults, then forwarded to `model.forward`   |
-| `compact_confidence`                                                                             | `True`   | Model-specific confidence reduction; preserve pipeline scores and maps |
-| `metadata`                                                                                       | `None`   | `{ccd_path, mol_dir, …}`. Auto-loaded when omitted                     |
-| `metadata_loader`                                                                                | `None`   | Callable used when `metadata` is omitted                               |
-| `parser_stage` / `tokenizer_stage` / `feature_generator_stage` / `engine_stage` / `writer_stage` | `True`   | `bool`, `dict`, or the matching `*StageConfig`                         |
-| `batch_size`                                                                                     | `1`      | Rows per `map_batches` call                                            |
-| `concurrency`                                                                                    | `1`      | Default actor pool size for CPU stages                                 |
-| `should_continue_on_error`                                                                       | `False`  | If `True`, failed rows get `__inference_error__` instead of raising    |
-| `max_concurrent_batches`                                                                         | `8`      | Ray engine-stage overlap                                               |
-| `runtime_env`                                                                                    | `None`   | Ray runtime env                                                        |
-| `accelerator_type`                                                                               | `None`   | Optional Ray accelerator label                                         |
+| Section     | Key fields                                                                                | Role                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `engine`    | `model_source` (required `FoldingSupportMatrix` key)                                      | Selects registered folding model, tokenizer, and feature factory       |
+|             | `engine_kwargs` (`{}`), `runtime_args` (`{}`)                                             | Passed to `FoldingEngine` and merged over factory runtime defaults     |
+|             | `compact_confidence` (`True`)                                                             | Model-specific confidence reduction; preserves pipeline scores and maps|
+|             | `all_samples` (`False`)                                                                   | Read out every diffusion sample, best first, not the best one alone    |
+|             | `metadata` (`None`), `metadata_loader` (`None`)                                           | `{ccd_path, mol_dir, …}` dict or loader; auto-loaded when omitted      |
+| `stages`    | `parser`, `tokenizer`, `feature_generator`, `engine`, `writer` (`True`, `dict`, or spec)  | Stage-specific configs and Ray worker placement                        |
+| `execution` | `backend` (`"pipelined"`, `"inline"`, `"ray"`), `prefetch` (`2`), `batch_size` (`1`)      | Executor selection and CPU stage sizing                                |
+|             | `concurrency` (`1`), `max_concurrent_batches` (`8`), `should_continue_on_error` (`False`) | Worker pool sizing and error-reporting policy                          |
+|             | `runtime_env` (`None`), `accelerator_type` (`None`), `max_pending_requests` (`None`)      | Ray runtime env, accelerator label, and per-engine queue bound         |
 
 `compact_confidence=True` (the pipeline default) copies the resolved model
 config and sets `compact_output=True` on every supported model, keeping the
@@ -465,8 +455,8 @@ retain their existing behavior.
 - Protenix drops trunk archives, skips unused distogram, PDE, and resolved
   heads, and omits unused chain summaries while keeping pLDDT, PAE, global
   pTM/ipTM, and clash checks for sample ranking.
-- Boltz-2 affinity inherits Boltz-2 confidence reduction. It still requires an
-  external feature pipeline.
+- Boltz-2 affinity inherits Boltz-2 confidence reduction. Run it through the
+  `scoring` adapter ([Workflows — Scoring](workflows.md#scoring)).
 
 The streamed OF2, OF3, and Boltz paths require uncaptured inference; confidence
 graph capture retains raw execution. Row projection shapes and reduction devices
@@ -502,13 +492,13 @@ share `compute`, `num_cpus`, `memory`, `batch_size`, `drop_keys`. Extra fields:
 - **Engine:** `parallelism_mode=ParallelismMode.REPLICA`, `num_gpus` (default
   `1.0`).
 
-All five stages always run. The `enabled` flag on a stage config is not a
-public way to skip a stage.
+All five stages always run. `enabled=False` or `False` on a folding stage field
+is rejected by `FoldingStagesSpec`.
 
 ### Runtime Args
 
-`build_processor` starts from `get_default_runtime_args(model_source)` and
-overlays `config.runtime_args`. Only pass keys the model's `forward` accepts.
+`build_workflow` starts from `get_default_runtime_args(model_source)` and
+overlays `engine.runtime_args`. Only pass keys the model's `forward` accepts.
 
 #### Boltz-1 / Boltz-2
 
@@ -581,8 +571,8 @@ model use. To run eagerly instead:
 - One call: run it inside `with eager_graphs():`, imported from
   `bionemo_ir._torch.graph_optimization`.
 - Live model: set `model.get_submodule(model.GRAPH_REGIONS[role]).enabled`
-  to `False`. A serial processor exposes its live model as
-  `processor.get_stage_udf("FoldingEngineStage").folding.engine.model`.
+  to `False`. An inline processor exposes its live model as
+  `processor.get_stage_udf("ProgramStage").engine.model`.
 
 ```python
 from bionemo_ir.models.boltz2 import Boltz2
@@ -628,26 +618,33 @@ The writer is the terminal stage (`update_row=False`). Each output row:
 | `model_inference_time` | `float`       | Present when `profile_inference=True`                                            |
 | `__inference_error__`  | `dict`        | `{error_msg, traceback}` when `should_continue_on_error=True` and the row failed |
 
-`scores` always includes pLDDT / pTM / ipTM / PAE when the model produces
-them. Boltz-2 adds extras such as `confidence_score`, `complex_plddt`,
-`ligand_iptm`, `protein_iptm`, `pde`.
+`scores` includes pLDDT / pTM / ipTM / PAE when the model produces them, and
+nothing else: extras that some models keep on the output, such as Boltz-2's
+`confidence_score`, `complex_plddt`, `ligand_iptm` and `pde`, are not written.
 
 A sidecar `{id}_scores.json` is written next to the structure when
 `output_path` is set.
 
+A workflow row adds `__considered__`, `__program_metrics__` and the seed columns
+`random_seed`, `rng_mode` and `sampling_seed`. A request whose program kept
+several structures (`BestOfN` with `keep` above 1) gets a directory,
+`{id}/{candidate_id}.{ext}`, and `__candidates__`, a JSON list with one entry
+per structure; the columns above describe the best one. The layout and the entry
+fields are in [Workflows](workflows.md#processor-adapters).
+
 ### Errors
 
-With the default `should_continue_on_error=False`, a failed forward raises
-`FoldingPredictionError` from
-`bionemo_ir.pipeline.stages.engine_stage`. The original exception is
-`__cause__`.
+With the default `should_continue_on_error=False`, a failed forward inside
+`workflow.as_processor()` or `workflow.run()` raises `ProgramStageError` from
+`bionemo_ir.experimental.workflows` wrapping `FoldingPredictionError` or the
+underlying model error in `__cause__`.
 
 ```python
-from bionemo_ir.pipeline.stages.engine_stage import FoldingPredictionError
+from bionemo_ir.experimental.workflows import ProgramStageError
 
 try:
-    outputs = processor(rows)
-except FoldingPredictionError as exc:
+    results = workflow.run(requests)
+except ProgramStageError as exc:
     raise (exc.__cause__ or exc) from None
 ```
 
@@ -858,7 +855,7 @@ internally; external model adapters can use the same boundary directly.
 If you already have a trained PyTorch model and want BioIR's optimized
 Pairformer, diffusion transformer, or Evoformer in place of your module — not
 the full folding pipeline — construct the layer, remap weights, and swap it
-in. That path does not use `build_processor`.
+in. That path does not use `build_workflow`.
 
 For the walkthrough, refer to
 [Accelerate a Custom Model](../advanced/accelerate-custom-model.md). The

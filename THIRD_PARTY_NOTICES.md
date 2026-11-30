@@ -55,7 +55,7 @@ this software and the retrieved materials at your own risk.
   - License: Apache-2.0; see [`LICENSE`][bioir-license]
   - Source: [Ray pipeline stage][ray-stage]
   - Distribution: adapted code ships in
-    `bionemo_ir/pipeline/stages/base.py`
+    `bionemo_ir/experimental/workflows/stage.py`
 
 - **vLLM source excerpt**
   - Version: source excerpt; no upstream release pin
@@ -338,6 +338,11 @@ wheel. Their package-provided license and notice files remain authoritative.
   - License: MIT; see [`LICENSES/MIT.txt`][mit]
   - Source and license: [Pydantic][pydantic]
 
+- **safetensors**
+  - Copyright: Hugging Face and contributors
+  - License: Apache-2.0; see [`LICENSE`][bioir-license]
+  - Source and license: [safetensors][safetensors]
+
 ## NVIDIA-Licensed Runtime Dependencies
 
 These NVIDIA packages are included in the component inventory but are not
@@ -461,6 +466,7 @@ resolved operating-system and base-image package closure.
 [ray]: https://github.com/ray-project/ray
 [ray-stage]: https://github.com/ray-project/ray/blob/ray-2.53.0/python/ray/llm/_internal/batch/stages/base.py
 [rdkit]: https://github.com/rdkit/rdkit
+[safetensors]: https://github.com/huggingface/safetensors
 [scipy]: https://github.com/scipy/scipy
 [setuptools]: https://github.com/pypa/setuptools
 [tensorrt-llm]: https://github.com/NVIDIA/TensorRT-LLM

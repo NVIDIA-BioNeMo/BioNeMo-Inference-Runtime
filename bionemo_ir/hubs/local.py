@@ -26,6 +26,7 @@ import torch
 
 from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as GenSupMat
+from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,7 @@ BOLTZ_MODEL_NAMES = frozenset(
     {
         SupMat.Boltz1,
         SupMat.Boltz2,
-        SupMat.Boltz2Affinity,
+        ScoreSupMat.Boltz2Affinity,
     }
 )
 PROTENIX_MODEL_NAMES = frozenset(
@@ -61,7 +62,7 @@ LOCAL_CHECKPOINTS = {
         weights_only=True,
         state_dict_key="state_dict",
     ),
-    SupMat.Boltz2Affinity: LocalCheckpoint(
+    ScoreSupMat.Boltz2Affinity: LocalCheckpoint(
         env="BOLTZ2_AFFINITY_CKPT",
         weights_only=True,
         state_dict_key="state_dict",
@@ -222,6 +223,32 @@ def _resolve_checkpoint_path(checkpoint_path: str | Path | None, env_name: str, 
     return Path(filepath) if filepath else None
 
 
+def register_checkpoint(name: str, checkpoint: LocalCheckpoint) -> None:
+    """Register where the local checkpoint of ``name`` comes from, for a model that is not one of the shipped names.
+
+    ``name`` is then a key of :data:`LOCAL_CHECKPOINTS`, so :func:`resolve_local_checkpoint_path` reads its
+    environment variable and the staged cache like it does for a shipped model. Registering the same checkpoint
+    again is a no-op.
+
+    Raises:
+        ValueError: ``name`` already holds a different checkpoint.
+    """
+    existing = LOCAL_CHECKPOINTS.get(name)
+    if existing is not None and existing != checkpoint:
+        raise ValueError(f"a local checkpoint is already registered for {name!r}: {existing}")
+    LOCAL_CHECKPOINTS[name] = checkpoint
+
+
+def _registered_checkpoint(name: str) -> LocalCheckpoint:
+    try:
+        return LOCAL_CHECKPOINTS[name]
+    except KeyError:
+        raise ValueError(
+            f"no local checkpoint is registered for {name!r}; call register_checkpoint (registered: "
+            f"{sorted(LOCAL_CHECKPOINTS)})"
+        ) from None
+
+
 def resolve_local_checkpoint_path(
     name: str,
     checkpoint_path: str | Path | None = None,
@@ -342,7 +369,7 @@ def _resolve_local_checkpoint(
     HuggingFace repo in :func:`hubs.load_hf_weights`. Either way it is a name,
     never a path: a `Path` would be read as an env var and silently miss.
     """
-    default_repo_id = _checkpoint_env(LOCAL_CHECKPOINTS[name])
+    default_repo_id = _checkpoint_env(_registered_checkpoint(name))
     if cache_path is not None:
         return cache_path, default_repo_id
     if repo_id is not None:
@@ -368,7 +395,7 @@ def load_local_weights(
     repo_id: str | None = None,
 ) -> io.BytesIO | dict[str]:
     """Load a checkpoint from the local filesystem"""
-    checkpoint = LOCAL_CHECKPOINTS[name]
+    checkpoint = _registered_checkpoint(name)
     state_dict_key = checkpoint.state_dict_key
     weights_only = checkpoint.weights_only
     filepath, default_repo_id = _resolve_local_checkpoint(name, cache_path, repo_id)

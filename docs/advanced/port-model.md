@@ -264,7 +264,7 @@ smoke check. Compare the written structures and scores with upstream under
 the same settings and ground truth.
 
 A compute-only port can be useful when explicitly requested. Report that
-boundary and its feature-loading entrypoint; do not claim `build_processor`
+boundary and its feature-loading entrypoint; do not claim `build_workflow`
 support until the data path, registry, and writer have been exercised.
 
 [registry]: port-data-pipeline.md#register-the-model

@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-import bionemo_ir.pipeline.models.openfold2.const as rc
+import bionemo_ir.models.openfold2.const as rc
 from bionemo_ir._torch.modules.openfold2.utils.geometry import rigid_matrix_vector
 from bionemo_ir._torch.utils import batched_gather
 

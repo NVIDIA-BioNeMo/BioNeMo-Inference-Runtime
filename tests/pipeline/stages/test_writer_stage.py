@@ -22,7 +22,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-from bionemo_ir.pipeline.stages.writer_stage import WriterStage, WriterUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.writer_stage import WriterStage, WriterUDF
 
 
 @pytest.fixture
@@ -376,7 +376,7 @@ class TestWriterUDFLigandAtomIdentity:
 
     @staticmethod
     def _ligand_row():
-        from bionemo_ir.pipeline.utils.atom import scatter_flat_atoms_to_folding_layout
+        from bionemo_ir.data.features.atom import scatter_flat_atoms_to_folding_layout
 
         # Names as the Boltz2 SMILES builder emits them for NAG.
         names = ["C24", "C22", "O16", "N23", "C29"]

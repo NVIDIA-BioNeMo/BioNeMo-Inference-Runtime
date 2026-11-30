@@ -30,7 +30,7 @@ from pathlib import Path
 
 import pytest
 
-from bionemo_ir.pipeline.models.boltz2.template_logic import (
+from bionemo_ir.models.boltz2.components.template_logic import (
     Alignment,
     TemplateMatch,
     _load_modified_mol,

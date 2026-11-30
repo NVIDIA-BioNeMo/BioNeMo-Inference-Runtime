@@ -47,7 +47,7 @@ def get_all_residue_types(model: str, include_gap: bool = True) -> list[ResType]
         return ret
     elif "boltz" in model:
         # Order must match boltz2's ``tokens`` table in
-        # pipeline/models/boltz2/const.py (33 entries):
+        # models/boltz2/const.py (33 entries):
         #   idx 23-26: A, G, C, U  (biological purine-first order, NOT alphabetical)
         #   idx 28-31: DA, DG, DC, DT
         # The model emits residue_type indices against THIS table; if the
@@ -65,7 +65,7 @@ def get_all_residue_types(model: str, include_gap: bool = True) -> list[ResType]
             + [ResTypes.DX]
         )
     elif "openfold3" in model or "protenix" in model:
-        # Order must match RESTYPES_3 in pipeline/models/openfold3/const.py (32 types):
+        # Order must match RESTYPES_3 in models/openfold3/const.py (32 types):
         #   idx 21-25: A, G, C, U, N   idx 26-30: DA, DG, DC, DT, DN
         # ResTypes has no RN (RNA any-nucleotide) or DN (DNA any-nucleotide) entries;
         # RX and DX (unknown) are used as stand-ins for indices 25 and 30.
@@ -86,7 +86,11 @@ def get_all_residue_types(model: str, include_gap: bool = True) -> list[ResType]
             ResTypes.GAP,
         ]
     else:
-        raise ValueError(f"Invalid model: {model}")
+        raise ValueError(
+            f"Invalid model: {model}. The vocabulary follows the model name, which must contain 'openfold2', "
+            "'alphafold2', 'boltz', 'openfold3' or 'protenix'. A derived model under another name sets "
+            "ModelComponentsFactory.vocabulary_family to the shipped model it shares a vocabulary with."
+        )
 
 
 @lru_cache

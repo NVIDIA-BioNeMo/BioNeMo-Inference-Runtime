@@ -25,5 +25,5 @@ DEFAULT_SEED = 42
 def seed_everything(seed: int = DEFAULT_SEED) -> None:
     """Mirror the pipeline pre_init tri-seeding convention."""
     random.seed(seed)
-    np.random.seed(seed)
+    np.random.seed(seed % 2**32)  # NumPy takes 32-bit seeds; the workflow runtime's are 63-bit
     torch.manual_seed(seed)

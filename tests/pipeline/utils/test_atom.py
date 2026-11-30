@@ -17,8 +17,7 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold3.common import encode_atom_name_chars as encode_atom_name_chars_openfold3
-from bionemo_ir.pipeline.utils.atom import (
+from bionemo_ir.data.features.atom import (
     ATOM_NAME_TO_FOLDING_INDEX,
     NUM_FOLDING_ATOM_TYPES,
     decode_atom_name_chars,
@@ -29,6 +28,7 @@ from bionemo_ir.pipeline.utils.atom import (
     scatter_flat_atoms_to_folding_layout,
     to_numpy,
 )
+from bionemo_ir.models.openfold3.components.common import encode_atom_name_chars as encode_atom_name_chars_openfold3
 
 
 def test_atom_name_codec_is_shared_with_openfold3():

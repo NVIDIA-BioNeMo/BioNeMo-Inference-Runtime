@@ -62,10 +62,10 @@ from bionemo_ir._torch.utils import (
     tensor_tree_map,
 )
 from bionemo_ir.configs import BaseConfig
+from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs import load_weights as load_weights_from_hubs
 from bionemo_ir.models.openfold3.config import PRETRAINED_CONFIG_REGISTRY
 from bionemo_ir.models.openfold3.convert import convert_hf_openfold3_torch
-from bionemo_ir.registry import SupMat
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin
 

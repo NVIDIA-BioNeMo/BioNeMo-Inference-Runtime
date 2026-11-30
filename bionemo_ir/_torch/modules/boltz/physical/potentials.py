@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 import torch
 
 from bionemo_ir._torch.modules.boltz.loss.diffusion import weighted_rigid_align
-from bionemo_ir.pipeline.models.boltz2.const import num_elements, vdw_radii
+from bionemo_ir.models.boltz2.const import num_elements, vdw_radii
 
 from .schedules import ExponentialInterpolation, ParameterSchedule, PiecewiseStepFunction
 from .steering import BoltzSteeringParams

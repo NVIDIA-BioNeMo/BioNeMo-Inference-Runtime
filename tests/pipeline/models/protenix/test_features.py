@@ -26,12 +26,12 @@ import torch
 from bionemo_ir.data.utils import get_all_atom_types, get_all_residue_types
 from bionemo_ir.data.writers.cif_writer import CIFWriter
 from bionemo_ir.data.writers.pdb_writer import PDBWriter
-from bionemo_ir.pipeline.models.protenix.msa import alignment_rows
-from bionemo_ir.pipeline.models.protenix.postprocessor import PostProcessor
+from bionemo_ir.models.protenix.components.msa import alignment_rows
+from bionemo_ir.models.protenix.components.postprocessor import PostProcessor
 from tests.pipeline.models.protenix.golden_io import build_conformer_dir, load_tensors
 
 if TYPE_CHECKING:
-    from bionemo_ir.pipeline.models.protenix.structure import ComponentStore
+    from bionemo_ir.models.protenix.components.structure import ComponentStore
 
 
 def test_msa_insertions_and_duplicate_rows() -> None:
@@ -60,7 +60,7 @@ def test_msa_insertions_and_duplicate_rows() -> None:
 
 @pytest.mark.parametrize("writer_class,extension", [(CIFWriter, "cif"), (PDBWriter, "pdb")])
 def test_ranking_and_ion_atom_identity(tmp_path: Path, writer_class: type, extension: str) -> None:
-    from bionemo_ir.pipeline.utils.atom import encode_atom_name_chars_one_hot
+    from bionemo_ir.data.features.atom import encode_atom_name_chars_one_hot
 
     # Calcium (Z=20) shares the atom name CA with an alpha carbon.
     batch = {
@@ -97,7 +97,7 @@ def test_ranking_and_ion_atom_identity(tmp_path: Path, writer_class: type, exten
 
 
 def test_real_template_geometry_matches_upstream() -> None:
-    from bionemo_ir.pipeline.models.protenix.templates import template_geometry
+    from bionemo_ir.models.protenix.components.templates import template_geometry
 
     reference = load_tensors(Path(__file__).parent / "data/2lwu_template_golden.json")
     actual = template_geometry(
@@ -130,7 +130,7 @@ def _golden_polymers(sample: dict) -> list[dict]:
 
 def _assemble_per_residue(store: "ComponentStore", sequence: str, kind: str) -> struc.AtomArray:
     """Reference polymer: fresh components, leaving atoms removed, links added bond by bond."""
-    from bionemo_ir.pipeline.models.protenix.const import DNA_CODES, PROTEIN_CODES, RNA_CODES
+    from bionemo_ir.models.protenix.const import DNA_CODES, PROTEIN_CODES, RNA_CODES
 
     alphabet = {"protein": PROTEIN_CODES, "rna": RNA_CODES, "dna": DNA_CODES}[kind]
     parts = []
@@ -153,7 +153,7 @@ def _assemble_per_residue(store: "ComponentStore", sequence: str, kind: str) -> 
 
 @pytest.mark.parametrize("sequence,kind", [("CHKMWYC", "protein"), ("M", "protein"), ("ACGUA", "rna"), ("TGCA", "dna")])
 def test_polymer_atoms_match_per_residue_assembly(tmp_path: Path, sequence: str, kind: str) -> None:
-    from bionemo_ir.pipeline.models.protenix.structure import ComponentStore, polymer_atoms
+    from bionemo_ir.models.protenix.components.structure import ComponentStore, polymer_atoms
 
     mol_dir = build_conformer_dir(_DATA / "multimol_conformers_golden.json", tmp_path / "mols")
     store = ComponentStore({"ccd_mols_path": str(mol_dir)})
@@ -178,10 +178,10 @@ def _pairwise_by_group(positions: torch.Tensor, groups: torch.Tensor) -> list[to
 def test_features_match_upstream_release(tmp_path: Path) -> None:
     import json
 
+    from bionemo_ir.data.features.rng import _feature_rng
     from bionemo_ir.models.protenix import Protenix
-    from bionemo_ir.pipeline.models.protenix.feature_context import ProtenixContextGenerator
-    from bionemo_ir.pipeline.models.protenix.feature_factory import FeatureFactory
-    from bionemo_ir.pipeline.utils._rng import _feature_rng
+    from bionemo_ir.models.protenix.components.feature_context import ProtenixContextGenerator
+    from bionemo_ir.models.protenix.components.feature_factory import FeatureFactory
 
     provenance = json.loads((_DATA / "multimol_features.json").read_text())
     reference = load_tensors(_DATA / "multimol_features_golden.json")
@@ -219,7 +219,7 @@ def test_conformer_split_writes_only_loadable_names(
     import pickle
 
     import bionemo_ir
-    from bionemo_ir.pipeline.models.protenix.structure import conformer_dir
+    from bionemo_ir.models.protenix.components.structure import conformer_dir
 
     monkeypatch.setattr(bionemo_ir, "CACHE_DIR", tmp_path / "cache")
     source = tmp_path / "mols.pkl"
@@ -240,7 +240,7 @@ def test_conformer_split_refuses_code_globals(tmp_path: Path, monkeypatch: pytes
     import pickle
 
     import bionemo_ir
-    from bionemo_ir.pipeline.models.protenix.structure import conformer_dir
+    from bionemo_ir.models.protenix.components.structure import conformer_dir
 
     monkeypatch.setattr(bionemo_ir, "CACHE_DIR", tmp_path / "cache")
     source = tmp_path / "mols.pkl"
@@ -254,7 +254,7 @@ def test_component_directory_refuses_code_globals(tmp_path: Path) -> None:
     import pickle
 
     from bionemo_ir.data.utils import load_component_mol
-    from bionemo_ir.pipeline.models.protenix.structure import conformer_dir
+    from bionemo_ir.models.protenix.components.structure import conformer_dir
 
     (tmp_path / "ATP.pkl").write_bytes(pickle.dumps(_CodeGlobal()))
     with pytest.raises(pickle.UnpicklingError, match="builtins.print"):
@@ -262,7 +262,7 @@ def test_component_directory_refuses_code_globals(tmp_path: Path) -> None:
 
 
 def test_context_defers_metadata_loading_until_worker_preparation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from bionemo_ir.pipeline.models.protenix import feature_context
+    from bionemo_ir.models.protenix.components import feature_context
 
     calls = []
     monkeypatch.setattr(feature_context, "ComponentStore", lambda metadata: calls.append(metadata) or object())
@@ -283,7 +283,7 @@ def test_msa_rejects_inconsistent_aligned_width(row: str) -> None:
 
 
 def test_templates_reject_pdb() -> None:
-    from bionemo_ir.pipeline.models.protenix.templates import _template_hits
+    from bionemo_ir.models.protenix.components.templates import _template_hits
 
     with pytest.raises(ValueError, match="mmCIF"):
         _template_hits("ACDEF", [{"content": "ATOM", "format": "pdb"}], 4)
@@ -317,9 +317,9 @@ def test_data_config_rejects_nonpositive_limits(field: str, value: int) -> None:
 def test_msa_query_survives_one_row_budget_and_disabled_rna(kind: str, sequences: list[str]) -> None:
     from types import SimpleNamespace
 
+    from bionemo_ir.models.protenix.components.msa import MsaFeatureGenerator
     from bionemo_ir.models.protenix.config import ProtenixConfig
-    from bionemo_ir.pipeline.models.protenix.const import MSA_PROTEIN_SEQ_TO_ID, MSA_RNA_SEQ_TO_ID
-    from bionemo_ir.pipeline.models.protenix.msa import MsaFeatureGenerator
+    from bionemo_ir.models.protenix.const import MSA_PROTEIN_SEQ_TO_ID, MSA_RNA_SEQ_TO_ID
 
     chains = [
         {
@@ -343,7 +343,7 @@ def test_msa_query_survives_one_row_budget_and_disabled_rna(kind: str, sequences
 
 @pytest.mark.parametrize(("modified_as_unknown", "sequence"), [(False, "MR"), (True, "XR")])
 def test_template_sequence_spells_modified_residues(modified_as_unknown: bool, sequence: str) -> None:
-    from bionemo_ir.pipeline.models.openfold3.template_logic import TemplateParsing, extract_template_chains
+    from bionemo_ir.models.openfold3.components.template_logic import TemplateParsing, extract_template_chains
 
     content = (Path(__file__).parents[1] / "openfold2/data/minimal_template.cif").read_text()
     chains = extract_template_chains(content, parsing=TemplateParsing(modified_as_unknown=modified_as_unknown))
@@ -353,7 +353,7 @@ def test_template_sequence_spells_modified_residues(modified_as_unknown: bool, s
 def test_template_altlocs_follow_biopython_per_atom_choice() -> None:
     import biotite.structure as struc
 
-    from bionemo_ir.pipeline.models.openfold3.template_logic import _first_highest_occupancy
+    from bionemo_ir.models.openfold3.components.template_logic import _first_highest_occupancy
 
     # CA ties (first listed wins); OG prefers the higher-occupancy second location.
     atoms = struc.array(
@@ -368,7 +368,7 @@ def test_template_altlocs_follow_biopython_per_atom_choice() -> None:
 
 @pytest.mark.parametrize("kind,query", [("protein", "ACDEF"), ("rna", "ACGUU")])
 def test_msa_preserves_insertions_and_species(kind: str, query: str) -> None:
-    from bionemo_ir.pipeline.models.protenix.const import MSA_PROTEIN_SEQ_TO_ID, MSA_RNA_SEQ_TO_ID
+    from bionemo_ir.models.protenix.const import MSA_PROTEIN_SEQ_TO_ID, MSA_RNA_SEQ_TO_ID
 
     mapping = MSA_PROTEIN_SEQ_TO_ID if kind == "protein" else MSA_RNA_SEQ_TO_ID
     raw = ["aa" + query + "zzz", query[:2] + "bbb" + query[2:]]
@@ -392,7 +392,7 @@ def test_template_reader_retains_requested_atoms() -> None:
     import biotite.structure as struc
     from biotite.structure.io import pdbx
 
-    from bionemo_ir.pipeline.models.openfold3.template_logic import TemplateParsing, extract_template_chains
+    from bionemo_ir.models.openfold3.components.template_logic import TemplateParsing, extract_template_chains
 
     atoms = struc.AtomArray(6)
     atoms.chain_id[:] = "A"
@@ -416,7 +416,7 @@ def test_template_reader_retains_requested_atoms() -> None:
 def test_collator_keeps_token_identity() -> None:
     from types import SimpleNamespace
 
-    from bionemo_ir.pipeline.models.protenix.feature_collators import ProtenixFeatureCollator
+    from bionemo_ir.models.protenix.components.feature_collators import ProtenixFeatureCollator
 
     features = {"atom_to_token_idx": torch.tensor([0, 0, 1, 2])}
     # A CCD ligand named like a residue (TYR) is tokenized as protein but written as a non-polymer.

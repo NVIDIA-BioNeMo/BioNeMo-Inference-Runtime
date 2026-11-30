@@ -20,8 +20,8 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.boltz2.const import prot_letter_to_token, token_ids
-from bionemo_ir.pipeline.models.boltz2.featurizer import _msa_from_parsed
+from bionemo_ir.models.boltz2.components.featurizer import _msa_from_parsed
+from bionemo_ir.models.boltz2.const import prot_letter_to_token, token_ids
 
 RAW = ["ACD", "KaLbM", "AC", "ccPQRd", "A-CD", "ıſé", "AéCD", "ÄCD", "ACßD", "KLM", "WYV", "xxWYVx"]
 

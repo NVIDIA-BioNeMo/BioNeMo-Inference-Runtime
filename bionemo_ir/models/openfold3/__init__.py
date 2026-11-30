@@ -13,10 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""OpenFold3 model package.
+"""OpenFold-3: network, configuration, constants and data pipeline.
 
-Attributes load on first access, so importing ``config`` or ``convert`` alone
-does not build the model.
+Exports load on first use, so importing a submodule such as ``const`` or ``components`` does not
+load the network.
 """
 
 from importlib import import_module

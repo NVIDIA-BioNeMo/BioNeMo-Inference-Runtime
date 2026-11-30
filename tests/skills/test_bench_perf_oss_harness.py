@@ -102,7 +102,7 @@ def _result(backend, samples):
 
 def _write_results(results, bioir, eager, compiled=None):
     results.mkdir(parents=True, exist_ok=True)
-    (results / "bioir_forward.json").write_text(json.dumps(_result("bioir_build_processor", bioir)))
+    (results / "bioir_forward.json").write_text(json.dumps(_result("bioir_build_workflow", bioir)))
     (results / "oss_eager.json").write_text(json.dumps(_result("oss_eager", eager)))
     if compiled is not None:
         (results / "oss_compile.json").write_text(json.dumps(_result("oss_compile", compiled)))
@@ -154,7 +154,7 @@ def test_speedup_skips_rows_not_ok_on_both_sides(tmp_path):
 def test_valid_results_have_no_problems():
     samples = {"a": _row(100, 1.0), "b": _row(300, 2.0, dockq=0.6, dockq_status="ok")}
     files = {
-        "bioir": _result("bioir_build_processor", copy.deepcopy(samples)),
+        "bioir": _result("bioir_build_workflow", copy.deepcopy(samples)),
         "eager": _result("oss_eager", copy.deepcopy(samples)),
         "compile": _result("oss_compile", copy.deepcopy(samples)),
     }
@@ -180,19 +180,19 @@ def test_valid_results_have_no_problems():
 def test_bad_row_is_reported(change, message):
     row = _row(100, 1.0)
     row.update(change)
-    data = _result("bioir_build_processor", {"a": row})
+    data = _result("bioir_build_workflow", {"a": row})
     assert any(message in p for p in check.check_file(data))
 
 
 def test_file_telemetry_must_cover_every_ok_row():
-    data = _result("bioir_build_processor", {"a": _row(100, 1.0), "b": _row(300, 2.0)})
+    data = _result("bioir_build_workflow", {"a": _row(100, 1.0), "b": _row(300, 2.0)})
     data["gpu_telemetry"]["n_ok"] = 1
     assert any("gpu_telemetry.n_ok must be 2" in p for p in check.check_file(data))
 
 
 @pytest.mark.parametrize("key", ["n_templates_supplied", "n_templates_attached"])
 def test_boolean_counts_are_rejected(key):
-    data = _result("bioir_build_processor", {"a": _row(100, 1.0, **{key: True})})
+    data = _result("bioir_build_workflow", {"a": _row(100, 1.0, **{key: True})})
     assert any("n_templates_attached <= n_templates_supplied" in p for p in check.check_file(data))
 
 
@@ -202,7 +202,7 @@ def test_boolean_compile_delta_is_rejected():
 
 
 def test_malformed_samples_are_reported_not_raised():
-    good = _result("bioir_build_processor", {"a": _row(100, 1.0)})
+    good = _result("bioir_build_workflow", {"a": _row(100, 1.0)})
     listed = _result("oss_eager", {"a": _row(100, 1.0)})
     listed["samples"] = [listed["samples"]["a"]]
     bad_row = _result("oss_eager", {"a": _row(100, 1.0)})
@@ -220,7 +220,7 @@ def test_compile_recapture_on_measured_forward_is_reported():
 
 
 def test_sides_must_agree_on_samples_and_templates():
-    bioir = _result("bioir_build_processor", {"a": _row(100, 1.0, n_templates_supplied=4, n_templates_attached=4)})
+    bioir = _result("bioir_build_workflow", {"a": _row(100, 1.0, n_templates_supplied=4, n_templates_attached=4)})
     eager = _result(
         "oss_eager",
         {"a": _row(100, 1.0, n_templates_supplied=4, n_templates_attached=3), "b": _row(300, 1.0)},

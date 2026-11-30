@@ -24,8 +24,8 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem.rdDistGeom import EmbedParameters
 
-from bionemo_ir.pipeline.models.openfold3 import feature_context as fc
-from bionemo_ir.pipeline.models.openfold3.const import _PROTEIN_1TO3
+from bionemo_ir.models.openfold3.components import feature_context as fc
+from bionemo_ir.models.openfold3.const import _PROTEIN_1TO3
 
 
 @pytest.fixture(autouse=True)

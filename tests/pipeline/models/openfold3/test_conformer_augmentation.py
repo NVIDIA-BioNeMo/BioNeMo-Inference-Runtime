@@ -20,9 +20,9 @@ import pytest
 import torch
 
 from bionemo_ir._torch.layers.random_augmentation import centre_random_augmentation
-from bionemo_ir.pipeline.models.openfold3.common import centre_random_augmentation_blocks
-from bionemo_ir.pipeline.models.openfold3.const import NUM_ELEMENT_CLASSES
-from bionemo_ir.pipeline.models.openfold3.feature_generators import ConformerFeatureGenerator
+from bionemo_ir.models.openfold3.components.common import centre_random_augmentation_blocks
+from bionemo_ir.models.openfold3.components.feature_generators import ConformerFeatureGenerator
+from bionemo_ir.models.openfold3.const import NUM_ELEMENT_CLASSES
 
 
 def _per_block(pos: torch.Tensor, block_sizes: list[int]) -> torch.Tensor:

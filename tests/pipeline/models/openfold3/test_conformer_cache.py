@@ -25,7 +25,7 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem.rdDistGeom import EmbedParameters
 
-from bionemo_ir.pipeline.models.openfold3 import feature_context as fc
+from bionemo_ir.models.openfold3.components import feature_context as fc
 
 _POLYMERS = [
     {"sequence": "ACDEFGHIKLMNPQRSTVWY", "chain_id": ["A", "B"], "polymer_type": "protein"},

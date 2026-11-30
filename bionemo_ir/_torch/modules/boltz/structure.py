@@ -48,7 +48,7 @@ from bionemo_ir._torch.sampling.hooks import DenoiseHookPipeline
 from bionemo_ir._torch.sampling.runner import GenerativeRunner
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir.configs import BaseConfig
-from bionemo_ir.pipeline.models.boltz2.const import num_pocket_contact_info, num_tokens
+from bionemo_ir.models.boltz2.const import num_pocket_contact_info, num_tokens
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
 logger = logging.getLogger(__name__)

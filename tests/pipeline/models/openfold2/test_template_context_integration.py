@@ -21,14 +21,14 @@ import torch
 
 from bionemo_ir.configs.base import BaseConfig
 from bionemo_ir.data.schemas.basic import InputParsed, PolymerParsed, TemplateParsed
+from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import FeatureGeneratorUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.tokenizer_stage import TokenizerUDF
+from bionemo_ir.models.openfold2.components.feature_context import FeatureContextGenerator
+from bionemo_ir.models.openfold2.components.feature_factory import FeatureFactory, MultimerFeatureFactory
+from bionemo_ir.models.openfold2.components.feature_generators import Atom37ToTorsionAngles, MakeTemplatePseudoBeta
+from bionemo_ir.models.openfold2.components.tokenizer import MultimerTokenizer, Tokenizer
+from bionemo_ir.models.openfold2.components.transforms import FixTemplatesAatype
 from bionemo_ir.models.openfold2.config import AlphaFold2_Multimer_1_Config, OpenFold2_FT2_Config
-from bionemo_ir.pipeline.models.openfold2.feature_context import FeatureContextGenerator
-from bionemo_ir.pipeline.models.openfold2.feature_factory import FeatureFactory, MultimerFeatureFactory
-from bionemo_ir.pipeline.models.openfold2.feature_generators import Atom37ToTorsionAngles, MakeTemplatePseudoBeta
-from bionemo_ir.pipeline.models.openfold2.tokenizer import MultimerTokenizer, Tokenizer
-from bionemo_ir.pipeline.models.openfold2.transforms import FixTemplatesAatype
-from bionemo_ir.pipeline.stages.feature_generator_stage import FeatureGeneratorUDF
-from bionemo_ir.pipeline.stages.tokenizer_stage import TokenizerUDF
 
 _TEMPLATE_CIF = Path(__file__).with_name("data") / "minimal_template.cif"
 

@@ -29,6 +29,7 @@ from .basic import (
     Template,
     TemplateParsed,
 )
+from .design import AnnotatedStructure, DesignRequest
 from .oracle import (
     AtomIdentity,
     EncodedStructure,
@@ -38,6 +39,14 @@ from .oracle import (
     ResidueIdentity,
     ResolvedStructure,
 )
+from .provider import (
+    MetricsRequest,
+    MetricsResponse,
+    ProviderRequest,
+    ProviderResponse,
+    ProviderStatus,
+)
+from .scoring import ScoringOutput, ScoringRequest
 from .vocabulary import (
     ATOM37_SIZE,
     ResidueVocabulary,
@@ -47,7 +56,9 @@ from .vocabulary import (
 
 __all__ = [
     "ATOM37_SIZE",
+    "AnnotatedStructure",
     "AtomIdentity",
+    "DesignRequest",
     "MSAParsed",
     "AtomType",
     "AtomTypes",
@@ -56,9 +67,14 @@ __all__ = [
     "InputParsed",
     "InputRequest",
     "MSARecord",
+    "MetricsRequest",
+    "MetricsResponse",
     "OracleRequest",
     "OracleResponse",
     "OracleStatus",
+    "ProviderRequest",
+    "ProviderResponse",
+    "ProviderStatus",
     "ResidueVocabulary",
     "residue_vocabulary",
     "vendored_residue_vocabularies",
@@ -69,6 +85,8 @@ __all__ = [
     "ResTypes",
     "ResidueIdentity",
     "ResolvedStructure",
+    "ScoringOutput",
+    "ScoringRequest",
     "Template",
     "TemplateParsed",
 ]

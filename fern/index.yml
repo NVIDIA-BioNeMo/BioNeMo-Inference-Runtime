@@ -25,6 +25,9 @@ navigation:
             path: ../docs/ref/architecture.md
           - page: Sampling
             path: ../docs/ref/sampling.md
+          - page: Workflows
+            path: ../docs/ref/workflows.md
+            slug: workflows
           - page: RFProteína Architecture
             path: ../docs/ref/rfproteina.md
             slug: rfproteina

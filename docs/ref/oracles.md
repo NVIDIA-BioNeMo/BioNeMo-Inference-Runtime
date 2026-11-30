@@ -11,40 +11,51 @@ structure oracle. An oracle provider is independent of beam search: callers
 can use the same provider for search rewards, best-of-N selection, post-hoc
 scoring, benchmarks, or dataset curation.
 
-BioIR does not yet ship a pipeline-backed oracle provider. Users can adapt an
-existing BioIR folding pipeline to the `OracleProvider` contract; a built-in
-integration is planned for future work. Custom providers own their model,
-service, container, files, retries, and resource allocation. No OSS oracle
-code is imported or modified.
+The provider contract belongs to the experimental workflow package, so it may
+change without a deprecation period. That package also ships
+`WorkflowOracle`, a provider that refolds requests with a BioIR folding
+workflow; refer to [Workflows](workflows.md#oracles). Custom providers own
+their model, service, container, files, retries, and resource allocation. No
+OSS oracle code is imported or modified.
 
 ## Architecture
 
-The public mechanism has three parts:
+The public mechanism has four parts:
 
 - `OracleProvider` is the provider base class and lifecycle contract.
 - `OracleRequest` and `OracleResponse` are the batch boundary.
 - residue and atom resolvers translate source-model integer vocabularies into
   canonical identities without guessing from vocabulary size.
+- `OracleScorer` wraps a provider as a workflow `Scorer`, so a program can
+  rank its candidates with the oracle.
 
-Oracle data contracts live beside BioIR's existing molecular schemas. Runtime
-providers remain separate from `_torch`, model implementations,
-and the data pipeline:
+The data contracts and resolvers live beside BioIR's existing molecular
+schemas. Providers live in the workflow package, separate from `_torch`, model
+implementations, and the data pipeline. `OracleProvider` and `MetricsProvider`
+share one lifecycle (`BatchProvider`), one status and response base
+(`ProviderStatus`, `ProviderResponse`), and one scorer wrapper
+(`ProviderScorer`). A metrics provider computes cheap in-process metrics
+instead of running a model; see
+[Workflows — Metrics providers](workflows.md#metrics-providers):
 
 ```text
-bionemo_ir/data/schemas/
-  basic.py
-  oracle.py
-bionemo_ir/oracles/
+bionemo_ir/data/
   resolvers.py
-  providers/
-    base.py
-    callable.py
+  schemas/
+    basic.py
+    oracle.py
+    provider.py
+bionemo_ir/experimental/workflows/
+  providers.py
+  scorers.py
+  tasks/folding/oracle.py
 ```
 
-Import schemas from `bionemo_ir.data.schemas`. `bionemo_ir.oracles` also
-re-exports them for compatibility alongside the resolvers and
-custom-callable provider. Applications translate model outputs into requests
-and interpret the returned metrics.
+Import the schemas from `bionemo_ir.data.schemas` and the resolvers from
+`bionemo_ir.data.resolvers`; both are stable. Import `OracleProvider`,
+`CallableOracleProvider`, and `OracleScorer` from
+`bionemo_ir.experimental.workflows`. Applications translate model outputs into
+requests and interpret the returned metrics.
 
 ## Provider contract
 
@@ -58,7 +69,7 @@ from bionemo_ir.data.schemas import (
     OracleResponse,
     OracleStatus,
 )
-from bionemo_ir.oracles import OracleProvider
+from bionemo_ir.experimental.workflows import OracleProvider
 
 
 class MyOracleProvider(OracleProvider):
@@ -118,7 +129,7 @@ For a function that already accepts and returns batches, use
 `CallableOracleProvider`:
 
 ```python
-from bionemo_ir.oracles import CallableOracleProvider
+from bionemo_ir.experimental.workflows import CallableOracleProvider
 
 provider = CallableOracleProvider("my_structure_oracle", my_oracle_function)
 ```
@@ -155,11 +166,16 @@ other non-sequence entities should consume the resolved records directly.
 should use only metrics from `OracleStatus.OK` responses. `input_request`
 optionally carries the shared `InputRequest` schema on a request, and
 `folding_output` optionally carries the shared `FoldingOutput` schema on a
-response. These fields are the typed bridge for a future BioIR pipeline-backed
-provider. `output` remains available for a custom provider-native prediction,
+response. `WorkflowOracle` folds a request's `input_request` when it has one,
+and no BioIR provider fills `folding_output` yet. `OracleRequest.seed` is the
+seed of the candidate behind the request (`OracleScorer` fills it from
+`Candidate.seed`): `WorkflowOracle` refolds under it, so a refold is replayable,
+and a provider that draws may use it. `output` remains available
+for a custom provider-native prediction,
 while `artifacts` maps names to paths or URIs for post-hoc consumers.
 
-Providers must return an explicit status for every request:
+Providers must return an explicit status (`OracleStatus`, which aliases the
+shared `ProviderStatus`) for every request:
 
 - `OK`: metrics may participate in a reward;
 - `UNSUPPORTED`: the provider or resolver cannot represent the input;
@@ -177,6 +193,7 @@ An application constructing requests should supply both a
 `ResidueTypeResolver` and `AtomTypeResolver`:
 
 ```python
+from bionemo_ir.data.resolvers import MappingAtomTypeResolver, MappingResidueTypeResolver
 from bionemo_ir.data.schemas import (
     AtomIdentity,
     AtomTypes,
@@ -184,7 +201,6 @@ from bionemo_ir.data.schemas import (
     ResidueIdentity,
     ResTypes,
 )
-from bionemo_ir.oracles import MappingAtomTypeResolver, MappingResidueTypeResolver
 
 residue_resolver = MappingResidueTypeResolver(
     {
@@ -218,6 +234,45 @@ A resolver should raise `OracleResolutionError` for an unsupported source
 index. Applications can report that row as `UNSUPPORTED` without calling
 the provider. Other exceptions indicate implementation errors.
 
+## Use in a workflow program
+
+`OracleScorer` makes any provider a workflow `Scorer`. It builds one request
+per candidate, evaluates them as one batch, and reports the metrics of each
+`OK` response under the scorer's name, such as `refold.ptm`:
+
+```python
+from bionemo_ir.data.schemas import OracleRequest
+from bionemo_ir.experimental.workflows import OracleScorer
+
+
+def to_request(candidate):
+    request_id = f"{candidate.task_id}_{candidate.candidate_id}" if candidate.task_id else candidate.candidate_id
+    return OracleRequest(request_id, resolve(candidate.payload))
+
+
+scorer = OracleScorer("refold", provider, to_request)
+with provider:
+    result = scorer.score(candidates)
+```
+
+A program takes the scorer in its `scorers` mapping, so
+`BestOfN(n=8, metric="refold.ptm")` keeps the member the oracle ranks best. When
+`refine=True` is passed, `OracleScorer` also replaces each `OK` candidate's
+payload with the oracle's `folding_output` (or `output`) so a downstream funnel
+stage sees the refined pose. The provider validates each batch, so request IDs
+must be distinct: `BestOfN`, `Partial`, and `BeamSearch` prefix `candidate_id`
+with `task_id`, whereas `SinglePass` and `Rescore` keep the candidate's own ID,
+so cross-task `to_request` functions should key by
+`f"{candidate.task_id}_{candidate.candidate_id}"`. A candidate gets no metrics,
+so selectors rank it last, in two cases:
+
+- its response has a status other than `OK`;
+- `to_request` raises `OracleResolutionError` because a resolver cannot
+  represent it. The provider never sees that candidate.
+
+The scorer keeps only finite numeric metrics. It neither sets up nor tears
+down the provider, so hold the provider open for the whole run.
+
 ## Use outside search
 
 Applications build `OracleRequest` objects and call the provider directly:
@@ -231,11 +286,8 @@ successful = [
 ]
 ```
 
-Caching, retries, structure-comparison metrics, and a provider backed by the
-BioIR folding pipeline are not part of the current mechanism. A future
-pipeline adapter can populate `OracleRequest.input_request` and return its
-`FoldingOutput` as `OracleResponse.folding_output` without adding another
-molecular schema.
+Caching, retries, and structure-comparison metrics are not part of the
+current mechanism.
 
 ## Approximate options
 

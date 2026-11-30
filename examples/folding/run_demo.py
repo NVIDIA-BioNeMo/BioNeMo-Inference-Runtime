@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run a folding model through the BioIR processor pipeline."""
+"""Run a folding model through the BioIR workflow pipeline."""
 
 from __future__ import annotations
 
@@ -29,11 +29,12 @@ from bionemo_ir.data.schemas import (
     Polymer,
     Template,
 )
-from bionemo_ir.pipeline.processor.engine_proc import (
-    EngineProcessorConfig,
-    build_processor,
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
+    FeatureGeneratorStageConfig,
+    WriterStageConfig,
 )
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
 from bionemo_ir.registry import ModelRegistry
 
 DEFAULT_INPUT = Path(__file__).resolve().parents[1] / "data" / "samples" / "monomers" / "T1031.json"
@@ -116,7 +117,7 @@ def load_requests(path: Path) -> list[InputRequest]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run a folding model through BioIR build_processor.")
+    parser = argparse.ArgumentParser(description="Run a folding model through BioIR build_workflow.")
     parser.add_argument(
         "--model-source",
         choices=ModelRegistry.get_models(),
@@ -144,43 +145,39 @@ def main() -> None:
             "diffusion_samples": args.diffusion_samples,
         }
 
-    config = EngineProcessorConfig(
-        model_source=args.model_source,
-        executor_backend=None,
-        runtime_args=runtime_args,
-        feature_generator_stage=FeatureGeneratorStageConfig(init_context={"random_seed": args.seed}),
-        writer_stage=WriterStageConfig(
-            # No path means the writer serializes without touching the disk and
-            # hands the text back on the row instead.
-            output_path=str(args.output_dir) if args.output_dir else None,
-            format=args.output_format,
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source=args.model_source,
+            runtime_args=runtime_args,
         ),
+        stages=FoldingStagesSpec(
+            feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": args.seed}),
+            writer=WriterStageConfig(
+                # No path means the writer serializes without touching the disk and
+                # hands the text back on the row instead.
+                output_path=str(args.output_dir) if args.output_dir else None,
+                format=args.output_format,
+            ),
+        ),
+        execution=ExecutionSpec(backend="inline"),
     )
-    processor = build_processor(config)
     requests = load_requests(args.input)
-    rows = [
-        {
-            "record": request,
-            "__record_id": request["input_id"],
-        }
-        for request in requests
-    ]
-    outputs = processor(rows)
+    with build_workflow(config) as workflow:
+        results = workflow.run(requests)
 
-    failed = [row for row in outputs if (row.get("__inference_error__") or {}).get("error_msg")]
+    failed = [candidate_set for candidate_set in results if candidate_set.error]
     if failed:
-        raise RuntimeError(
-            f"{len(failed)} of {len(outputs)} predictions failed: {[row.get('__record_id') for row in failed]}"
-        )
+        raise RuntimeError(f"{len(failed)} of {len(results)} predictions failed: {[c.task_id for c in failed]}")
 
     if args.output_dir:
-        print(f"Wrote {len(outputs)} prediction(s) to {args.output_dir}")
+        print(f"Wrote {len(results)} prediction(s) to {args.output_dir}")
         return
 
     # One record per output, each announced on stderr so a single prediction can
     # be redirected straight into a .cif/.pdb file.
-    for row in outputs:
-        record_id = row.get("__record_id") or "prediction"
+    for candidate_set in results:
+        row = candidate_set.candidates[0].payload
+        record_id = row.get("__record_id") or candidate_set.task_id or "prediction"
         print(f"# {record_id} ({args.output_format})", file=sys.stderr)
         print(row["output_raw"])
         print(f"# {record_id} scores: {row['scores']}", file=sys.stderr)

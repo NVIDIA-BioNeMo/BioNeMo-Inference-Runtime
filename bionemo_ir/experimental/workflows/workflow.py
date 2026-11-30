@@ -1,0 +1,393 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Workflow builder and runnable ``Workflow``: binding programs, scorers, processors and I/O."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from typing import Any
+
+from bionemo_ir._extras import pipeline_extra
+from bionemo_ir.data.columns import (
+    INFERENCE_ERROR_COLUMN,
+    RANDOM_SEED_COLUMN,
+)
+from bionemo_ir.data.features.rng import coerce_seed, fresh_request_seed
+from bionemo_ir.data.schemas.provider import ProviderStatus
+from bionemo_ir.experimental.workflows.adapter import EngineBinding, ProcessorAdapter, get_adapter
+from bionemo_ir.experimental.workflows.candidates import Candidate, CandidateSet
+from bionemo_ir.experimental.workflows.config import WorkflowConfig
+from bionemo_ir.experimental.workflows.contracts import (
+    CostModel,
+    ResourceProfile,
+    ScoreResult,
+    check_capabilities,
+)
+from bionemo_ir.experimental.workflows.processor import (
+    PipelinedSerialProcessor,
+    Processor,
+    ProcessorConfig,
+    SerialProcessor,
+)
+from bionemo_ir.experimental.workflows.stage import ProgramStage, StatefulStageUDF, unpack_pipeline_row
+
+_RECORD_ID = StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN
+
+
+def _merge_compute(first: Any, second: Any) -> Any:
+    """Intersect two Ray ``ActorPoolStrategy`` bounds, keeping the stricter upper limit."""
+    if not (
+        hasattr(first, "min_size")
+        and hasattr(first, "max_size")
+        and hasattr(second, "min_size")
+        and hasattr(second, "max_size")
+    ):
+        return first
+    max_sizes = [size for size in (first.max_size, second.max_size) if size is not None]
+    max_size = min(max_sizes) if max_sizes else None
+    min_sizes = [size for size in (first.min_size, second.min_size) if size is not None]
+    min_size = max(min_sizes) if min_sizes else 1
+    if max_size is not None:
+        min_size = min(min_size, max_size)
+    return type(first)(min_size=min_size, max_size=max_size)
+
+
+def _merge_map_batches_kwargs(bindings: Sequence[EngineBinding]) -> dict[str, Any]:
+    """Aggregate ``map_batches_kwargs`` across every engine sharing ``ProgramStage``."""
+    merged: dict[str, Any] = {}
+    for binding in bindings:
+        for key, value in binding.map_batches_kwargs.items():
+            if value is None:
+                continue
+            if key not in merged:
+                merged[key] = dict(value) if isinstance(value, Mapping) else value
+                continue
+            current = merged[key]
+            if key in ("num_gpus", "num_cpus", "memory"):
+                merged[key] = max(current, value)
+            elif key in ("batch_size", "max_concurrency"):
+                merged[key] = min(current, value)
+            elif key == "zero_copy_batch":
+                merged[key] = bool(current and value)
+            elif key == "compute":
+                merged[key] = _merge_compute(current, value)
+            elif key == "runtime_env" and isinstance(current, dict) and isinstance(value, Mapping):
+                for env_key, env_value in value.items():
+                    if env_key in current and isinstance(current[env_key], Mapping) and isinstance(env_value, Mapping):
+                        current[env_key] = {**env_value, **current[env_key]}
+                    else:
+                        current.setdefault(env_key, env_value)
+    return merged
+
+
+def build_workflow(config: WorkflowConfig) -> Workflow:
+    """Build the :class:`Workflow` binding ``config``'s engines, program, scorers, stages and executor.
+
+    Capabilities of every configured engine are checked against ``config.program`` before any
+    weights load. The runtime then places one :class:`ProgramStage` model slot between
+    ``adapter.prep_stages(...)`` and ``adapter.post_stages(...)``, so exactly one model slot
+    holds by construction.
+    """
+    adapter = get_adapter(config.resolved_adapter())
+    engine_specs = config.resolved_engines()
+    declared_caps = {slot: get_adapter(spec.family).capabilities(spec) for slot, spec in engine_specs.items()}
+    engine_labels = {slot: get_adapter(spec.family).engine_label(spec) for slot, spec in engine_specs.items()}
+    check_capabilities(declared_caps, config.program.build(), engine_labels=engine_labels)
+
+    execution = config.execution
+    if execution.backend == "ray":
+        with pipeline_extra():
+            import ray
+
+        if not ray.is_initialized():
+            ray.init(runtime_env=execution.runtime_env, ignore_reinit_error=True)
+
+    primary_spec = config.primary_engine()
+    prep = list(adapter.prep_stages(primary_spec, config.stages, execution))
+    post = list(adapter.post_stages(primary_spec, config.stages, execution))
+
+    if engine_specs:
+        primary_slot = next(
+            (slot for slot, spec in engine_specs.items() if spec is primary_spec), next(iter(engine_specs))
+        )
+        bindings: dict[str, tuple[ProcessorAdapter, EngineBinding]] = {}
+        for slot, spec in engine_specs.items():
+            slot_adapter = get_adapter(spec.family)
+            slot_stages = (
+                config.stages
+                if slot == primary_slot and isinstance(config.stages, slot_adapter.stages_spec)
+                else slot_adapter.stages_spec()
+            )
+            bindings[slot] = (slot_adapter, slot_adapter.engine_binding(spec, slot_stages, execution))
+        primary_binding = bindings[primary_slot][1]
+        ordered_bindings = [
+            primary_binding,
+            *(binding for slot, (_, binding) in bindings.items() if slot != primary_slot),
+        ]
+        model_stage = ProgramStage.create(
+            adapter,
+            None,
+            config.program,
+            engines={slot: (slot_adapter, binding.engine_args) for slot, (slot_adapter, binding) in bindings.items()},
+            scorers=config.scorers,
+            should_continue_on_error=execution.should_continue_on_error,
+            map_batches_kwargs=_merge_map_batches_kwargs(ordered_bindings),
+            drop_keys=primary_binding.drop_keys,
+        )
+    else:
+        model_stage = ProgramStage.create(
+            adapter,
+            None,
+            config.program,
+            engines={},
+            scorers=config.scorers,
+            should_continue_on_error=execution.should_continue_on_error,
+        )
+
+    stages = [*prep, model_stage, *post]
+    if config.plugins:  # every stage's worker imports them, not only the model slot's
+        for stage in stages:
+            stage.fn_constructor_kwargs["plugins"] = tuple(config.plugins)
+    processor_config = ProcessorConfig(
+        batch_size=execution.batch_size,
+        accelerator_type=execution.accelerator_type,
+        concurrency=execution.concurrency,
+        model_source=primary_spec.model_source if primary_spec is not None else None,
+        runtime_env=execution.runtime_env,
+        max_pending_requests=execution.max_pending_requests,
+        max_concurrent_batches=execution.max_concurrent_batches,
+        should_continue_on_error=execution.should_continue_on_error,
+        executor_backend="ray" if execution.backend == "ray" else None,
+    )
+    processor: Processor | SerialProcessor
+    if execution.backend == "ray":
+        processor = Processor(processor_config, stages)
+    elif execution.backend == "inline":
+        processor = SerialProcessor(processor_config, stages)
+    else:
+        processor = PipelinedSerialProcessor(processor_config, stages, prefetch=execution.prefetch)
+    return Workflow(config, adapter, processor)
+
+
+class Workflow:
+    """A runnable workflow binding a program, scorers, named engines and a processor.
+
+    Built by :func:`build_workflow`. Offers :meth:`run`, :meth:`as_processor`, :meth:`as_scorer`,
+    :meth:`close`, and the context-manager protocol.
+    """
+
+    def __init__(
+        self,
+        config: WorkflowConfig,
+        adapter: ProcessorAdapter,
+        processor: Processor | SerialProcessor,
+    ) -> None:
+        self.config = config
+        self.adapter = adapter
+        self._processor = processor
+
+    def run(
+        self,
+        requests: Sequence[Any],
+        random_seeds: Sequence[int | None] | None = None,
+        overrides: Sequence[Mapping[str, Any] | None] | Mapping[str, Any] | None = None,
+    ) -> list[CandidateSet]:
+        """Run every request and return their candidate sets in request order.
+
+        Args:
+            requests: One request per result.
+            random_seeds: A seed per request, in order; ``None`` for one that names none. A request without one takes
+                its own seed (``ProcessorAdapter.record_seed``), then the seed its configuration pins
+                (``ProcessorAdapter.configured_seed``), and otherwise draws a fresh one. Its candidates record the seed
+                in ``provenance["seed"]``, so running the request again with that seed reproduces them.
+            overrides: Settings for single requests that the configuration fixes for the workflow: one mapping for
+                every request, or a sequence with one mapping (or ``None``) per request. The names an adapter takes
+                are its ``request_overrides`` (folding: ``runtime_args``, merged over the engine's, and
+                ``writer_format``; scoring: ``runtime_args``). They ride on the request's row, so they reach the stage
+                that reads them on any backend, ``ray`` included, and every request keeps its own.
+
+        Raises:
+            ValueError: A request has no id, two share one, ``random_seeds`` or ``overrides`` do not match the
+                requests, or an override is one the adapter does not take or its stages cannot honor.
+        """
+        record_ids: list[str] = []
+        for index, request in enumerate(requests):
+            record_id = self.adapter.record_id(request)
+            if not isinstance(record_id, str) or not record_id:
+                raise ValueError(
+                    f"request {index} needs a non-empty string id in its `input_id` field, got {record_id!r}"
+                )
+            record_ids.append(record_id)
+        if len(set(record_ids)) != len(record_ids):
+            raise ValueError("every request needs a distinct id")
+        if random_seeds is not None and len(random_seeds) != len(requests):
+            raise ValueError(f"got {len(random_seeds)} seeds for {len(requests)} requests")
+        rows: list[dict[str, Any]] = [
+            {"record": request, _RECORD_ID: record_id} for request, record_id in zip(requests, record_ids, strict=True)
+        ]
+        pinned = self.adapter.configured_seed(self.config)
+        seeds = [None] * len(rows) if random_seeds is None else random_seeds
+        if isinstance(overrides, Mapping):
+            shared = self.adapter.request_columns(self.config, overrides)
+            for row, request, seed in zip(rows, requests, seeds, strict=True):
+                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
+                row.update(shared)
+        else:
+            per_request = self._overrides_of(overrides, len(rows))
+            for row, request, seed, request_overrides in zip(rows, requests, seeds, per_request, strict=True):
+                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
+                row.update(self.adapter.request_columns(self.config, request_overrides))
+        by_id = {str(row[_RECORD_ID]): row for row in self._run_rows(rows) if row.get(_RECORD_ID) is not None}
+        return [self._candidate_set(record_id, by_id.pop(record_id, None)) for record_id in record_ids]
+
+    @staticmethod
+    def _overrides_of(
+        overrides: Sequence[Mapping[str, Any] | None] | None, count: int
+    ) -> Sequence[Mapping[str, Any] | None]:
+        """Return one overrides mapping (or ``None``) per request."""
+        if overrides is None:
+            return [None] * count
+        if isinstance(overrides, str | bytes) or not isinstance(overrides, Sequence):
+            raise ValueError(f"overrides must be a mapping or sequence of mappings, got {type(overrides).__name__}")
+        if len(overrides) != count:
+            raise ValueError(f"got {len(overrides)} overrides for {count} requests")
+        return overrides
+
+    def _seed_of(self, request: Any, caller_seed: int | None, pinned: int | None) -> int:
+        """Return the seed ``request`` runs under: the caller's, the request's own, the pinned one, else a fresh draw."""
+        for seed in (caller_seed, self.adapter.record_seed(request), pinned):
+            if seed is not None:
+                return coerce_seed(seed)
+        return fresh_request_seed()
+
+    def _run_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        if isinstance(self._processor, Processor):
+            with pipeline_extra():
+                import ray
+
+            outputs = list(self._processor(ray.data.from_items(rows)).materialize().iter_rows())
+        else:
+            outputs = self._processor(rows)
+        return [unpack_pipeline_row(dict(row)) for row in outputs]
+
+    def _candidate_set(self, record_id: str, row: Mapping[str, Any] | None) -> CandidateSet:
+        if row is None:
+            return CandidateSet(record_id, [], error="the processor returned no row for this request")
+        error = (row.get(INFERENCE_ERROR_COLUMN) or {}).get("error_msg")
+        if error:
+            return CandidateSet(record_id, [], error=str(error))
+        return self.adapter.from_row(row, record_id)
+
+    def as_processor(self) -> Processor | SerialProcessor:
+        """Return the row-based processor that runs this workflow's stages."""
+        return self._processor
+
+    def as_scorer(
+        self,
+        name: str,
+        to_request: Callable[[Candidate], Any],
+        *,
+        refine: bool = False,
+        cost: CostModel | None = None,
+        resources: ResourceProfile | None = None,
+    ) -> WorkflowScorer:
+        """Return a scorer that runs this workflow on a request built from each candidate."""
+        if not name:
+            raise ValueError("scorer name must not be empty")
+        self.config.execution.require_in_caller("a scoring workflow")
+        return WorkflowScorer(name, self, to_request, refine=refine, cost=cost, resources=resources)
+
+    def close(self) -> None:
+        """Stop workers and release scorers/engines owned by the processor."""
+        close = getattr(self._processor, "close", None)
+        if callable(close):
+            close()
+
+    def __enter__(self) -> Workflow:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
+class WorkflowScorer:
+    """Score candidates by running a workflow on a request built from each one."""
+
+    def __init__(
+        self,
+        name: str,
+        workflow: Workflow,
+        to_request: Callable[[Candidate], Any],
+        *,
+        refine: bool = False,
+        cost: CostModel | None = None,
+        resources: ResourceProfile | None = None,
+    ) -> None:
+        self.name = name
+        self.workflow = workflow
+        self.to_request = to_request
+        self.refine = refine
+        self.cost = cost or CostModel(relative_cost=10.0, batched=True)
+        if resources is not None:
+            self.resources = resources
+        else:
+            exec_cfg = workflow.config.execution
+            self.resources = ResourceProfile(
+                num_gpus=1.0 if workflow.config.resolved_engines() else 0.0,
+                num_cpus=float(
+                    exec_cfg.concurrency[1] if isinstance(exec_cfg.concurrency, tuple) else exec_cfg.concurrency
+                ),
+                external_process=False,
+            )
+
+    def score(self, candidates: Sequence[Candidate]) -> ScoreResult:
+        """Return ``{name}.{metric}`` (and refined candidates if enabled) aligned with ``candidates``."""
+        # Each request runs under the seed its candidate was made with, so a refold of one candidate is replayable.
+        sets = self.workflow.run(
+            [self.to_request(candidate) for candidate in candidates],
+            random_seeds=[candidate.seed for candidate in candidates],
+        )
+        metrics = [
+            {f"{self.name}.{key}": value for key, value in (s.candidates[0].metrics if s.candidates else {}).items()}
+            for s in sets
+        ]
+        failures = [
+            {f"{self.name}.status": ProviderStatus.FAILED.value, f"{self.name}.error": s.error}
+            if s.error is not None
+            else {}
+            for s in sets
+        ]
+        provenance = failures if any(failures) else None
+        if not self.refine:
+            return ScoreResult(metrics=metrics, provenance=provenance)
+        refined: list[Candidate] = []
+        for original, candidate_set in zip(candidates, sets, strict=True):
+            if candidate_set.candidates:
+                kept = candidate_set.candidates[0]
+                nested_provenance = {f"{self.name}.{key}": value for key, value in kept.provenance.items()}
+                refined.append(
+                    replace(
+                        original,
+                        payload=kept.payload,
+                        provenance={**original.provenance, **nested_provenance},
+                    )
+                )
+            else:
+                refined.append(original)
+        return ScoreResult(metrics=metrics, candidates=refined, provenance=provenance)

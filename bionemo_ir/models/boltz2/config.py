@@ -37,7 +37,7 @@ from bionemo_ir.configs import (
     TrunkPadSpec,
 )
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
-from bionemo_ir.pipeline.models.boltz2.const import num_tokens
+from bionemo_ir.models.boltz2.const import num_tokens
 
 
 def diffusion_graph_config() -> CUDAGraphOptimizationConfig:
@@ -419,29 +419,14 @@ class Boltz2Config(BaseConfig):
         return config
 
 
-class AffinityModuleConfig(BaseConfig):
-    token_s: int = _Default.token_s
-    token_z: int = _Default.token_z
-    num_dist_bins: int = 64
-    max_dist: int = 22
-    pairformer_num_blocks: int = 8
-    pairwise_head_width: int = 32
-    pairwise_num_heads: int = 4
-
-
-class AffinityEnsembleConfig(AffinityModuleConfig):
-    module1: AffinityModuleConfig = AffinityModuleConfig(pairformer_num_blocks=8)
-    module2: AffinityModuleConfig = AffinityModuleConfig(pairformer_num_blocks=4)
-
-
-class Boltz2AffinityConfig(Boltz2Config):
-    # The affinity checkpoint (boltz2_aff.ckpt) has no template_module weights,
-    # so keep the template module off for affinity (avoid random-init weights).
-    trunk: TrunkConfig = TrunkConfig(use_templates_v2=False)
-    affinity: AffinityEnsembleConfig = AffinityEnsembleConfig()
-
-
 PRETRAINED_CONFIG_REGISTRY = {
     SupMat.Boltz2: Boltz2Config,
-    SupMat.Boltz2Affinity: Boltz2AffinityConfig,
 }
+
+
+def __getattr__(name: str):
+    if name in ("AffinityModuleConfig", "AffinityEnsembleConfig", "Boltz2AffinityConfig"):
+        from bionemo_ir.models.boltz2_affinity import config as affinity_config
+
+        return getattr(affinity_config, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -19,9 +19,9 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold3.const import MOL_TYPE_PROTEIN
-from bionemo_ir.pipeline.models.openfold3.feature_generators import TemplateFeatureGenerator
-from bionemo_ir.pipeline.models.openfold3.template_logic import extract_template_chains, select_template_for_cif
+from bionemo_ir.models.openfold3.components.feature_generators import TemplateFeatureGenerator
+from bionemo_ir.models.openfold3.components.template_logic import extract_template_chains, select_template_for_cif
+from bionemo_ir.models.openfold3.const import MOL_TYPE_PROTEIN
 
 _FIXTURE = Path(__file__).parents[1] / "openfold2/data/minimal_template.cif"
 
@@ -141,7 +141,7 @@ def test_pdb_without_polymer() -> None:
 
 
 def test_pdb_empty_polymer(pdb_content: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    from bionemo_ir.pipeline.models.openfold3 import template_logic
+    from bionemo_ir.models.openfold3.components import template_logic
 
     monkeypatch.setattr(template_logic, "_canonical_seq_from_poly_scheme", lambda *_: {})
 

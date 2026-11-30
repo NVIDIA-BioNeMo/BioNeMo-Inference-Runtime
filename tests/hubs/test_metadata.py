@@ -75,7 +75,7 @@ def test_load_metadata_rejects_mismatched_download(tmp_path, monkeypatch):
     ],
 )
 def test_boltz_metadata_has_sha256(metadata_key, expected):
-    for model_name in (metadata.SupMat.Boltz1, metadata.SupMat.Boltz2, metadata.SupMat.Boltz2Affinity):
+    for model_name in (metadata.SupMat.Boltz1, metadata.SupMat.Boltz2, metadata.ScoreSupMat.Boltz2Affinity):
         asset = next(item for item in metadata.HF_MODEL_METADATA[model_name] if item.metadata_key == metadata_key)
         assert asset.sha256 == expected
 

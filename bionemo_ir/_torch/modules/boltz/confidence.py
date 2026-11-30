@@ -33,7 +33,7 @@ from bionemo_ir._torch.layers.token_padding import (
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir._torch.utils.confidence import compact_inference, pair_expectations
 from bionemo_ir.configs import BaseConfig
-from bionemo_ir.pipeline.models.boltz2.const import (
+from bionemo_ir.models.boltz2.const import (
     bond_types,
     chain_type_ids,
     contact_conditioning_info,

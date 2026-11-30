@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from bionemo_ir.logger import logger
 
 # isort: off
-import bionemo_ir.pipeline.models.openfold2.const as residue_constants
+import bionemo_ir.models.openfold2.const as residue_constants
 from bionemo_ir._torch.graph_optimization import GraphRegion, eager_graphs
 from bionemo_ir._torch.graph_optimization.graph_policy import _release_unused_graphs
 from bionemo_ir._torch.attention_backend import auto_select_triangle_attention_backend, get_attention_backend

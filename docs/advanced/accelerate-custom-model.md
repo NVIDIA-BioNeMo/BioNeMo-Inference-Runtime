@@ -15,7 +15,7 @@ checkpoint weights. Then you verify that the swapped model computes the same
 function as the original.
 
 The result is still your model: the same `nn.Module`, data loading, and calling
-code, with one faster submodule. This workflow does not use `build_processor` or
+code, with one faster submodule. This workflow does not use `build_workflow` or
 the BioIR data pipeline. To run a complete model through the BioIR pipeline
 instead, refer to [Port a Data Pipeline][port]. To implement the network
 natively in BioIR, follow [Port a Model to BioIR][model-port].
@@ -746,7 +746,7 @@ as `precomputed_single_masks`.
 - [Custom Architectures][api-custom] — where this workflow sits in the
   Python API.
 - [Port a Data Pipeline][port] — how to run a complete model through
-  `build_processor`.
+  `build_workflow`.
 
 [api-custom]: ../ref/api.md#custom-architectures
 [workflow-2]: ../ref/architecture.md#workflow-2-optimized-modules-for-custom-models

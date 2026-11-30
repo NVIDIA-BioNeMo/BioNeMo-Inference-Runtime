@@ -186,8 +186,8 @@ def _assert_generator_has_no_bioir_imports() -> None:
 
 
 def _derive_features(base: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    from bionemo_ir.pipeline.models.openfold2 import common
-    from bionemo_ir.pipeline.models.openfold2 import const as rc
+    from bionemo_ir.models.openfold2 import const as rc
+    from bionemo_ir.models.openfold2.components import common
 
     hhblits_aatype = torch.from_numpy(np.asarray(base["template_aatype"])).argmax(dim=-1)
     new_order = torch.tensor(rc.MAP_HHBLITS_AATYPE_TO_OUR_AATYPE, dtype=torch.int64).expand(hhblits_aatype.shape[0], -1)
@@ -281,7 +281,7 @@ def test_template_l1_matches_pinned_openfold_features_without_runtime_oss():
     guard = _BlockOpenFoldImports()
     sys.meta_path.insert(0, guard)
     try:
-        from bionemo_ir.pipeline.models.openfold2.template_logic import build_template_feats
+        from bionemo_ir.models.openfold2.components.template_logic import build_template_feats
 
         actual = build_template_feats(
             QUERY_SEQUENCE,

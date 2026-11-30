@@ -27,6 +27,7 @@ from bionemo_ir.hubs.local import (
     _load_to_cpu,
 )
 from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix as SupMat
+from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
 from bionemo_ir.logger import logger
 
 
@@ -56,7 +57,7 @@ HF_CHECKPOINTS = {
         weights_only=True,
         state_dict_key="state_dict",
     ),
-    SupMat.Boltz2Affinity: HFCheckpoint(
+    ScoreSupMat.Boltz2Affinity: HFCheckpoint(
         repo_id="boltz-community/boltz-2",
         filename="boltz2_aff.ckpt",
         weights_only=True,

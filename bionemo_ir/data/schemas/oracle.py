@@ -18,21 +18,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
 
 import numpy as np
 
 from .basic import AtomType, FoldingOutput, InputRequest, PolymerType, ResType
+from .provider import ProviderResponse, ProviderStatus
 
-
-class OracleStatus(StrEnum):
-    """Outcome of evaluating one oracle request."""
-
-    OK = "ok"
-    UNSUPPORTED = "unsupported"
-    FAILED = "failed"
-    TIMEOUT = "timeout"
-    SKIPPED = "skipped"
+#: Outcome of evaluating one oracle request (shared with :class:`ProviderStatus`).
+OracleStatus = ProviderStatus
 
 
 @dataclass(frozen=True)
@@ -179,6 +172,8 @@ class OracleRequest:
     ``input_request`` is reserved for a pipeline-ready BioIR request. Custom
     providers can consume ``structure`` directly today; a future BioIR
     provider can consume the same schema without changing this contract.
+    ``seed`` is the seed the candidate behind the request was made with: a
+    provider that samples refolds under it, so the refold is replayable.
     """
 
     request_id: str
@@ -186,6 +181,7 @@ class OracleRequest:
     input_request: InputRequest | None = None
     tags: tuple[str, ...] = ()
     metadata: Mapping[str, object] = field(default_factory=dict)
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         if not self.request_id:
@@ -195,7 +191,7 @@ class OracleRequest:
 
 
 @dataclass(frozen=True)
-class OracleResponse:
+class OracleResponse(ProviderResponse):
     """Result for one oracle request.
 
     ``folding_output`` is the shared BioIR result schema. ``output`` remains an
@@ -203,19 +199,10 @@ class OracleResponse:
     finite scalar entries in ``metrics``.
     """
 
-    request_id: str
-    status: OracleStatus
-    metrics: Mapping[str, float] = field(default_factory=dict)
     folding_output: FoldingOutput | None = None
-    output: object | None = None
-    artifacts: Mapping[str, str] = field(default_factory=dict)
-    error: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.request_id:
-            raise ValueError("request_id must not be empty")
-        if not isinstance(self.status, OracleStatus):
-            raise TypeError(f"status must be OracleStatus, got {type(self.status).__name__}")
+        super().__post_init__()
         if self.folding_output is not None and not isinstance(self.folding_output, FoldingOutput):
             raise TypeError(f"folding_output must be FoldingOutput, got {type(self.folding_output).__name__}")
 

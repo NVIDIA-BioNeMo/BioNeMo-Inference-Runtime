@@ -6,7 +6,7 @@
 
 # Folding
 
-Run supported folding models through BioIR's public `build_processor`
+Run supported folding models through BioIR's `build_workflow` folding
 pipeline. The pipeline handles parsing, tokenization, feature generation,
 inference, and PDB/CIF writing without an OSS model data module.
 

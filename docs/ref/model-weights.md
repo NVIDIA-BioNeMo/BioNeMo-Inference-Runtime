@@ -259,9 +259,9 @@ and NumPy arrays, so a substituted file cannot run code.
 The native Protenix pipeline reads CCD topology from Biotite's bundled CCD
 and reference conformers from the release `components.cif.rdkit_mol.pkl`. No
 pinned Hub mirror exists, so BioIR resolves the pickle locally only:
-`EngineProcessorConfig.metadata["ccd_mols_path"]`, then
+`FoldingEngineSpec.metadata["ccd_mols_path"]`, then
 `BIOIR_PROTENIX_CCD_MOLS_PATH`, then an entry of that name in the metadata
-probe directory. `build_processor` raises `FileNotFoundError` when it is
+probe directory. `build_workflow` raises `FileNotFoundError` when it is
 missing. Fetch and check it once:
 
 ```bash

@@ -130,6 +130,86 @@ def test_conditioning_tokens_stay_visible_but_do_not_flow() -> None:
     assert features["padding_mask"][:, 1].all()
 
 
+def test_inverse_folding_target_backbone_masks_padded_and_conditioning_tokens() -> None:
+    """Final-step target_backbone assignment must not leak nonzero coords onto padded or fixed tokens."""
+    model = NumericalModel(False)
+    features, state = inputs()
+    features["flow_backbone_mask"] = features["padding_mask"].clone()
+    features["flow_backbone_mask"][:, 1] = False
+    # Fill every slot (including padded and in-context conditioning slots) with nonzero target coordinates.
+    target_backbone = torch.full_like(state["bb_ca"], 7.5)
+    result = model.partial_simulation(
+        features,
+        state,
+        **model.grids,
+        start_step=0,
+        end_step=6,
+        seed=42,
+        target_backbone=target_backbone,
+    )
+    active = features["flow_backbone_mask"]
+    torch.testing.assert_close(result.state["bb_ca"][active], target_backbone[active])
+    torch.testing.assert_close(result.clean_prediction["bb_ca"][active], target_backbone[active])
+    assert not result.state["bb_ca"][~active].any()
+    assert not result.clean_prediction["bb_ca"][~active].any()
+
+
+def test_rfproteina_inverse_folding_and_batched_contract_on_numerical_model() -> None:
+    """Exercise SamplerSpec.inverse_folding, target_backbone validation, batched rows, and split_rows."""
+    from bionemo_ir.models.rfproteina.components.sampler import SamplerSpec
+    from bionemo_ir.models.rfproteina.factory import RFProteinaFactory
+
+    assert RFProteinaFactory.capabilities()["batched"] is True
+    RFProteinaFactory.validate_args({}, {"inverse_folding": True})
+
+    model = NumericalModel(False)
+    model._device_anchor = torch.nn.Parameter(torch.zeros(1, device="cuda"))
+    model.sampler = SamplerSpec(inverse_folding=True)
+    schedule = model.schedule()
+
+    mask = torch.tensor([[True, True, True, False]], device="cuda")
+    coords_ang = torch.zeros((1, 4, 37, 3), device="cuda")
+    coords_ang[:, :3, 1, :] = torch.tensor([[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]], device="cuda")
+    features = {
+        "padding_mask": mask,
+        "coords": coords_ang,
+        "is_in_context_conditioning": torch.tensor([[False, True, False, False]], device="cuda"),
+    }
+    prepared = {"features": features}
+    gen = torch.Generator(device="cuda").manual_seed(11)
+
+    ref = model.sample_reference(prepared, gen, rows=3)
+    assert ref["bb_ca"].shape == (3, 4, 3)
+    assert ref["local_latents"].shape == (3, 4, 4)
+    # Padded (idx 3) and in-context conditioning (idx 1) tokens stay zero.
+    assert not ref["bb_ca"][:, 1].any()
+    assert not ref["bb_ca"][:, 3].any()
+
+    moved, clean, extras = model.advance(prepared, ref, (0, 60), schedule, gen, None)
+    assert moved["bb_ca"].shape == (3, 4, 3)
+    assert clean["bb_ca"].shape == (3, 4, 3)
+    assert "sequence_logits" in extras
+    # Active rollout tokens (0 and 2) snap to coords_nm (coords / 10) on final step; idx 1 and 3 stay zero.
+    torch.testing.assert_close(moved["bb_ca"][:, 0], (coords_ang[:, 0, 1] / 10.0).expand(3, 3))
+    torch.testing.assert_close(moved["bb_ca"][:, 2], (coords_ang[:, 2, 1] / 10.0).expand(3, 3))
+    assert not moved["bb_ca"][:, 1].any()
+    assert not moved["bb_ca"][:, 3].any()
+
+    # Non-finite target CA on an active rollout token must raise ValueError.
+    bad_coords = coords_ang.clone()
+    bad_coords[0, 0, 1, 0] = float("nan")
+    with pytest.raises(ValueError, match="finite backbone coordinates"):
+        model.sample_reference({"features": {**features, "coords": bad_coords}}, gen, rows=2)
+
+    # split_rows returns owning copies (no shared storage views across rows).
+    raw_decoded = {"coords_ca": moved["bb_ca"], "tag": "demo"}
+    rows = model.split_rows(raw_decoded, prepared)
+    assert len(rows) == 3
+    assert all(r["coords_ca"].shape == (1, 4, 3) for r in rows)
+    assert rows[0]["coords_ca"].untyped_storage().data_ptr() != raw_decoded["coords_ca"].untyped_storage().data_ptr()
+    assert rows[0]["coords_ca"].untyped_storage().data_ptr() != rows[1]["coords_ca"].untyped_storage().data_ptr()
+
+
 def test_resume_requires_clean_prediction_and_valid_depths() -> None:
     model = NumericalModel(False)
     features, state = inputs()

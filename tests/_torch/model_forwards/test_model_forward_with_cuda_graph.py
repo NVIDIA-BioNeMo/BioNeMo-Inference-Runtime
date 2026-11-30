@@ -17,8 +17,8 @@
 Verifies that capturing a graph region yields predictions as accurate as the
 unoptimized ("original") model, for each model in ``MODEL_SOURCES``.
 
-Both runs go through the public ``build_processor`` API (the same entry point
-an application driving the pipeline uses) on the in-process **serial**
+Both runs go through the public ``build_workflow`` API (the same entry point
+an application driving the pipeline uses) on the in-process **inline**
 backend, over two bundled sample targets from ``examples/data/samples`` (the
 CASP14 monomers T1038 and T1047s1). Both runs clear the model's default
 graph-region policies; the only difference between them is the
@@ -57,11 +57,12 @@ from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import (
 )
 from bionemo_ir.configs import AcceleratedConfig, BackendType, BaseConfig
 from bionemo_ir.data.schemas import InputRequest
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import WriterStageConfig
 from bionemo_ir.models.boltz2 import config as boltz2_config
 from bionemo_ir.models.openfold3 import config as of3_config
 from bionemo_ir.models.protenix import config as protenix_config
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig
-from bionemo_ir.pipeline.stages.configs import WriterStageConfig
 from tests._torch import packaged_cubin_kernels
 from tests.common.test_utils.basic import path_for_package_in_repo
 from tests.common.test_utils.model_forwards import (
@@ -246,7 +247,7 @@ def _default_of3_model_config(model_source: str):
 
 
 # ===========================================================================
-# Pipeline construction + execution (serial backend, via build_processor)
+# Pipeline construction + execution (inline serial backend, via build_workflow)
 # ===========================================================================
 def _eager_model_config(model_source: str) -> BaseConfig:
     """Pretrained config with every default graph-region policy cleared, so only the selected module captures."""
@@ -312,14 +313,14 @@ def _build_graph_optimization_config(
     return _region_graph_optimization_config(_REGION_POLICY_OWNERS[model_source][module_name], sample_ids)
 
 
-def _build_processor_config(
+def _build_workflow_config(
     model_source: str,
     module_name: str,
     output_dir: Path,
     use_cuda_graph: bool,
     sample_ids: tuple[str, ...],
-) -> EngineProcessorConfig:
-    """Build a serial-backend ``EngineProcessorConfig`` for ``model_source``.
+) -> WorkflowConfig:
+    """Build an inline-backend ``WorkflowConfig`` for ``model_source``.
 
     Both runs clear the model's default graph-region policies first. When
     ``use_cuda_graph`` is set, the engine is given an ``accelerated_configs``
@@ -348,19 +349,19 @@ def _build_processor_config(
         if graph_optimization_config is not None
         else {}
     )
-    # insert engine_kwargs, which include the shape configuration
-    engine_processor_config = EngineProcessorConfig(
-        model_source=model_source,
-        executor_backend=None,  # None -> in-process SerialProcessor
-        engine_kwargs=engine_kwargs,
-        runtime_args={
-            "recycling_steps": RECYCLING_STEPS,
-            "num_sampling_steps": NUM_SAMPLING_STEPS,
-            "diffusion_samples": DIFFUSION_SAMPLES,
-        },
-        writer_stage=WriterStageConfig(output_path=str(output_dir), format="cif"),
+    return WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source=model_source,
+            engine_kwargs=engine_kwargs,
+            runtime_args={
+                "recycling_steps": RECYCLING_STEPS,
+                "num_sampling_steps": NUM_SAMPLING_STEPS,
+                "diffusion_samples": DIFFUSION_SAMPLES,
+            },
+        ),
+        stages=FoldingStagesSpec(writer=WriterStageConfig(output_path=str(output_dir), format="cif")),
+        execution=ExecutionSpec(backend="inline"),
     )
-    return engine_processor_config
 
 
 def _graph_states(processor) -> list[tuple]:
@@ -373,10 +374,10 @@ def _graph_states(processor) -> list[tuple]:
     """
     tracker = None
     for udf in processor._udf_instances.values():
-        folding = getattr(udf, "folding", None)
-        if folding is None:
+        engine = getattr(udf, "engine", None)
+        if engine is None:
             continue
-        for module in folding.engine.model.modules():
+        for module in engine.model.modules():
             if isinstance(module, CUDAGraphOptimizationTracker):
                 tracker = module
                 break
@@ -530,11 +531,11 @@ def _run_eager_baseline(
     ``_eager_baseline_cache`` (a ``tmp_path_factory`` dir, reused across calls
     with the same ``(model_source, sample_ids)``).
 
-    ``module_name`` only reaches ``_build_processor_config``'s graph-config
+    ``module_name`` only reaches ``_build_workflow_config``'s graph-config
     branch, which returns ``None`` for ``use_cuda_graph=False`` before it is
     read, leaving ``accelerated_configs`` empty — so it does not affect the
     result and is not part of the cache key."""
-    config = _build_processor_config(
+    config = _build_workflow_config(
         model_source=model_source,
         module_name=module_name,
         output_dir=output_dir,
@@ -570,7 +571,7 @@ def _assert_cuda_graph_parity(
 
         try:
             # --- Run 1: model with the region captured ---------------------
-            cudagraph_config = _build_processor_config(
+            cudagraph_config = _build_workflow_config(
                 model_source=model_source,
                 module_name=module_name,
                 output_dir=cudagraph_dir,

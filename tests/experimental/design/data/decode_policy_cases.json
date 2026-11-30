@@ -1,0 +1,909 @@
+{
+ "cases": {
+  "coordinate_groups": {
+   "backbone": {
+    "__tensor__": "/cases/coordinate_groups/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/coordinate_groups/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/coordinate_groups/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/coordinate_groups/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/coordinate_groups/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/coordinate_groups/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_CoordinateGroup_1_atom": {
+     "__tensor__": "/cases/coordinate_groups/features/condition_CoordinateGroup_1_atom",
+     "dtype": "int16"
+    },
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/coordinate_groups/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/coordinate_groups/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/coordinate_groups/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/coordinate_groups/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/coordinate_groups/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/coordinate_groups/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/coordinate_groups/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/coordinate_groups/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/coordinate_groups/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/coordinate_groups/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "float_logits": {
+   "backbone": {
+    "__tensor__": "/cases/float_logits/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/float_logits/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/float_logits/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/float_logits/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/float_logits/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/float_logits/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/float_logits/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/float_logits/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/float_logits/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/float_logits/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/float_logits/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/float_logits/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/float_logits/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/float_logits/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/float_logits/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/float_logits/sequence_logits",
+    "dtype": "float32"
+   }
+  },
+  "mixed_kinds": {
+   "backbone": {
+    "__tensor__": "/cases/mixed_kinds/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/mixed_kinds/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/mixed_kinds/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/mixed_kinds/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/mixed_kinds/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/mixed_kinds/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/mixed_kinds/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/mixed_kinds/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/mixed_kinds/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/mixed_kinds/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/mixed_kinds/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/mixed_kinds/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/mixed_kinds/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/mixed_kinds/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/mixed_kinds/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/mixed_kinds/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "no_token_type": {
+   "backbone": {
+    "__tensor__": "/cases/no_token_type/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/no_token_type/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/no_token_type/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/no_token_type/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/no_token_type/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/no_token_type/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/no_token_type/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/no_token_type/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/no_token_type/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/no_token_type/features/supports_local_latent",
+     "dtype": "bool"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/no_token_type/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/no_token_type/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/no_token_type/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/no_token_type/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/no_token_type/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "protein_conditioned": {
+   "backbone": {
+    "__tensor__": "/cases/protein_conditioned/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/protein_conditioned/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/protein_conditioned/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_conditioned/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/protein_conditioned/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/protein_conditioned/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/protein_conditioned/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/protein_conditioned/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_conditioned/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/protein_conditioned/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/protein_conditioned/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/protein_conditioned/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/protein_conditioned/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/protein_conditioned/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/protein_conditioned/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/protein_conditioned/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "protein_decoder_sequence": {
+   "backbone": {
+    "__tensor__": "/cases/protein_decoder_sequence/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": false,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/protein_decoder_sequence/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/protein_decoder_sequence/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_decoder_sequence/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/protein_decoder_sequence/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/protein_decoder_sequence/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/protein_decoder_sequence/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/protein_decoder_sequence/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_decoder_sequence/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/protein_decoder_sequence/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/protein_decoder_sequence/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/protein_decoder_sequence/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/protein_decoder_sequence/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/protein_decoder_sequence/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/protein_decoder_sequence/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/protein_decoder_sequence/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "protein_fixed_residues": {
+   "backbone": {
+    "__tensor__": "/cases/protein_fixed_residues/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/protein_fixed_residues/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/protein_fixed_residues/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_fixed_residues/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/protein_fixed_residues/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/protein_fixed_residues/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/protein_fixed_residues/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/protein_fixed_residues/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/protein_fixed_residues/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/protein_fixed_residues/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/protein_fixed_residues/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/protein_fixed_residues/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/protein_fixed_residues/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/protein_fixed_residues/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/protein_fixed_residues/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/protein_fixed_residues/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  },
+  "tokens_without_latent": {
+   "backbone": {
+    "__tensor__": "/cases/tokens_without_latent/backbone",
+    "dtype": "float32"
+   },
+   "condition_on_sequence": true,
+   "expected": {
+    "atom_mask": {
+     "__tensor__": "/cases/tokens_without_latent/expected/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/tokens_without_latent/expected/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/tokens_without_latent/expected/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/tokens_without_latent/expected/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "expected_sequence": {
+    "__tensor__": "/cases/tokens_without_latent/expected_sequence",
+    "dtype": "int64"
+   },
+   "features": {
+    "condition_sequence_1_residue": {
+     "__tensor__": "/cases/tokens_without_latent/features/condition_sequence_1_residue",
+     "dtype": "int64"
+    },
+    "is_in_context_conditioning": {
+     "__tensor__": "/cases/tokens_without_latent/features/is_in_context_conditioning",
+     "dtype": "bool"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/tokens_without_latent/features/padding_mask",
+     "dtype": "bool"
+    },
+    "supports_local_latent": {
+     "__tensor__": "/cases/tokens_without_latent/features/supports_local_latent",
+     "dtype": "bool"
+    },
+    "token_type": {
+     "__tensor__": "/cases/tokens_without_latent/features/token_type",
+     "dtype": "int32"
+    }
+   },
+   "predictions": {
+    "aatype_max": {
+     "__tensor__": "/cases/tokens_without_latent/predictions/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/cases/tokens_without_latent/predictions/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/cases/tokens_without_latent/predictions/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/cases/tokens_without_latent/predictions/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "sequence_logits": {
+    "__tensor__": "/cases/tokens_without_latent/sequence_logits",
+    "dtype": "bfloat16"
+   }
+  }
+ },
+ "class_groups": {
+  "004": "ncaa",
+  "0AF": "ncaa",
+  "0TD": "ncaa",
+  "2MR": "ncaa",
+  "3FG": "ncaa",
+  "4BF": "ncaa",
+  "4D4": "ncaa",
+  "4HH": "ncaa",
+  "5CT": "ncaa",
+  "5OH": "ncaa",
+  "<A>": "atomized",
+  "<G>": "unknown",
+  "<M>": "mask",
+  "A": "rna",
+  "A2G": "glycan",
+  "ABA": "ncaa",
+  "AGM": "ncaa",
+  "AIB": "ncaa",
+  "ALA": "aa",
+  "ALC": "ncaa",
+  "ALN": "ncaa",
+  "ALO": "ncaa",
+  "ALY": "ncaa",
+  "API": "ncaa",
+  "ARG": "aa",
+  "ASA": "ncaa",
+  "ASN": "aa",
+  "ASP": "aa",
+  "BGC": "glycan",
+  "BMA": "glycan",
+  "C": "rna",
+  "CAF": "ncaa",
+  "CAS": "ncaa",
+  "CCS": "ncaa",
+  "CGU": "ncaa",
+  "CIR": "ncaa",
+  "CME": "ncaa",
+  "CSD": "ncaa",
+  "CSO": "ncaa",
+  "CSS": "ncaa",
+  "CSU": "ncaa",
+  "CSX": "ncaa",
+  "CYG": "ncaa",
+  "CYS": "aa",
+  "D2T": "ncaa",
+  "DA": "dna",
+  "DAB": "ncaa",
+  "DAH": "ncaa",
+  "DC": "dna",
+  "DDE": "ncaa",
+  "DDZ": "ncaa",
+  "DG": "dna",
+  "DN": "dna",
+  "DPP": "ncaa",
+  "DT": "dna",
+  "EEP": "ncaa",
+  "FTR": "ncaa",
+  "FUC": "glycan",
+  "G": "rna",
+  "GAL": "glycan",
+  "GLA": "glycan",
+  "GLC": "glycan",
+  "GLN": "aa",
+  "GLU": "aa",
+  "GLY": "aa",
+  "GLZ": "ncaa",
+  "HIC": "ncaa",
+  "HIP": "ncaa",
+  "HIS": "aa",
+  "HRG": "ncaa",
+  "HY3": "ncaa",
+  "HYP": "ncaa",
+  "IIL": "ncaa",
+  "ILE": "aa",
+  "ILX": "ncaa",
+  "IYR": "ncaa",
+  "KCR": "ncaa",
+  "KCX": "ncaa",
+  "KPI": "ncaa",
+  "LEU": "aa",
+  "LLP": "ncaa",
+  "LYR": "ncaa",
+  "LYS": "aa",
+  "M3L": "ncaa",
+  "MAN": "glycan",
+  "MEN": "ncaa",
+  "MEQ": "ncaa",
+  "MET": "aa",
+  "MGN": "ncaa",
+  "MHO": "ncaa",
+  "MHS": "ncaa",
+  "MIS": "ncaa",
+  "MK8": "ncaa",
+  "ML3": "ncaa",
+  "MLY": "ncaa",
+  "MLZ": "ncaa",
+  "MP8": "ncaa",
+  "N": "rna",
+  "NAG": "glycan",
+  "NDG": "glycan",
+  "NEP": "ncaa",
+  "NGA": "glycan",
+  "NIY": "ncaa",
+  "NLE": "ncaa",
+  "NMM": "ncaa",
+  "OAS": "ncaa",
+  "OCS": "ncaa",
+  "OMT": "ncaa",
+  "OMY": "ncaa",
+  "ORN": "ncaa",
+  "P1L": "ncaa",
+  "PBF": "ncaa",
+  "PHD": "ncaa",
+  "PHE": "aa",
+  "PHI": "ncaa",
+  "PPN": "ncaa",
+  "PRO": "aa",
+  "PTR": "ncaa",
+  "SCH": "ncaa",
+  "SCY": "ncaa",
+  "SEB": "ncaa",
+  "SEC": "ncaa",
+  "SEP": "ncaa",
+  "SER": "aa",
+  "SIA": "glycan",
+  "SLL": "ncaa",
+  "SMC": "ncaa",
+  "SME": "ncaa",
+  "SNC": "ncaa",
+  "TBG": "ncaa",
+  "THR": "aa",
+  "TOX": "ncaa",
+  "TPO": "ncaa",
+  "TPQ": "ncaa",
+  "TRP": "aa",
+  "TRQ": "ncaa",
+  "TRX": "ncaa",
+  "TYI": "ncaa",
+  "TYQ": "ncaa",
+  "TYR": "aa",
+  "TYS": "ncaa",
+  "U": "rna",
+  "UNK": "aa",
+  "V5N": "ncaa",
+  "VAL": "aa",
+  "XYP": "glycan",
+  "YCM": "ncaa"
+ },
+ "class_names": [
+  "<M>",
+  "ALA",
+  "ARG",
+  "ASN",
+  "ASP",
+  "CYS",
+  "GLN",
+  "GLU",
+  "GLY",
+  "HIS",
+  "ILE",
+  "LEU",
+  "LYS",
+  "MET",
+  "PHE",
+  "PRO",
+  "SER",
+  "THR",
+  "TRP",
+  "TYR",
+  "VAL",
+  "UNK",
+  "A",
+  "C",
+  "G",
+  "U",
+  "N",
+  "DA",
+  "DC",
+  "DG",
+  "DT",
+  "DN",
+  "<A>",
+  "<G>",
+  "SEP",
+  "TPO",
+  "CSO",
+  "PTR",
+  "CME",
+  "KCX",
+  "LLP",
+  "CSD",
+  "HIC",
+  "ALY",
+  "HYP",
+  "MLY",
+  "TYS",
+  "M3L",
+  "OCS",
+  "CSS",
+  "CSX",
+  "CAS",
+  "AIB",
+  "0TD",
+  "MLZ",
+  "NLE",
+  "MEQ",
+  "2MR",
+  "4D4",
+  "D2T",
+  "ABA",
+  "YCM",
+  "ORN",
+  "SEC",
+  "MEN",
+  "CGU",
+  "KPI",
+  "PHD",
+  "SMC",
+  "MHS",
+  "TPQ",
+  "NEP",
+  "MK8",
+  "DPP",
+  "ALC",
+  "CAF",
+  "DDE",
+  "CIR",
+  "PHI",
+  "SCH",
+  "DAB",
+  "SCY",
+  "LYR",
+  "NMM",
+  "SNC",
+  "SME",
+  "TYQ",
+  "MHO",
+  "FTR",
+  "TRQ",
+  "EEP",
+  "4HH",
+  "3FG",
+  "TOX",
+  "AGM",
+  "CCS",
+  "NIY",
+  "V5N",
+  "HY3",
+  "OMY",
+  "P1L",
+  "4BF",
+  "MGN",
+  "MP8",
+  "004",
+  "0AF",
+  "5CT",
+  "ASA",
+  "IYR",
+  "TRX",
+  "5OH",
+  "SEB",
+  "DAH",
+  "TBG",
+  "ALO",
+  "DDZ",
+  "KCR",
+  "GLZ",
+  "IIL",
+  "ML3",
+  "PPN",
+  "SLL",
+  "TYI",
+  "CSU",
+  "CYG",
+  "ILX",
+  "OAS",
+  "HRG",
+  "OMT",
+  "PBF",
+  "API",
+  "HIP",
+  "MIS",
+  "ALN",
+  "NAG",
+  "BMA",
+  "MAN",
+  "FUC",
+  "GLC",
+  "GAL",
+  "BGC",
+  "SIA",
+  "NDG",
+  "XYP",
+  "GLA",
+  "A2G",
+  "NGA"
+ ],
+ "provenance": {
+  "script": "make_decode_policy_cases.py"
+ },
+ "tables": {
+  "allowed_residue_types": {
+   "__tensor__": "/tables/allowed_residue_types",
+   "dtype": "bool"
+  },
+  "legal_slots": {
+   "__tensor__": "/tables/legal_slots",
+   "dtype": "bool"
+  }
+ },
+ "token_type_ids": {
+  "aa": 0,
+  "atomized": 3,
+  "dna": 2,
+  "glycan": 5,
+  "mask": 4,
+  "ncaa": 6,
+  "rna": 1,
+  "unknown": 4
+ }
+}

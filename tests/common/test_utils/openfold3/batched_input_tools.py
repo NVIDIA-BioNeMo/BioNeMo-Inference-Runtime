@@ -37,8 +37,9 @@ from bionemo_ir._torch.attention_backend.interface import AttentionMetadata
 from bionemo_ir._torch.layers.sequence_local_atom import create_gather_indices, query_to_keys_optimized
 from bionemo_ir._torch.modules.openfold3.diffusion_module import DiffusionModule
 from bionemo_ir._torch.modules.openfold3.utils.atomize_utils import compute_atom_broadcast_index
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig
-from bionemo_ir.pipeline.stages.configs import WriterStageConfig
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import WriterStageConfig
 from tests._torch import packaged_cubin_kernels
 from tests.common.test_utils.model_forwards import (
     _AVAILABILITY_EXC,
@@ -140,8 +141,8 @@ def _rebuild_attn_metadata(n_atom: int, device: torch.device) -> AttentionMetada
     return AttentionMetadata(query_to_keys=query_to_keys, bias_cache={})
 
 
-def _build_eager_config(output_dir: Path) -> EngineProcessorConfig:
-    """A plain (no-acceleration) serial-backend OpenFold3 processor config.
+def _build_eager_config(output_dir: Path) -> WorkflowConfig:
+    """A plain (no-acceleration) serial-backend OpenFold3 workflow config.
 
     The eager run is used only to capture real ``DiffusionModule`` inputs, so it
     passes no ``accelerated_configs``. Two steps retain the initial churn
@@ -154,16 +155,18 @@ def _build_eager_config(output_dir: Path) -> EngineProcessorConfig:
     if default_cfg is not None:
         default_cfg.disable_cuda_graphs()
         engine_kwargs["config"] = default_cfg
-    return EngineProcessorConfig(
-        model_source="openfold3",
-        executor_backend=None,  # in-process SerialProcessor
-        engine_kwargs=engine_kwargs,
-        runtime_args={
-            "recycling_steps": RECYCLING_STEPS,
-            "num_sampling_steps": 2,
-            "diffusion_samples": DIFFUSION_SAMPLES,
-        },
-        writer_stage=WriterStageConfig(output_path=str(output_dir), format="cif"),
+    return WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source="openfold3",
+            engine_kwargs=engine_kwargs,
+            runtime_args={
+                "recycling_steps": RECYCLING_STEPS,
+                "num_sampling_steps": 2,
+                "diffusion_samples": DIFFUSION_SAMPLES,
+            },
+        ),
+        stages=FoldingStagesSpec(writer=WriterStageConfig(output_path=str(output_dir), format="cif")),
+        execution=ExecutionSpec(backend="inline"),
     )
 
 

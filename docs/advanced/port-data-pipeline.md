@@ -10,7 +10,7 @@ BioNeMo Inference Runtime (BioIR) runs a model end to end, from an
 `InputRequest` to a written structure, only when it can turn the request into
 the features the model expects. That conversion is the model's *data
 pipeline*. This guide ports the data pipeline of an open-source model into
-BioIR and registers it, so `build_processor` can run the model.
+BioIR and registers it, so `build_workflow` can run the model.
 
 Port a data pipeline when BioIR already has the network for your model, or
 when you are building it with [Port a Model to BioIR][model-port], and you
@@ -22,11 +22,11 @@ For an agent-driven port, use the [make-data-pipeline skill][skill].
 
 When you finish, you have the following:
 
-- A package at `bionemo_ir/pipeline/models/<model>/` that reproduces the
+- A `components` package in `bionemo_ir/models/<model>/` that reproduces the
   upstream featurization.
 - Registry entries that connect a model name to that package, the model
   class, and a postprocessor.
-- A model that runs through `build_processor`, ready for
+- A model that runs through `build_workflow`, ready for
   [validation][validate].
 
 Porting a pipeline is contributor work: the code lands in the BioIR
@@ -75,8 +75,8 @@ For the stage internals, refer to [the end-to-end folding
 pipeline][pipeline].
 
 You build the pipeline from five kinds of classes, all in
-`bionemo_ir.pipeline.base`. Their call signatures differ in what they
-receive and what they return:
+`bionemo_ir.experimental.workflows.components`. Their call signatures differ
+in what they receive and what they return:
 
 | Base Class             | Called As                      | Returns                          |
 | ---------------------- | ------------------------------ | -------------------------------- |
@@ -86,12 +86,18 @@ receive and what they return:
 | `FeatureCollatorBase`  | `collator(features, context)`  | the same dict, modified in place |
 | `PostProcessorBase`    | `postprocessor(batch, output)` | a `FoldingOutput`                |
 
+A model that computes several samples in one forward also defines
+`samples(batch, output)` on its postprocessor. It returns the `FoldingOutput`
+of every sample, best first, and `samples(...)[0]` equals the call. The default
+returns the one output. A subclass that overrides `__call__` overrides `samples`
+too.
+
 Two declarative classes list the pieces in execution order.
 `TokenizerBase` holds `context_generator_specs`, `context_merger_func`, and
 `transform_specs`. `FeatureFactoryBase` holds `pre_init`,
 `feature_generator_specs`, `features_merger_func`, and
 `feature_collator_specs`. Each spec names a class and its constructor
-arguments. `build_processor` constructs every class with the model's
+arguments. `FoldingAdapter` constructs every class with the model's
 pretrained config as `config` and passes `metadata` to context generators,
 feature generators, and collators.
 
@@ -218,8 +224,8 @@ tables. [Load Reference Data](#load-reference-data) covers loading them.
 
 ## Pick a Reference Pipeline
 
-Read the existing pipelines under `bionemo_ir/pipeline/models/`, and use the
-closest one as your structural template:
+Read the existing pipelines in `bionemo_ir/models/<model>/components/`, and
+use the closest one as your structural template:
 
 - `openfold2/` — flat tensors. Residue-level protein features, MSA pairing,
   templates, and `SampleRepeater` for recycling. Monomer and multimer
@@ -242,18 +248,25 @@ pipeline nearly fits, extend it rather than copying it.
 Create the package with the following layout:
 
 ```text
-bionemo_ir/pipeline/models/<model>/
+bionemo_ir/models/<model>/
 ├── __init__.py
-├── const.py               # vocabularies and lookup tables
-├── common.py              # math helpers shared across files
-├── feature_context.py     # context generators
-├── transforms.py          # tokenizer-stage transforms
-├── tokenizer.py           # Tokenizer spec
-├── feature_generators.py  # feature generators
-├── feature_collators.py   # collators
-├── feature_factory.py     # FeatureFactory spec and pre_init
-└── postprocessor.py       # PostProcessor that returns FoldingOutput
+├── const.py                   # vocabularies and lookup tables
+└── components/
+    ├── __init__.py
+    ├── common.py              # math helpers shared across files
+    ├── feature_context.py     # context generators
+    ├── transforms.py          # tokenizer-stage transforms
+    ├── tokenizer.py           # Tokenizer spec
+    ├── feature_generators.py  # feature generators
+    ├── feature_collators.py   # collators
+    ├── feature_factory.py     # FeatureFactory spec and pre_init
+    └── postprocessor.py       # PostProcessor that returns FoldingOutput
 ```
+
+The model's network (`modeling.py`, `config.py`, `convert.py`) sits in the
+same package, and the network reads `const.py` too. Helpers that several
+models share, such as atom-name codecs, MSA and template helpers and the
+request-local RNG, are in `bionemo_ir.data.features`.
 
 Add helper modules as the model needs them. Existing pipelines use
 `structure.py`, `tokenizer_logic.py`, `msa_pairing.py`, and
@@ -296,7 +309,7 @@ Record the divergence so that validation expects it.
 ### Context Generator
 
 The context generator turns the parsed request into the initial context.
-`build_processor` constructs it with `config` and `metadata`. The stage
+`FoldingAdapter` constructs it with `config` and `metadata`. The stage
 calls it with one keyword argument per name in its spec's
 `required_kwargs`, each taken from the row, so the parameter names must
 match. `parsed` is the parser output, as in the following context generator:
@@ -304,7 +317,7 @@ match. `parsed` is the parser output, as in the following context generator:
 ```python
 from typing import Any
 
-from bionemo_ir.pipeline.base import ContextGeneratorBase
+from bionemo_ir.experimental.workflows.components import ContextGeneratorBase
 
 
 class MyModelContextGenerator(ContextGeneratorBase):
@@ -330,7 +343,7 @@ transform casts 32-bit integer tensors to 64 bits:
 ```python
 import torch
 
-from bionemo_ir.pipeline.base import TransformBase
+from bionemo_ir.experimental.workflows.components import TransformBase
 
 
 class CastTo64BitInts(TransformBase):
@@ -353,7 +366,7 @@ transforms:
 from collections import OrderedDict
 from collections.abc import Callable
 
-from bionemo_ir.pipeline.base import ContextGeneratorSpec, TokenizerBase, TransformSpec, dict_context_merger
+from bionemo_ir.experimental.workflows.components import ContextGeneratorSpec, TokenizerBase, TransformSpec, dict_context_merger
 
 
 class Tokenizer(TokenizerBase):
@@ -387,7 +400,7 @@ from typing import Any
 
 import torch
 
-from bionemo_ir.pipeline.base import FeatureGeneratorBase
+from bionemo_ir.experimental.workflows.components import FeatureGeneratorBase
 
 
 class MakeSequenceMask(FeatureGeneratorBase):
@@ -423,7 +436,7 @@ class MakeTemplateMask(FeatureGeneratorBase):
 ```
 
 Accept constructor arguments by keyword and pass `**kwargs` to the base
-class, because `build_processor` also passes `metadata`:
+class, because `FoldingAdapter` also passes `metadata`:
 
 ```python
 class Atom37ToTorsionAngles(FeatureGeneratorBase):
@@ -454,7 +467,7 @@ from a seed on `context`, or the global generators that `pre_init` seeds, as
 in the following collator:
 
 ```python
-from bionemo_ir.pipeline.base import FeatureCollatorBase
+from bionemo_ir.experimental.workflows.components import FeatureCollatorBase
 
 
 class SampleMsa(FeatureCollatorBase):
@@ -471,7 +484,7 @@ class SampleMsa(FeatureCollatorBase):
 ```
 
 The complete version is `SampleMsa` in
-`bionemo_ir/pipeline/models/openfold2/feature_collators.py`.
+`bionemo_ir/models/openfold2/components/feature_collators.py`.
 
 ### Recycling and Ensembles
 
@@ -480,8 +493,8 @@ and stacks the results, wrap those collators in `SampleRepeater` instead of
 writing the loop yourself:
 
 ```python
-from bionemo_ir.pipeline.base import FeatureCollatorSpec
-from bionemo_ir.pipeline.models.openfold2.feature_factory import SampleRepeater
+from bionemo_ir.experimental.workflows.components import FeatureCollatorSpec
+from bionemo_ir.models.openfold2.components.feature_factory import SampleRepeater
 
 FeatureCollatorSpec(
     name="repeater",
@@ -551,7 +564,7 @@ merger, and the collators:
 ```python
 from collections.abc import Callable
 
-from bionemo_ir.pipeline.base import (
+from bionemo_ir.experimental.workflows.components import (
     FeatureCollatorSpec,
     FeatureFactoryBase,
     FeatureGeneratorSpec,
@@ -586,9 +599,9 @@ token. Load that data as follows:
   code, and you can share the data files.
 - Keep small fixed tables in `const.py`.
 - Receive file locations through `metadata`, a dict such as
-  `{"ccd_path": ..., "mol_dir": ...}`. `build_processor` resolves it with
+  `{"ccd_path": ..., "mol_dir": ...}`. `FoldingAdapter` resolves it with
   `load_metadata(model_name)` from `bionemo_ir/hubs/metadata.py`, and users
-  can override it with `EngineProcessorConfig(metadata=...)` or
+  can override it with `FoldingEngineSpec(metadata=...)` or
   `metadata_loader=...`.
 - Load the files once, in `__init__` or on first use, not on every call.
 
@@ -613,7 +626,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from bionemo_ir.data.schemas import FoldingOutput
-from bionemo_ir.pipeline.base import PostProcessorBase
+from bionemo_ir.experimental.workflows.components import PostProcessorBase
 
 
 class PostProcessorConfig(BaseModel):
@@ -676,10 +689,24 @@ Registration connects a model name to your pipeline in four steps:
 3. Add the residue vocabulary branch to `get_all_residue_types` in
    `bionemo_ir/data/utils.py`, as described in
    [Write the Postprocessor](#write-the-postprocessor).
-4. Add a factory to `bionemo_ir/registry.py` and append it to the list in
+4. Add a factory in `bionemo_ir/models/<model>/factory.py`, import it in
+   `bionemo_ir/registry.py`, and append it to the list in
    `register_all_factories()`:
 
 ```python
+from typing import Any
+
+import torch.nn as nn
+
+from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
+from bionemo_ir.experimental.workflows.components import (
+    FeatureFactoryBase,
+    ModelComponentsFactory,
+    PostProcessorBase,
+    TokenizerBase,
+)
+
+
 class MyModelFactory(ModelComponentsFactory):
     @classmethod
     def get_default_runtime_args(cls) -> dict[str, Any]:
@@ -693,19 +720,19 @@ class MyModelFactory(ModelComponentsFactory):
 
     @classmethod
     def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.mymodel.tokenizer import Tokenizer
+        from bionemo_ir.models.mymodel.components.tokenizer import Tokenizer
 
         return Tokenizer()
 
     @classmethod
     def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.mymodel.feature_factory import FeatureFactory
+        from bionemo_ir.models.mymodel.components.feature_factory import FeatureFactory
 
         return FeatureFactory()
 
     @classmethod
     def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.mymodel.postprocessor import PostProcessor
+        from bionemo_ir.models.mymodel.components.postprocessor import PostProcessor
 
         return PostProcessor
 
@@ -715,10 +742,17 @@ class MyModelFactory(ModelComponentsFactory):
 ```
 
 Import inside the methods, as the existing factories do. Registration runs
-when Python imports `bionemo_ir`, and deferred imports keep that import fast.
+when Python imports `bionemo_ir`, and deferred imports keep that import fast:
+importing `factory.py` loads neither the network nor the components.
 `get_default_runtime_args` returns the keyword arguments the engine passes
 to the model's `forward`. Users override them with
-`EngineProcessorConfig(runtime_args=...)`.
+`FoldingEngineSpec(runtime_args=...)`.
+
+A runtime argument can also change the features. OpenFold-2's
+`recycling_steps`, for example, sets how many recycling iterations the
+features hold. Such a model overrides `featurization_config(config,
+runtime_args)` to return the model config its featurizers use. The default
+returns the config unchanged.
 
 Confirm that the registry resolves the new name:
 
@@ -799,7 +833,7 @@ the real featurization rather than a stub. Inference uses the path where the
 user supplies a template mmCIF file. For each protein chain, parse the
 template, select a chain, align it to the query, map query positions to
 template residues, extract backbone atoms, and compute the `template_*`
-features. `bionemo_ir/pipeline/models/openfold3/template_logic.py` is a
+features. `bionemo_ir/models/openfold3/components/template_logic.py` is a
 complete implementation. Each of the following details caused a real
 divergence in that port:
 
@@ -848,7 +882,8 @@ semantics beyond a multi-component CCD ligand.
   upstream.
 - [Architecture: The Two Trees a Model Family Occupies][two-trees] — how
   the data path and the compute path divide the work.
-- [Python API][api] — `build_processor` and its configuration.
+- [Python API][api] — `build_workflow`, `WorkflowConfig`, and
+  `FoldingEngineSpec`.
 
 [api]: ../ref/api.md
 [two-trees]: ../ref/architecture.md#the-two-trees-a-model-family-occupies

@@ -78,3 +78,20 @@ def test_all_without_getattr_is_not_an_export(tmp_path: Path) -> None:
     source.write_text('__all__ = ["Model"]\n')
 
     assert "Model" not in _top_level_names(source)
+
+
+@pytest.mark.parametrize("listing", ["sorted(_EXPORTS)", "list(_EXPORTS)", "tuple(_EXPORTS)"])
+def test_all_derived_from_exports_lists_every_mapped_name(tmp_path: Path, listing: str) -> None:
+    """``__all__`` built from ``_EXPORTS`` lists each name the dict maps."""
+    source = _lazy_package(tmp_path, '{"Model": ".modeling"}')
+    source.write_text(source.read_text().replace('__all__ = ["Model"]', f"__all__ = {listing}"))
+
+    assert "Model" in _top_level_names(source)
+
+
+def test_all_derived_from_another_mapping_is_not_an_export(tmp_path: Path) -> None:
+    """Only ``_EXPORTS`` makes names public; ``sorted(other)`` lists nothing the lazy module resolves."""
+    source = _lazy_package(tmp_path, '{"Model": ".modeling"}')
+    source.write_text(source.read_text().replace('__all__ = ["Model"]', "__all__ = sorted(_OTHER)"))
+
+    assert "Model" not in _top_level_names(source)

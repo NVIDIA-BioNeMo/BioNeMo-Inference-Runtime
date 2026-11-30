@@ -34,7 +34,7 @@ from bionemo_ir._torch.layers.triangle_nodes import (
 from bionemo_ir._torch.modules.boltz.template import TemplateV2Module
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, PAIR_TRANSITION, recursive_calling_load_weights
 from bionemo_ir.configs import BaseConfig
-from bionemo_ir.pipeline.models.boltz2.const import pocket_contact_info
+from bionemo_ir.models.boltz2.const import pocket_contact_info
 
 
 class MSALayer(nn.Module):

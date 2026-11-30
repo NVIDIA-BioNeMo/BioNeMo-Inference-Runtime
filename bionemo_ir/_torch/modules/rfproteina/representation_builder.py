@@ -66,7 +66,11 @@ CONDITION_NA_SS_STATE_MASK = "na_ss_state_mask"
 CONDITION_HOTSPOT = "mask_hotspot_1_atom"
 CONDITION_HOTSPOT_SPECIFIED = "condition_hotspot_1_atom"
 CONDITION_NOT_CYSTEINE = "mask_not-cysteine_1_residue"
-CONDITION_CHAIN_CENTROID = "condition_ChainCentroid_1_atom"
+# The chain-centroid condition holds one value per chain. RFProteina renamed its key from the atom-level
+# ``condition_ChainCentroid_1_atom`` of the public v0.0.3 tag to ``condition_ChainCentroid_1_chain``, and kept the
+# old name as an alias of the column a file states. A batch may carry either, so both are read.
+CONDITION_CHAIN_CENTROID = "condition_ChainCentroid_1_chain"
+CONDITION_CHAIN_CENTROID_ALIAS = "condition_ChainCentroid_1_atom"
 CONDITION_CATH = "condition_cath-label_1_residue"
 CONDITION_INDEX_GROUP = "condition_index-group_1_token"
 NA_SS_PAIR = "na_ss_pair"
@@ -551,8 +555,12 @@ class RFProteinaRepresentationBuilder(nn.Module):
         else:
             chirality = static_features[CHIRALITY].to(self.dtype)
 
-        if CONDITION_CHAIN_CENTROID in static_features:
-            centroid = static_features[CONDITION_CHAIN_CENTROID].float()
+        centroid_key = next(
+            (key for key in (CONDITION_CHAIN_CENTROID, CONDITION_CHAIN_CENTROID_ALIAS) if key in static_features),
+            None,
+        )
+        if centroid_key is not None:
+            centroid = static_features[centroid_key].float()
             included = torch.isfinite(centroid).all(dim=-1, keepdim=True)
             centroid = torch.where(included, angstrom_to_nanometer(centroid), torch.zeros_like(centroid))
         else:

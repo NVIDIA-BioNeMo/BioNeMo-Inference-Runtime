@@ -113,7 +113,7 @@ def test_bf16_logits_reduce_in_fp32():
 
 def _reference_frame_pred(pred_atom_coords, frames_idx_true, feats):
     """The previous ``compute_frame_pred``: per-chain ``unique``/``item`` loop with boolean gathers."""
-    from bionemo_ir.pipeline.models.boltz2.const import chain_type_ids
+    from bionemo_ir.models.boltz2.const import chain_type_ids
 
     asym_id_token = feats["asym_id"]
     asym_id_atom = torch.bmm(feats["atom_to_token"].float(), asym_id_token.unsqueeze(-1).float()).squeeze(-1)
@@ -143,7 +143,7 @@ def _reference_frame_pred(pred_atom_coords, frames_idx_true, feats):
 
 def _frame_feats(device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
     """Protein chain (3 tokens x 4 atoms), ligand (5 atoms), 2-atom ligand (skipped), then padding."""
-    from bionemo_ir.pipeline.models.boltz2.const import chain_type_ids
+    from bionemo_ir.models.boltz2.const import chain_type_ids
 
     n_tokens, n_atoms = 12, 24
     token_chain = [0] * 3 + [1] * 5 + [2] * 2 + [0] * 2  # padded tokens carry asym_id 0

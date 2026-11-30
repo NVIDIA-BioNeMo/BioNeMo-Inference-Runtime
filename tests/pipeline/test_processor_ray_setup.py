@@ -20,23 +20,33 @@ from types import SimpleNamespace
 
 import pytest
 
-from bionemo_ir.pipeline.processor import engine_proc
-from bionemo_ir.pipeline.processor.utils import normalize_cpu_stage_concurrency
+from bionemo_ir.experimental.workflows import ExecutionSpec, ProgramStage, SinglePassSpec
+from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
+from bionemo_ir.experimental.workflows.processor import normalize_cpu_stage_concurrency
+from bionemo_ir.experimental.workflows.processor import utils as processor_utils
+from bionemo_ir.experimental.workflows.tasks.folding import (
+    FoldingAdapter,
+    FoldingEngineSpec,
+    FoldingStagesSpec,
+)
+from bionemo_ir.experimental.workflows.tasks.folding import adapter as folding_adapter
 
 
 @pytest.fixture
-def processor_config(monkeypatch: pytest.MonkeyPatch) -> engine_proc.EngineProcessorConfig:
+def folding_setup(monkeypatch: pytest.MonkeyPatch) -> tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec]:
     tokenizer = SimpleNamespace(context_generator_specs={}, transform_specs=[], context_merger_func=None)
     feature_factory = SimpleNamespace(
         pre_init=None, feature_generator_specs=[], feature_collator_specs=[], features_merger_func=None
     )
-    monkeypatch.setattr(engine_proc, "get_tokenizer", lambda model_source: tokenizer)
-    monkeypatch.setattr(engine_proc, "get_feature_factory", lambda model_source: feature_factory)
-    monkeypatch.setattr(engine_proc, "get_all_residue_types", lambda model_source: [])
-    monkeypatch.setattr(engine_proc, "get_all_atom_types", lambda model_source: [])
-    monkeypatch.setattr(engine_proc, "get_available_gpu_count", lambda: 1)
-    monkeypatch.setattr(engine_proc.EngineProcessorConfig, "get_model_pretrained_config", lambda config: None)
-    monkeypatch.setattr(engine_proc.EngineProcessorConfig, "folding_engine_kwargs", lambda config: {})
+    monkeypatch.setattr(folding_adapter, "get_tokenizer", lambda model_source: tokenizer)
+    monkeypatch.setattr(folding_adapter, "get_feature_factory", lambda model_source: feature_factory)
+    monkeypatch.setattr(folding_adapter, "get_all_residue_types", lambda model_source: [])
+    monkeypatch.setattr(folding_adapter, "get_all_atom_types", lambda model_source: [])
+    monkeypatch.setattr(folding_adapter.ModelRegistry, "get_factory", lambda model_source: ModelComponentsFactory)
+    monkeypatch.setattr(processor_utils, "get_cluster_gpu_count", lambda: 1)
+    monkeypatch.setattr(FoldingEngineSpec, "get_model_pretrained_config", lambda self: None)
+    monkeypatch.setattr(FoldingEngineSpec, "folding_engine_kwargs", lambda self: {})
+
     stage_settings = {
         "compute": (2, 3),
         "batch_size": 4,
@@ -46,22 +56,23 @@ def processor_config(monkeypatch: pytest.MonkeyPatch) -> engine_proc.EngineProce
         "compute_by_rows": False,
         "drop_keys": ["stage_test"],
     }
-    return engine_proc.EngineProcessorConfig(
-        model_source="stage-test",
-        metadata={},
-        parser_stage=stage_settings,
-        tokenizer_stage=stage_settings,
-        feature_generator_stage=stage_settings,
-        writer_stage=stage_settings,
+    engine = FoldingEngineSpec(model_source="stage-test", metadata={})
+    stages = FoldingStagesSpec(
+        parser=stage_settings,
+        tokenizer=stage_settings,
+        feature_generator=stage_settings,
+        writer=stage_settings,
     )
+    return FoldingAdapter(), engine, stages
 
 
-def test_processor_import_avoids_ray() -> None:
+def test_folding_adapter_import_avoids_ray() -> None:
     completed = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys; from bionemo_ir.pipeline.processor import engine_proc; "
+            "import sys; from bionemo_ir.experimental.workflows.tasks.folding import "
+            "FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec; "
             "assert not any(name == 'ray' or name.startswith('ray.') for name in sys.modules)",
         ],
         cwd=Path(__file__).resolve().parents[2],
@@ -73,25 +84,39 @@ def test_processor_import_avoids_ray() -> None:
 
 
 def test_serial_stages_skip_ray_kwargs(
-    processor_config: engine_proc.EngineProcessorConfig, monkeypatch: pytest.MonkeyPatch
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "ray", None)
     monkeypatch.setitem(sys.modules, "ray.data", None)
-    stages = engine_proc._build_stages(processor_config, {})
-    assert len(stages) == 5
-    for stage in [stages[0], stages[1], stages[2], stages[4]]:
+    adapter, engine, stages_spec = folding_setup
+    execution = ExecutionSpec(backend="inline")
+
+    prep = list(adapter.prep_stages(engine, stages_spec, execution))
+    binding = adapter.engine_binding(engine, stages_spec, execution)
+    post = list(adapter.post_stages(engine, stages_spec, execution))
+
+    assert len(prep) == 3 and len(post) == 1
+    for stage in [*prep, *post]:
         assert stage.map_batches_kwargs == {}
         assert stage.compute_by_rows is False
         assert stage.drop_keys == ["stage_test"]
-    assert stages[3].map_batches_kwargs["num_gpus"] == 1
+    assert binding.map_batches_kwargs["num_gpus"] == 1
 
 
-def test_ray_stages_preserve_resources(processor_config: engine_proc.EngineProcessorConfig) -> None:
+def test_ray_stages_preserve_resources(
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
+) -> None:
     from ray.data import ActorPoolStrategy
 
-    processor_config.executor_backend = "ray"
-    stages = engine_proc._build_stages(processor_config, {})
-    for stage in [stages[0], stages[1], stages[2], stages[4]]:
+    adapter, engine, stages_spec = folding_setup
+    execution = ExecutionSpec(backend="ray")
+
+    prep = list(adapter.prep_stages(engine, stages_spec, execution))
+    binding = adapter.engine_binding(engine, stages_spec, execution)
+    post = list(adapter.post_stages(engine, stages_spec, execution))
+
+    for stage in [*prep, *post]:
         kwargs = stage.map_batches_kwargs
         assert isinstance(kwargs["compute"], ActorPoolStrategy)
         assert kwargs["compute"].min_size == 2
@@ -101,17 +126,25 @@ def test_ray_stages_preserve_resources(processor_config: engine_proc.EngineProce
         assert kwargs["num_cpus"] == 2
         assert kwargs["memory"] == 1024
         assert kwargs["runtime_env"] == {"env_vars": {"STAGE_TEST": "1"}}
-    assert stages[3].map_batches_kwargs["num_gpus"] == 1
-    assert isinstance(stages[3].map_batches_kwargs["compute"], ActorPoolStrategy)
+    assert binding.map_batches_kwargs["num_gpus"] == 1
+    assert isinstance(binding.map_batches_kwargs["compute"], ActorPoolStrategy)
 
 
 @pytest.mark.parametrize("num_cpus", [None, 0.0, 0.5, 2.0])
 def test_ray_engine_stage_preserves_cpu_reservation(
-    processor_config: engine_proc.EngineProcessorConfig, num_cpus: float | None
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
+    num_cpus: float | None,
 ) -> None:
-    processor_config.executor_backend = "ray"
-    processor_config.engine_stage = {"compute": 1, "num_cpus": num_cpus}
-    stage = engine_proc._build_folding_engine_stage(processor_config, {})
+    adapter, engine, _ = folding_setup
+    stages_spec = FoldingStagesSpec(engine={"compute": 1, "num_cpus": num_cpus})
+    binding = adapter.engine_binding(engine, stages_spec, ExecutionSpec(backend="ray"))
+    stage = ProgramStage.create(
+        adapter,
+        binding.engine_args,
+        SinglePassSpec(),
+        map_batches_kwargs=binding.map_batches_kwargs,
+        drop_keys=binding.drop_keys,
+    )
     kwargs = stage.get_dataset_map_batches_kwargs(batch_size=1)
     if num_cpus is None:
         assert "num_cpus" not in stage.map_batches_kwargs
@@ -121,46 +154,56 @@ def test_ray_engine_stage_preserves_cpu_reservation(
         assert kwargs["num_cpus"] == num_cpus
 
 
-@pytest.mark.parametrize("engine_stage_num_cpus, expected_num_cpus", [(None, 4), (2, 2)])
-def test_default_replica_config_engine_cpu_reservation(
-    processor_config: engine_proc.EngineProcessorConfig,
+@pytest.mark.parametrize("engine_num_cpus, expected_num_cpus", [(4, 4), (2, 2)])
+def test_ray_engine_stage_autosizes_across_available_gpus(
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    engine_stage_num_cpus: int | None,
+    engine_num_cpus: int,
     expected_num_cpus: int,
 ) -> None:
-    monkeypatch.setattr(engine_proc, "get_available_gpu_count", lambda: 8)
-    config = engine_proc.EngineProcessorConfig.create_default_replica_mode_config(
-        model_source=processor_config.model_source,
-        output_dir=str(tmp_path),
-        engine_stage_num_cpus=engine_stage_num_cpus,
+    monkeypatch.setattr(processor_utils, "get_cluster_gpu_count", lambda: 8)
+    adapter, engine, _ = folding_setup
+    stages_spec = FoldingStagesSpec(engine={"num_cpus": engine_num_cpus})
+    binding = adapter.engine_binding(engine, stages_spec, ExecutionSpec(backend="ray"))
+    stage = ProgramStage.create(
+        adapter,
+        binding.engine_args,
+        SinglePassSpec(),
+        map_batches_kwargs=binding.map_batches_kwargs,
+        drop_keys=binding.drop_keys,
     )
-    assert config.engine_stage.num_cpus == expected_num_cpus
-    assert config.engine_stage.compute == 8
-    stage = engine_proc._build_folding_engine_stage(config, {})
     kwargs = stage.get_dataset_map_batches_kwargs(batch_size=1)
     assert kwargs["num_cpus"] == expected_num_cpus
     assert kwargs["compute"].min_size == kwargs["compute"].max_size == 8
 
 
 def test_ray_engine_stage_explicit_cpu_override_is_preserved(
-    processor_config: engine_proc.EngineProcessorConfig,
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
 ) -> None:
-    processor_config.executor_backend = "ray"
-    processor_config.engine_stage = {"compute": 1, "num_cpus": 2.0}
-    stage = engine_proc._build_folding_engine_stage(processor_config, {})
+    adapter, engine, _ = folding_setup
+    stages_spec = FoldingStagesSpec(engine={"compute": 1, "num_cpus": 2.0})
+    binding = adapter.engine_binding(engine, stages_spec, ExecutionSpec(backend="ray"))
+    stage = ProgramStage.create(
+        adapter,
+        binding.engine_args,
+        SinglePassSpec(),
+        map_batches_kwargs=binding.map_batches_kwargs,
+        drop_keys=binding.drop_keys,
+    )
     stage.map_batches_kwargs["num_cpus"] = 0.5
     assert stage.get_dataset_map_batches_kwargs(batch_size=1)["num_cpus"] == 0.5
-    assert processor_config.engine_stage["num_cpus"] == 2.0
+    assert stages_spec.engine.num_cpus == 2.0
 
 
 def test_serial_engine_stage_skips_cpu_reservation(
-    processor_config: engine_proc.EngineProcessorConfig, monkeypatch: pytest.MonkeyPatch
+    folding_setup: tuple[FoldingAdapter, FoldingEngineSpec, FoldingStagesSpec],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(sys.modules, "ray", None)
-    processor_config.engine_stage = {"num_cpus": 2.0}
-    stage = engine_proc._build_folding_engine_stage(processor_config, {})
-    assert "num_cpus" not in stage.map_batches_kwargs
+    adapter, engine, _ = folding_setup
+    stages_spec = FoldingStagesSpec(engine={"num_cpus": 2.0})
+    binding = adapter.engine_binding(engine, stages_spec, ExecutionSpec(backend="inline"))
+    assert "num_cpus" not in binding.map_batches_kwargs
 
 
 @pytest.mark.parametrize("concurrency, expected", [(None, (1, 1)), (4, (1, 4)), ((2, 5), (2, 5))])

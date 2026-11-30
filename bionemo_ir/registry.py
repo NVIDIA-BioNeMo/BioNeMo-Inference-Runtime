@@ -12,98 +12,128 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""The model registry: model names to the factories that build their network and data pipeline.
 
-from abc import ABC, abstractmethod
+Each model package defines its factories in ``factory.py``; :func:`register_all_factories`, which
+``import bionemo_ir`` calls, registers the built-in ones. Importing a factory loads no network.
+"""
+
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 import torch.nn as nn
 
 from bionemo_ir._extras import pipeline_extra
-from bionemo_ir.configs import BaseConfig
+from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.logger import logger
+from bionemo_ir.models.boltz1.factory import Boltz1Factory
+from bionemo_ir.models.boltz2.factory import Boltz2Factory
+from bionemo_ir.models.boltz2_affinity.factory import Boltz2AffinityFactory
+from bionemo_ir.models.openfold2.factory import OpenFold2Factory, OpenFold2MultimerFactory
+from bionemo_ir.models.openfold3.factory import OpenFold3Factory
+from bionemo_ir.models.protenix.factory import ProtenixFactory
+from bionemo_ir.models.rfproteina.factory import RFProteinaFactory
 
 if TYPE_CHECKING:
-    from bionemo_ir.pipeline.base import FeatureFactoryBase, PostProcessorBase, TokenizerBase
+    from bionemo_ir.experimental.workflows.components import FeatureFactoryBase, PostProcessorBase, TokenizerBase
+
+# The factories, and ``SupMat``, keep their old import path, ``bionemo_ir.registry``.
+__all__ = [
+    "SupMat",
+    "Boltz1Factory",
+    "Boltz2AffinityFactory",
+    "Boltz2Factory",
+    "GenerativeRegistry",
+    "ModelComponentsFactory",
+    "ModelRegistry",
+    "OpenFold2Factory",
+    "OpenFold2MultimerFactory",
+    "OpenFold3Factory",
+    "ProtenixFactory",
+    "RFProteinaFactory",
+    "ScoringRegistry",
+    "get_default_runtime_args",
+    "get_engine_class",
+    "get_feature_factory",
+    "get_model_class",
+    "get_postprocessor",
+    "get_tokenizer",
+    "load_metadata",
+    "register_all_factories",
+]
 
 
-class ModelComponentsFactory(ABC):
-    confidence_config_path: ClassVar[tuple[str, ...] | None] = None
-
+class _NamedFactory(Protocol):
     @classmethod
-    def compact_confidence_config(cls, config: BaseConfig) -> BaseConfig:
-        """Copy a model config and enable its reduced confidence contract."""
-        if cls.confidence_config_path is None:
-            return config
-        result = config.model_copy(deep=True)
-        heads = result
-        for name in cls.confidence_config_path:
-            heads = getattr(heads, name)
-        heads.compact_output = True
-        return result
-
-    @classmethod
-    @abstractmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        pass
-
-    @classmethod
-    @abstractmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        pass
-
-    @classmethod
-    @abstractmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        pass
-
-    @classmethod
-    @abstractmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        pass
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        return {}
-
-    @classmethod
-    def validate_runtime_args(cls, runtime_args: dict[str, Any]) -> None:
-        """Reject runtime arguments the pipeline cannot serve; raise ``ValueError``."""
-        return None
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return []
+    def get_supported_model_names(cls) -> list[str]: ...
 
 
-class ModelRegistry:
-    _factories: ClassVar[dict[str, type[ModelComponentsFactory]]] = {}
+class _FactoryRegistry:
+    """Shared base for model-factory registries; each subclass keeps its own ``_factories`` table."""
+
+    _factories: ClassVar[dict[str, type[Any]]]
+    _factory_label: ClassVar[str] = "Factory"
+    _model_label: ClassVar[str] = "Model"
+    _quote_model_name: ClassVar[bool] = False
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        cls._factories = {}
 
     @classmethod
     def get_models(cls) -> list[str]:
         return sorted(cls._factories)
 
     @classmethod
-    def register(cls, model_name: str, factory: type[ModelComponentsFactory]):
-        if model_name in cls._factories:
-            logger.warning(f"Factory for model {model_name} already registered, overriding")
+    def register(cls, model_name: str, factory: type[Any]) -> None:
+        if model_name in cls._factories and cls._factories[model_name] is not factory:
+            logger.warning(f"{cls._factory_label} for model {model_name} already registered, overriding")
         cls._factories[model_name] = factory
 
     @classmethod
-    def register_factory(cls, factory: type[ModelComponentsFactory]):
+    def register_factory(cls, factory: type[_NamedFactory]) -> None:
         for model_name in factory.get_supported_model_names():
             cls.register(model_name, factory)
 
     @classmethod
-    def get_factory(cls, model_name: str) -> type[ModelComponentsFactory]:
+    def get_factory(cls, model_name: str) -> type[Any]:
         if model_name not in cls._factories:
-            raise ValueError(f"Model {model_name} not registered. Available models: {list(cls._factories.keys())}")
+            name = repr(model_name) if cls._quote_model_name else model_name
+            raise ValueError(f"{cls._model_label} {name} not registered. Available models: {sorted(cls._factories)}")
         return cls._factories[model_name]
 
     @classmethod
     def get_model_class(cls, model_name: str) -> type[nn.Module]:
         return cls.get_factory(model_name).get_model_class()
+
+    @classmethod
+    def get_engine_class(cls, model_name: str) -> type | None:
+        hook = getattr(cls.get_factory(model_name), "get_engine_class", None)
+        return hook() if callable(hook) else None
+
+    @classmethod
+    def get_default_runtime_args(cls, model_name: str) -> dict[str, Any]:
+        hook = getattr(cls.get_factory(model_name), "get_default_runtime_args", None)
+        return hook() if callable(hook) else {}
+
+    @classmethod
+    def load_metadata(
+        cls,
+        model_name: str,
+        cache_dir: str | Path | None = None,
+    ) -> dict[str, Any]:
+        from bionemo_ir.hubs.metadata import load_metadata
+
+        return load_metadata(model_name, cache_dir)
+
+
+class ModelRegistry(_FactoryRegistry):
+    _factories: ClassVar[dict[str, type[ModelComponentsFactory]]]
+
+    @classmethod
+    def get_factory(cls, model_name: str) -> type[ModelComponentsFactory]:
+        return super().get_factory(model_name)
 
     @classmethod
     def get_tokenizer(cls, model_name: str) -> "TokenizerBase":
@@ -120,325 +150,21 @@ class ModelRegistry:
         with pipeline_extra():
             return cls.get_factory(model_name).get_postprocessor()
 
-    @classmethod
-    def get_default_runtime_args(cls, model_name: str) -> dict[str, Any]:
-        return cls.get_factory(model_name).get_default_runtime_args()
 
-    @classmethod
-    def load_metadata(
-        cls,
-        model_name: str,
-        cache_dir: str | Path | None = None,
-    ) -> dict[str, Any]:
-        from bionemo_ir.hubs.metadata import load_metadata
+class GenerativeRegistry(_FactoryRegistry):
+    """Registry of generative design model factories, kept separate from folding ``ModelRegistry``."""
 
-        return load_metadata(model_name, cache_dir)
+    _factory_label = "Generative factory"
+    _model_label = "Generative model"
+    _quote_model_name = True
 
 
-class OpenFold2Factory(ModelComponentsFactory):
-    confidence_config_path = ("confidence_module",)
+class ScoringRegistry(_FactoryRegistry):
+    """Registry of forward-scoring model factories, kept separate from folding ``ModelRegistry``."""
 
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.openfold2 import OpenFold2
-
-        return OpenFold2
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.openfold2.tokenizer import Tokenizer
-
-        return Tokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.openfold2.feature_factory import FeatureFactory
-
-        return FeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.openfold2.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [
-            SupMat.OpenFold2_FT2,
-            SupMat.OpenFold2_FT3,
-            SupMat.OpenFold2_FT4,
-            SupMat.OpenFold2_FT5,
-            SupMat.OpenFold2_NoTempl1,
-            SupMat.OpenFold2_NoTempl2,
-            SupMat.OpenFold2_NoTempl_PTM1,
-            SupMat.OpenFold2_PTM1,
-            SupMat.OpenFold2_PTM2,
-            SupMat.AlphaFold2_1,
-            SupMat.AlphaFold2_2,
-            SupMat.AlphaFold2_3,
-            SupMat.AlphaFold2_4,
-            SupMat.AlphaFold2_5,
-        ]
-
-
-class OpenFold2MultimerFactory(OpenFold2Factory):
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.openfold2 import OpenFold2
-
-        return OpenFold2
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.openfold2.tokenizer import MultimerTokenizer
-
-        return MultimerTokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.openfold2.feature_factory import MultimerFeatureFactory
-
-        return MultimerFeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.openfold2.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [
-            SupMat.AlphaFold2_Multimer_1,
-            SupMat.AlphaFold2_Multimer_2,
-            SupMat.AlphaFold2_Multimer_3,
-            SupMat.AlphaFold2_Multimer_4,
-            SupMat.AlphaFold2_Multimer_5,
-        ]
-
-
-class Boltz1Factory(ModelComponentsFactory):
-    confidence_config_path = ("confidence_module", "heads")
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        return {
-            "recycling_steps": 3,
-            "num_sampling_steps": 200,
-            "diffusion_samples": 1,
-        }
-
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.boltz1 import Boltz1
-
-        return Boltz1
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.boltz1.tokenizer import Tokenizer
-
-        return Tokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.boltz1.feature_factory import FeatureFactory
-
-        return FeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.boltz2.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [SupMat.Boltz1]
-
-
-class Boltz2Factory(ModelComponentsFactory):
-    confidence_config_path = ("confidence_module", "confidence_heads")
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        return {
-            "recycling_steps": 3,
-            "num_sampling_steps": 200,
-            "diffusion_samples": 1,
-        }
-
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.boltz2 import Boltz2
-
-        return Boltz2
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.boltz2.tokenizer import Tokenizer
-
-        return Tokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.boltz2.feature_factory import FeatureFactory
-
-        return FeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.boltz2.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [SupMat.Boltz2]
-
-
-class Boltz2AffinityFactory(ModelComponentsFactory):
-    confidence_config_path = Boltz2Factory.confidence_config_path
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        return {
-            "recycling_steps": 3,
-            "num_sampling_steps": 200,
-            "diffusion_samples": 1,
-        }
-
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.boltz2 import Boltz2Affinity
-
-        return Boltz2Affinity
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        raise NotImplementedError("Boltz2Affinity tokenizer not implemented in pipeline")
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        raise NotImplementedError("Boltz2Affinity feature factory not implemented in pipeline")
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        raise NotImplementedError("Boltz2Affinity postprocessor not implemented in pipeline")
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [SupMat.Boltz2Affinity]
-
-
-class OpenFold3Factory(ModelComponentsFactory):
-    confidence_config_path = ("auxiliary_heads_config",)
-
-    @classmethod
-    def compact_confidence_config(cls, config: BaseConfig) -> BaseConfig:
-        """Retain batched confidence when the caller disables per-sample execution."""
-        if not config.auxiliary_heads_config.memory_efficient_mode:
-            return config
-        return super().compact_confidence_config(config)
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        # Boltz-style kwarg names so the generic ``FoldingEngine`` can forward
-        # the same ``runtime_args`` dict to either model. Mapping to OF3
-        # internals (see ``OpenFold3.forward``):
-        #   recycling_steps    → num_cycles = recycling_steps + 1
-        #   num_sampling_steps → no_rollout_steps   (diffusion rollout length)
-        #   diffusion_samples  → no_rollout_samples (parallel rollout samples)
-        return {
-            "recycling_steps": 3,
-            "num_sampling_steps": 200,
-            "diffusion_samples": 1,
-        }
-
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.openfold3 import OpenFold3
-
-        return OpenFold3
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.openfold3.tokenizer import Tokenizer
-
-        return Tokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.openfold3.feature_factory import FeatureFactory
-
-        return FeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.openfold3.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [SupMat.OpenFold3]
-
-
-class ProtenixFactory(ModelComponentsFactory):
-    confidence_config_path = ()
-
-    @classmethod
-    def get_default_runtime_args(cls) -> dict[str, Any]:
-        from bionemo_ir.pipeline.models.protenix.postprocessor import INPUT_FEATURES
-
-        # Release defaults: model.N_cycle=10 (nine recycles), N_step=200, N_sample=5.
-        return {
-            "recycling_steps": 9,
-            "num_sampling_steps": 200,
-            "diffusion_samples": 5,
-            "consume_input_features": True,
-            "keep_input_features": INPUT_FEATURES,
-        }
-
-    @classmethod
-    def validate_runtime_args(cls, runtime_args: dict[str, Any]) -> None:
-        from bionemo_ir.pipeline.models.protenix.postprocessor import INPUT_FEATURES
-
-        # The writer requires per-atom confidence.
-        if not runtime_args.get("return_full_data", True):
-            raise ValueError("The Protenix pipeline requires return_full_data=True for structure confidence")
-        kept = set(runtime_args.get("keep_input_features", ()))
-        if runtime_args.get("consume_input_features") and not kept.issuperset(INPUT_FEATURES):
-            raise ValueError("consume_input_features must keep the Protenix postprocessor inputs")
-
-    @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
-        from bionemo_ir.models.protenix import Protenix
-
-        return Protenix
-
-    @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
-        from bionemo_ir.pipeline.models.protenix.tokenizer import Tokenizer
-
-        return Tokenizer()
-
-    @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
-        from bionemo_ir.pipeline.models.protenix.feature_factory import FeatureFactory
-
-        return FeatureFactory()
-
-    @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
-        from bionemo_ir.pipeline.models.protenix.postprocessor import PostProcessor
-
-        return PostProcessor
-
-    @classmethod
-    def get_supported_model_names(cls) -> list[str]:
-        return [SupMat.ProtenixV2]
+    _factory_label = "Scoring factory"
+    _model_label = "Scoring model"
+    _quote_model_name = True
 
 
 def register_all_factories():
@@ -447,14 +173,23 @@ def register_all_factories():
         OpenFold2MultimerFactory,
         Boltz1Factory,
         Boltz2Factory,
-        Boltz2AffinityFactory,
         OpenFold3Factory,
         ProtenixFactory,
     ]
     for factory in factories:
         ModelRegistry.register_factory(factory)
+    generative_factories = [RFProteinaFactory]
+    for factory in generative_factories:
+        GenerativeRegistry.register_factory(factory)
+    scoring_factories = [Boltz2AffinityFactory]
+    for factory in scoring_factories:
+        ScoringRegistry.register_factory(factory)
 
-    logger.info(f"Registered {len(factories)} model factories")
+    logger.info(
+        f"Registered {len(factories)} model factories, "
+        f"{len(generative_factories)} generative factories, "
+        f"and {len(scoring_factories)} scoring factories"
+    )
 
 
 def get_model_class(model_name: str) -> type[nn.Module]:
@@ -471,6 +206,10 @@ def get_feature_factory(model_name: str) -> "FeatureFactoryBase":
 
 def get_postprocessor(model_name: str) -> type["PostProcessorBase"]:
     return ModelRegistry.get_postprocessor(model_name)
+
+
+def get_engine_class(model_name: str) -> type | None:
+    return ModelRegistry.get_engine_class(model_name)
 
 
 def get_default_runtime_args(model_name: str) -> dict[str, Any]:

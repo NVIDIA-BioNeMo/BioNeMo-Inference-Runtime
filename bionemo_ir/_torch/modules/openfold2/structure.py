@@ -28,7 +28,7 @@ from bionemo_ir._torch.modules.openfold2.utils.geometry.rigid_matrix_vector impo
 from bionemo_ir._torch.modules.openfold2.utils.rigid_utils import Rigid, Rotation
 from bionemo_ir._torch.utils import dict_multimap, recursive_calling_load_weights
 from bionemo_ir.configs.base import BaseConfig
-from bionemo_ir.pipeline.models.openfold2.const import (
+from bionemo_ir.models.openfold2.const import (
     restype_atom14_mask,
     restype_atom14_rigid_group_positions,
     restype_atom14_to_rigid_group,

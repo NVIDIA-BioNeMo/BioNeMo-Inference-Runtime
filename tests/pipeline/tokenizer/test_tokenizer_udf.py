@@ -20,11 +20,11 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from bionemo_ir.pipeline.base import ContextGeneratorBase, TransformBase
-from bionemo_ir.pipeline.models.boltz2.feature_factory import pre_init as boltz2_pre_init
-from bionemo_ir.pipeline.stages.base import StatefulStageUDF
-from bionemo_ir.pipeline.stages.tokenizer_stage import TokenizerUDF
-from bionemo_ir.pipeline.utils import RANDOM_SEED_COLUMN
+from bionemo_ir.data.columns import RANDOM_SEED_COLUMN
+from bionemo_ir.experimental.workflows.components import ContextGeneratorBase, TransformBase
+from bionemo_ir.experimental.workflows.stage import StatefulStageUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.tokenizer_stage import TokenizerUDF
+from bionemo_ir.models.boltz2.components.feature_factory import pre_init as boltz2_pre_init
 
 
 def _unpack_columnar(output):
@@ -284,7 +284,7 @@ class TestTokenizerUDFContextMerger:
         assert "gen2_feat" in result
 
     def test_default_dict_merger(self):
-        from bionemo_ir.pipeline.base import dict_context_merger
+        from bionemo_ir.experimental.workflows.components import dict_context_merger
 
         gen = MockContextGenerator({"feature": torch.ones(5)})
 
@@ -343,14 +343,14 @@ class TestTokenizerUDFSeedPropagation:
         )
 
         with patch(
-            "bionemo_ir.pipeline.models.boltz2.feature_factory.secrets.randbelow",
+            "bionemo_ir.data.features.rng.secrets.randbelow",
             side_effect=[17, 29],
         ) as mock_randbelow:
             first = asyncio.run(udf.udf_for_item({"parsed": {}}))
             second = asyncio.run(udf.udf_for_item({"parsed": {}}))
             explicit = asyncio.run(udf.udf_for_item({"parsed": {}, RANDOM_SEED_COLUMN: 41}))
 
-        assert [item.args for item in mock_randbelow.call_args_list] == [(2**32,), (2**32,)]
+        assert [item.args for item in mock_randbelow.call_args_list] == [(2**31,), (2**31,)]
         assert [first[RANDOM_SEED_COLUMN], second[RANDOM_SEED_COLUMN], explicit[RANDOM_SEED_COLUMN]] == [
             17,
             29,

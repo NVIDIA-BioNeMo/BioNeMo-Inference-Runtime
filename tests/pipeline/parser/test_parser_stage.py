@@ -20,9 +20,9 @@ from pathlib import Path
 import pytest
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.stages.base import StatefulStageUDF
-from bionemo_ir.pipeline.stages.configs import ParserStageConfig
-from bionemo_ir.pipeline.stages.parser_stage import ParserStage, ParserUDF
+from bionemo_ir.experimental.workflows.stage import StatefulStageUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import ParserStageConfig
+from bionemo_ir.experimental.workflows.tasks.folding.stages.parser_stage import ParserStage, ParserUDF
 
 
 def _unpack_columnar(output):

@@ -282,7 +282,7 @@ class TestPolymerType:
         """Both ligand variants must map to MOL_TYPE_LIGAND in the OF3
         token-feature pipeline; otherwise a CCD or SMILES ligand would be
         silently routed to protein/RNA/DNA."""
-        from bionemo_ir.pipeline.models.openfold3.const import (
+        from bionemo_ir.models.openfold3.const import (
             MOL_TYPE_DNA,
             MOL_TYPE_LIGAND,
             MOL_TYPE_PROTEIN,

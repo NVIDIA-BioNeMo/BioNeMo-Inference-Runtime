@@ -27,16 +27,21 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.processor.base import ProcessorConfig, SerialProcessor
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.processor.pipelined import (
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.contracts import Capabilities
+from bionemo_ir.experimental.workflows.processor import (
     PipelinedSerialProcessor,
+    ProcessorConfig,
+    SerialProcessor,
+)
+from bionemo_ir.experimental.workflows.processor.pipelined import (
     _pack_batch,
     _ProcessWorker,
     _ThreadWorker,
     _unpack_batch,
 )
-from bionemo_ir.pipeline.stages.base import StatefulStage, StatefulStageUDF
+from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingAdapter, FoldingEngineSpec
 
 WORKERS = ["thread", "process"]
 
@@ -430,19 +435,24 @@ def test_prefetch_rejects_zero() -> None:
         PipelinedSerialProcessor(ProcessorConfig(model_source="test"), [], prefetch=0)
 
 
-def test_build_processor_uses_threads() -> None:
-    config = EngineProcessorConfig(model_source="test")
+def test_build_workflow_uses_pipelined_threads() -> None:
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(model_source="boltz-2"),
+        execution=ExecutionSpec(backend="pipelined"),
+    )
     with (
-        patch("bionemo_ir.pipeline.processor.engine_proc._build_stages", return_value=_stages()),
-        patch("bionemo_ir.pipeline.processor.engine_proc._resolve_metadata"),
-        patch("bionemo_ir.pipeline.processor.engine_proc._resolve_runtime_args"),
+        patch.object(FoldingAdapter, "capabilities", return_value=Capabilities()),
+        patch.object(FoldingAdapter, "prep_stages", return_value=[]),
+        patch.object(FoldingAdapter, "post_stages", return_value=[]),
+        patch.object(FoldingEngineSpec, "resolve_runtime_args", return_value={}),
+        patch.object(FoldingEngineSpec, "folding_engine_kwargs", return_value={}),
     ):
-        processor = build_processor(config)
+        processor = build_workflow(config).as_processor()
     assert type(processor) is PipelinedSerialProcessor
     assert processor.workers == "thread"
     assert processor.prefetch == 2
-    assert "stage_overlap" not in type(config).model_fields
-    assert "prefetch" not in type(config).model_fields
+    assert "stage_overlap" not in type(config.engine).model_fields
+    assert "prefetch" not in type(config.engine).model_fields
 
 
 def test_process_processor_can_be_constructed_at_module_scope(tmp_path: Path) -> None:
@@ -453,8 +463,8 @@ import sys
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[2])
 import test_pipelined_processor as fakes
-from bionemo_ir.pipeline.processor.base import ProcessorConfig
-from bionemo_ir.pipeline.processor.pipelined import PipelinedSerialProcessor
+from bionemo_ir.experimental.workflows.processor import ProcessorConfig
+from bionemo_ir.experimental.workflows.processor import PipelinedSerialProcessor
 
 processor = PipelinedSerialProcessor(ProcessorConfig(model_source="test"), fakes._stages(), workers="process")
 
@@ -490,7 +500,7 @@ def test_dropped_thread_worker_stops_its_thread() -> None:
 def test_interrupted_close_can_be_retried(workers: str) -> None:
     worker = _ThreadWorker(_PROLOGUE) if workers == "thread" else _ProcessWorker(_PROLOGUE)
     stop = "_stop_thread" if workers == "thread" else "_stop_process"
-    with patch(f"bionemo_ir.pipeline.processor.pipelined.{stop}", side_effect=KeyboardInterrupt):
+    with patch(f"bionemo_ir.experimental.workflows.processor.pipelined.{stop}", side_effect=KeyboardInterrupt):
         with pytest.raises(KeyboardInterrupt):
             worker.close()
     worker.close()
@@ -507,9 +517,9 @@ import os, sys, threading
 sys.path.insert(0, sys.argv[1])
 sys.path.insert(0, sys.argv[2])
 import test_pipelined_processor as fakes
-from bionemo_ir.pipeline.processor import pipelined
-from bionemo_ir.pipeline.processor.base import ProcessorConfig
-from bionemo_ir.pipeline.stages.base import StatefulStage
+from bionemo_ir.experimental.workflows.processor import ProcessorConfig
+from bionemo_ir.experimental.workflows.processor import pipelined
+from bionemo_ir.experimental.workflows.stage import StatefulStage
 
 
 def _logged(stop, name):
@@ -607,8 +617,8 @@ _ORPHAN_SCRIPT = """
 import os, signal, sys
 sys.path.insert(0, sys.argv[1])
 import test_pipelined_processor as fakes
-from bionemo_ir.pipeline.processor.base import ProcessorConfig
-from bionemo_ir.pipeline.processor.pipelined import PipelinedSerialProcessor
+from bionemo_ir.experimental.workflows.processor import ProcessorConfig
+from bionemo_ir.experimental.workflows.processor import PipelinedSerialProcessor
 
 if __name__ == "__main__":
     processor = PipelinedSerialProcessor(ProcessorConfig(model_source="test"), fakes._stages(), workers="process")
@@ -661,3 +671,40 @@ def test_process_workers_exit_when_parent_dies() -> None:
         for pid in pids:
             if _alive(pid):
                 os.kill(pid, signal.SIGKILL)
+
+
+def test_worker_closes_all_stage_udfs_when_one_close_raises() -> None:
+    import queue
+
+    from bionemo_ir.experimental.workflows.processor import pipelined
+
+    closed: list[str] = []
+
+    class _CloseTrackerUDF(StatefulStageUDF):
+        def __init__(self, label: str, fail: bool = False, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self._label = label
+            self._fail = fail
+
+        async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+            return row
+
+        def close(self) -> None:
+            closed.append(self._label)
+            if self._fail:
+                raise RuntimeError(f"close failed: {self._label}")
+
+    stages = [
+        ("first", StatefulStage(fn=_CloseTrackerUDF, fn_constructor_kwargs={"label": "first"})),
+        ("second", StatefulStage(fn=_CloseTrackerUDF, fn_constructor_kwargs={"label": "second", "fail": True})),
+        ("third", StatefulStage(fn=_CloseTrackerUDF, fn_constructor_kwargs={"label": "third", "fail": True})),
+    ]
+    requests: queue.Queue[Any] = queue.Queue()
+    results: queue.Queue[Any] = queue.Queue()
+    prepared = threading.Event()
+    requests.put(None)
+
+    with pytest.raises(RuntimeError, match="close failed: third"):
+        pipelined._serve(stages, requests, results, shared_memory=False, prepared=prepared)
+
+    assert closed == ["third", "second", "first"]

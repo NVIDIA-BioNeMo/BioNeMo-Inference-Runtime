@@ -12,38 +12,51 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """RFProteina numerical engine and its input/output contracts.
 
-Detailed configuration lives in ``config``; checkpoint conversion lives in
-``convert``. Application workflows and structure formatting belong to the host
-application.
+Exports load on first use, so importing a submodule such as ``factory`` or ``components`` does not
+load the network. Detailed configuration lives in ``config``; checkpoint conversion lives in
+``convert``.
 """
 
-from bionemo_ir._torch.layers.transformers.local_latents_transformer import LocalLatentsTransformer as RFProteinaTrunk
-from bionemo_ir._torch.modules.rfproteina.contracts import (
-    RFProteinaCleanStateEncoding,
-    RFProteinaDecodedOutput,
-    RFProteinaSimulationOutput,
-    RFProteinaState,
-    RFProteinaTrajectoryFrame,
-)
-from bionemo_ir._torch.sampling.contracts import SamplingContext
-from bionemo_ir._torch.sampling.flow_matching import FlowMatchingSchedule
+from __future__ import annotations
 
-from .config import RFProteinaConfig, RFProteinaSimulationConfig
-from .modeling import RFProteina
+import importlib
+from typing import Any
 
-__all__ = [
-    "FlowMatchingSchedule",
-    "RFProteina",
-    "RFProteinaCleanStateEncoding",
-    "RFProteinaConfig",
-    "RFProteinaDecodedOutput",
-    "RFProteinaSimulationConfig",
-    "RFProteinaSimulationOutput",
-    "RFProteinaState",
-    "RFProteinaTrajectoryFrame",
-    "RFProteinaTrunk",
-    "SamplingContext",
-]
+# Public name -> (module path, attribute name)
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "FlowMatchingSchedule": ("bionemo_ir._torch.sampling.flow_matching", "FlowMatchingSchedule"),
+    "RFProteina": ("bionemo_ir.models.rfproteina.modeling", "RFProteina"),
+    "RFProteinaCleanStateEncoding": (
+        "bionemo_ir._torch.modules.rfproteina.contracts",
+        "RFProteinaCleanStateEncoding",
+    ),
+    "RFProteinaConfig": ("bionemo_ir.models.rfproteina.config", "RFProteinaConfig"),
+    "RFProteinaDecodedOutput": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaDecodedOutput"),
+    "RFProteinaSimulationConfig": ("bionemo_ir.models.rfproteina.config", "RFProteinaSimulationConfig"),
+    "RFProteinaSimulationOutput": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaSimulationOutput"),
+    "RFProteinaState": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaState"),
+    "RFProteinaTrajectoryFrame": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaTrajectoryFrame"),
+    "RFProteinaTrunk": (
+        "bionemo_ir._torch.layers.transformers.local_latents_transformer",
+        "LocalLatentsTransformer",
+    ),
+    "SamplingContext": ("bionemo_ir._torch.sampling.contracts", "SamplingContext"),
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(importlib.import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

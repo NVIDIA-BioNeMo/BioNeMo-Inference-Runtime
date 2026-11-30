@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold2.feature_collators import (
+from bionemo_ir.models.openfold2.components.feature_collators import (
     CropExtraMsa,
     DeleteExtraMsa,
     MakeFixedSize,
@@ -422,8 +422,8 @@ def test_fixed_size_preserves_already_sized_tensors(mock_config: MockConfig, con
 
 @pytest.mark.parametrize("seed", [0, 42, 20260720])
 def test_masked_categorical_preserves_seeded_samples(seed: int) -> None:
-    from bionemo_ir.pipeline.models.openfold2.common import shaped_categorical
-    from bionemo_ir.pipeline.utils._rng import _feature_rng, _RequestRNG
+    from bionemo_ir.data.features.rng import _feature_rng, _RequestRNG
+    from bionemo_ir.models.openfold2.components.common import shaped_categorical
 
     probs = torch.tensor([0.05] * 20 + [0.0, 0.0, 0.7]).expand(2, 7, 23)
     rng = _RequestRNG(seed)
@@ -432,7 +432,7 @@ def test_masked_categorical_preserves_seeded_samples(seed: int) -> None:
     next_draw = torch.rand(7, generator=rng.torch)
     with _feature_rng(_RequestRNG(seed)):
         actual = shaped_categorical(probs)
-        from bionemo_ir.pipeline.utils._rng import _torch_generator
+        from bionemo_ir.data.features.rng import _torch_generator
 
         actual_draw = torch.rand(7, generator=_torch_generator())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -441,7 +441,7 @@ def test_masked_categorical_preserves_seeded_samples(seed: int) -> None:
 
 @pytest.mark.parametrize("probs", [[-0.1, 1.1], [-1.0, -1.0], [float("nan"), 1.0], [float("inf"), 1.0]])
 def test_masked_categorical_rejects_invalid_probabilities(probs: list[float]) -> None:
-    from bionemo_ir.pipeline.models.openfold2.common import shaped_categorical
+    from bionemo_ir.models.openfold2.components.common import shaped_categorical
 
     with pytest.raises(ValueError, match="non-negative|Simplex"):
         shaped_categorical(torch.tensor(probs))
@@ -449,7 +449,7 @@ def test_masked_categorical_rejects_invalid_probabilities(probs: list[float]) ->
 
 @pytest.mark.parametrize("seed", [0, 42, 20260720])
 def test_gumbel_indices_preserve_samples_and_rng(seed: int) -> None:
-    from bionemo_ir.pipeline.models.openfold2.common import gumbel_max_sample_indices, gumbel_noise
+    from bionemo_ir.models.openfold2.components.common import gumbel_max_sample_indices, gumbel_noise
 
     logits = torch.linspace(-5, 5, 23).expand(2, 7, 23)
     generator = torch.Generator().manual_seed(seed)

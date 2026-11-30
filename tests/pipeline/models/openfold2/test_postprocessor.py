@@ -15,7 +15,7 @@
 
 import numpy as np
 
-from bionemo_ir.pipeline.models.openfold2.postprocessor import PostProcessor, PostProcessorConfig
+from bionemo_ir.models.openfold2.components.postprocessor import PostProcessor, PostProcessorConfig
 
 
 class TestPostProcessorNormalizeResidueIndices:

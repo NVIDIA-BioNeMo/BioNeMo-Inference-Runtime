@@ -29,7 +29,7 @@ from .metadata import (
     load_metadata,
     resolve_from_env,
 )
-from .support_matrix import FoldingSupportMatrix, GenerativeSupportMatrix
+from .support_matrix import FoldingSupportMatrix, GenerativeSupportMatrix, ScoringSupportMatrix
 
 __all__ = [
     "load_weights",
@@ -46,4 +46,5 @@ __all__ = [
     "resolve_rfproteina_checkpoint",
     "FoldingSupportMatrix",
     "GenerativeSupportMatrix",
+    "ScoringSupportMatrix",
 ]

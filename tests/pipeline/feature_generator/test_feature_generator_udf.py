@@ -20,10 +20,14 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.base import FeatureCollatorBase, FeatureGeneratorBase, default_context_and_feature_merger
-from bionemo_ir.pipeline.stages.base import StatefulStageUDF
-from bionemo_ir.pipeline.stages.feature_generator_stage import FeatureGeneratorUDF
-from bionemo_ir.pipeline.utils import RANDOM_SEED_COLUMN, SAMPLING_SEED_COLUMN
+from bionemo_ir.data.columns import RANDOM_SEED_COLUMN, SAMPLING_SEED_COLUMN
+from bionemo_ir.experimental.workflows.components import (
+    FeatureCollatorBase,
+    FeatureGeneratorBase,
+    default_context_and_feature_merger,
+)
+from bionemo_ir.experimental.workflows.stage import StatefulStageUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import FeatureGeneratorUDF
 
 
 def _unpack_columnar(output):
@@ -426,4 +430,23 @@ class TestFeatureGeneratorUDFSeedPropagation:
 
         assert seen_contexts == [{RANDOM_SEED_COLUMN: 17}]
         assert result[SAMPLING_SEED_COLUMN] == 17
+        assert result[RANDOM_SEED_COLUMN] == 17, "the resolved seed rides with the row, as the tokenizer's does"
         assert udf.init_context == {RANDOM_SEED_COLUMN: 41}
+
+    def test_a_seed_the_context_draws_rides_with_the_row_even_when_the_model_takes_no_sampling_seed(self):
+        def pre_init(context):
+            context[RANDOM_SEED_COLUMN] = 99  # drawn here: the row and the pin named none, and no sampling seed is set
+            return context
+
+        udf = FeatureGeneratorUDF(
+            compute_by_rows=True,
+            drop_keys=None,
+            expected_input_keys=[],
+            update_row=False,
+            feature_generators=[],
+            pre_init=pre_init,
+        )
+
+        result = asyncio.run(udf.udf_for_item({"input_tensor": torch.ones(3), "__record_id": "test"}))
+
+        assert result[RANDOM_SEED_COLUMN] == 99 and SAMPLING_SEED_COLUMN not in result

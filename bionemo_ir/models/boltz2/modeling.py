@@ -16,7 +16,6 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from bionemo_ir.logger import logger
 from bionemo_ir.utils import str_dtype_to_torch
@@ -33,12 +32,6 @@ from bionemo_ir._torch.layers.linear import Linear
 from bionemo_ir._torch.layers.normalization import replace_with_fused_layernorm
 from bionemo_ir._torch.layers.position_encoders import RelativePositionEncoder
 from bionemo_ir._torch.layers.sequence_local_atom import build_local_attn_metadata
-from bionemo_ir._torch.modules.boltz.affinity import (
-    AffinityModule,
-    compute_distogram,
-    create_cross_pair_mask,
-    get_best_coords,
-)
 from bionemo_ir._torch.modules.boltz.confidence import Boltz2ConfidenceModule
 from bionemo_ir._torch.modules.boltz.confidence_utils import compute_contact_prob
 from bionemo_ir._torch.modules.boltz.embedders import Boltz2InputEmbedder
@@ -52,12 +45,11 @@ from bionemo_ir._torch.modules.boltz.trunk import Trunk
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs import load_weights as load_weights_from_hubs
-from bionemo_ir.pipeline.models.boltz2.const import contact_conditioning_info, num_bond_types
+from bionemo_ir.models.boltz2.const import contact_conditioning_info, num_bond_types
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin
-from .config import PRETRAINED_CONFIG_REGISTRY, Boltz2AffinityConfig
+from .config import PRETRAINED_CONFIG_REGISTRY
 from .convert import (
-    convert_hf_affinity_module_torch,
     convert_hf_confidence_module_torch,
     convert_hf_diffusion_conditioning_torch,
     convert_hf_input_embedder_torch,
@@ -211,12 +203,7 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         return self.diffusion_sampler.diffusion_module
 
     @staticmethod
-    def get_pretrained_config(model_name: str = SupMat.Boltz2) -> BaseConfig:
-        # Set default optimization configs
-        config_class = PRETRAINED_CONFIG_REGISTRY.get(model_name)
-        if config_class is None:
-            raise ValueError(f"Boltz1 pretrained config not found for model name: {model_name}")
-        config = config_class()
+    def _configure_pretrained_config(config: BaseConfig) -> BaseConfig:
         config.input_embedder.diffusion_transformer.set_dtype(torch.bfloat16)
         config.trunk.set_dtype(torch.bfloat16)
         config.trunk.pairformer.s_path_dtype = torch.bfloat16
@@ -243,6 +230,13 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         config.confidence_module.pairformer.set_pairwise_attention_backend(pair_backend)
 
         return config
+
+    @staticmethod
+    def get_pretrained_config(model_name: str = SupMat.Boltz2) -> BaseConfig:
+        config_class = PRETRAINED_CONFIG_REGISTRY.get(model_name)
+        if config_class is None:
+            raise ValueError(f"Boltz2 pretrained config not found for model name: {model_name}")
+        return Boltz2._configure_pretrained_config(config_class())
 
     def load_weights(self, weights: dict = None) -> None:
         """
@@ -592,164 +586,9 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         return boltz2_output_dictionary
 
 
-class Boltz2Affinity(Boltz2, OptimizedModuleSetterMixin):
-    def __init__(
-        self, config: Boltz2AffinityConfig = None, model_name: str | None = None, include_load_weights: bool = True
-    ):
+def __getattr__(name: str):
+    if name == "Boltz2Affinity":
+        from bionemo_ir.models.boltz2_affinity.modeling import Boltz2Affinity
 
-        if config is None:
-            config = Boltz2Affinity.get_pretrained_config()
-
-        super().__init__(config=config, include_load_weights=False)
-
-        self.model_name = model_name or SupMat.Boltz2Affinity
-        self.config = config
-        self.affinity_module1 = AffinityModule(self.config.affinity.module1)
-        self.affinity_module2 = AffinityModule(self.config.affinity.module2)
-
-        boundaries = torch.linspace(
-            2, self.config.affinity.module1.max_dist, self.config.affinity.module1.num_dist_bins - 1
-        )
-        self.register_buffer("boundaries_1", boundaries)
-        boundaries = torch.linspace(
-            2, self.config.affinity.module2.max_dist, self.config.affinity.module2.num_dist_bins - 1
-        )
-        self.register_buffer("boundaries_2", boundaries)
-
-        if include_load_weights:
-            self.load_weights()
-        # ``Boltz2.__init__`` rewrote the base model before these affinity
-        # modules existed, so apply the idempotent rewrite once more.
-        replace_with_fused_layernorm(self)
-
-    @staticmethod
-    def get_pretrained_config(model_name: str = SupMat.Boltz2Affinity) -> Boltz2AffinityConfig:
-        # ``Boltz2.get_pretrained_config`` resolves ``model_name`` via
-        # ``PRETRAINED_CONFIG_REGISTRY`` (returns ``Boltz2AffinityConfig``
-        # for ``SupMat.Boltz2Affinity``) and configures the trunk,
-        # structure_module, and confidence_module subtrees: bf16 dtype,
-        # pairformer ``s_path_dtype = bf16``, and auto-selected
-        # triangle/pairwise attention backends. The affinity submodules
-        # are not walked by that helper, so we configure them here.
-        config = Boltz2.get_pretrained_config(model_name)
-        # Affinity cross_pair_mask is bipartite, not left-aligned; CuTeDSL rejects it.
-        tri_backend = "CUEQUIV"
-        for affinity_module_config in (config.affinity.module1, config.affinity.module2):
-            affinity_module_config.set_dtype(torch.bfloat16)
-            affinity_module_config.set_triangle_attention_backend(tri_backend)
-        return config
-
-    def load_weights(self, weights: dict = None) -> None:
-        if weights is None:
-            weights = load_weights_from_hubs(name=self.model_name)
-        super().load_weights(weights)
-        self.load_affinity_weights(weights)
-
-    def load_affinity_weights(self, weights: dict = None) -> None:
-        if weights is None:
-            logger.info("Input weights is None, try to load weights from hubs")
-            weights = load_weights_from_hubs(name=self.model_name)
-        affinity_weights_1 = convert_hf_affinity_module_torch(
-            config=self.config.affinity.module1,
-            weights=weights,
-            model_name=self.model_name,
-            affinity_module_name="affinity_module1",
-        )
-        affinity_weights_2 = convert_hf_affinity_module_torch(
-            config=self.config.affinity.module2,
-            weights=weights,
-            model_name=self.model_name,
-            affinity_module_name="affinity_module2",
-        )
-        self.affinity_module1.load_weights(affinity_weights_1)
-        self.affinity_module2.load_weights(affinity_weights_2)
-
-    def forward(
-        self,
-        feed_dict: dict[str, torch.Tensor],
-        recycling_steps: int = 3,
-        num_sampling_steps: int | None = 200,
-        diffusion_samples: int = 1,
-        max_parallel_samples: int | None = None,
-        steering_args: BoltzSteeringParams = None,
-        sampling_seed: int | None = None,
-    ) -> dict[str, torch.Tensor]:
-
-        if steering_args is not None:
-            steering_args.physical_guidance_update = False
-            steering_args.contact_guidance_update = False
-
-        boltz2_output_dictionary, affinity_output_dictionary = super().forward(
-            feed_dict=feed_dict,
-            recycling_steps=recycling_steps,
-            num_sampling_steps=num_sampling_steps,
-            diffusion_samples=diffusion_samples,
-            max_parallel_samples=max_parallel_samples,
-            steering_args=steering_args,
-            affinity=True,
-            sampling_seed=sampling_seed,
-        )
-
-        s_inputs_affinity = self.input_embedder(
-            **self.get_module_feed_dict(feed_dict, "input_embedder_affinity"),
-            attn_metadata=affinity_output_dictionary["attention_metadata"],
-        )
-
-        # Get the best coordinates to get the affinity prediction.
-        best_coords = get_best_coords(boltz2_output_dictionary["coords"], boltz2_output_dictionary["iptm"])
-        distogram = compute_distogram(best_coords, self.boundaries_1, feed_dict["token_to_rep_atom"])
-
-        cross_pair_mask_0, cross_pair_mask_1 = create_cross_pair_mask(
-            feed_dict["token_pad_mask"],
-            feed_dict["mol_type"],
-            feed_dict["affinity_token_mask"],
-            include_mask_for_head=True,
-        )
-
-        affinity_dtype = self.config.affinity.module1.torch_dtype
-        assert self.config.affinity.module2.torch_dtype == affinity_dtype, (
-            "Boltz2Affinity expects affinity.module1 and affinity.module2 to "
-            "share the same dtype; got "
-            f"{affinity_dtype} vs {self.config.affinity.module2.torch_dtype}."
-        )
-        cross_pair_mask_0 = cross_pair_mask_0.to(affinity_dtype)
-        cross_pair_mask_1 = cross_pair_mask_1.to(affinity_dtype)
-        z_affinity = affinity_output_dictionary["z"].to(affinity_dtype) * cross_pair_mask_0.unsqueeze(-1)
-        s_inputs_affinity = s_inputs_affinity.to(affinity_dtype)
-
-        affinity_probabilities = []
-        affinity_pred_values = []
-        affinity_embeddings = []
-        for boundaries, affinity_module in zip(
-            [self.boundaries_1, self.boundaries_2],
-            [self.affinity_module1, self.affinity_module2],
-            strict=True,
-        ):
-            distogram = compute_distogram(best_coords, boundaries, feed_dict["token_to_rep_atom"])
-
-            pred_value, logits_binary, affinity_embedding = affinity_module(
-                s=s_inputs_affinity,
-                z=z_affinity,
-                distogram=distogram,
-                cross_pair_mask_0=cross_pair_mask_0,
-                cross_pair_mask_1=cross_pair_mask_1,
-                attn_metadatas={},
-            )
-
-            affinity_pred_values.append(pred_value)
-            affinity_probabilities.append(F.sigmoid(logits_binary))
-            affinity_embeddings.append(affinity_embedding)
-
-        affinity_embedding_1 = affinity_embeddings[0]
-        affinity_embedding_2 = affinity_embeddings[1]
-        boltz2_output_dictionary.update(
-            {
-                "affinity_pred_value": torch.concat(affinity_pred_values).mean(),
-                "affinity_probability_binary": torch.concat(affinity_probabilities).mean(),
-                "affinity_embedding": (affinity_embedding_1 + affinity_embedding_2) / 2,
-                "affinity_embedding1": affinity_embedding_1,
-                "affinity_embedding2": affinity_embedding_2,
-            }
-        )
-
-        return boltz2_output_dictionary
+        return Boltz2Affinity
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

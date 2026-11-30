@@ -23,14 +23,14 @@ import textwrap
 import pytest
 import torch
 
-from bionemo_ir.pipeline.utils import _mkl_vml
+from bionemo_ir.data.features import mkl_vml as _mkl_vml
 
 _DELETION_VALUE = textwrap.dedent(
     """
     import sys
     import threading
     import torch
-    from bionemo_ir.pipeline.models.openfold3.common import compute_deletion_value
+    from bionemo_ir.models.openfold3.components.common import compute_deletion_value
 
     default = sys.argv[1]
     torch.set_num_threads(16)
@@ -58,9 +58,9 @@ _FEATURE_STAGE = textwrap.dedent(
     from types import SimpleNamespace
 
     import torch
-    from bionemo_ir.pipeline.base import default_context_and_feature_merger
-    from bionemo_ir.pipeline.models.openfold2.feature_collators import MultimerMakeMaskedMsa
-    from bionemo_ir.pipeline.stages.feature_generator_stage import FeatureGeneratorUDF
+    from bionemo_ir.experimental.workflows.components import default_context_and_feature_merger
+    from bionemo_ir.models.openfold2.components.feature_collators import MultimerMakeMaskedMsa
+    from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import FeatureGeneratorUDF
 
     torch.set_num_threads(16)
     n_msa, n_res = 2048, 400

@@ -15,8 +15,8 @@
 
 from unittest.mock import MagicMock
 
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig
-from bionemo_ir.pipeline.stages.feature_generator_stage import (
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import FeatureGeneratorStageConfig
+from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import (
     FeatureGeneratorStage,
     FeatureGeneratorUDF,
 )

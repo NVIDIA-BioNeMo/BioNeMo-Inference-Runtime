@@ -27,7 +27,6 @@ class _SupportMatrix:
 class FoldingSupportMatrix(_SupportMatrix):
     Boltz1 = "boltz-1"
     Boltz2 = "boltz-2"
-    Boltz2Affinity = "boltz-2-affinity"
     ProtenixV2 = "protenix-v2"
     OpenFold2_FT2 = "openfold2_finetuning_2"
     OpenFold2_FT3 = "openfold2_finetuning_3"
@@ -53,3 +52,7 @@ class FoldingSupportMatrix(_SupportMatrix):
 
 class GenerativeSupportMatrix(_SupportMatrix):
     RFProteina = "rfproteina"
+
+
+class ScoringSupportMatrix(_SupportMatrix):
+    Boltz2Affinity = "boltz-2-affinity"

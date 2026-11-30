@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold3.common import create_template_distogram
+from bionemo_ir.models.openfold3.components.common import create_template_distogram
 
 
 def _reference(coords, pb_mask, pair_mask, min_bin, max_bin, n_bins, inf_value) -> torch.Tensor:
@@ -137,7 +137,7 @@ def test_pool_fork_lifecycle() -> None:
         import os
         from concurrent.futures import ThreadPoolExecutor
         from threading import Event, Timer
-        from bionemo_ir.pipeline.utils import template as common
+        from bionemo_ir.data.features import template as common
 
         lock = common._DISTOGRAM_LOCK
         common._run_distogram_batch(lambda _: None, [(0, 1)])

@@ -33,7 +33,7 @@ its scope is complete. Hold every validation run to these rules:
 
 - **References come from upstream code.** Comparing BioIR with its own saved
   output only proves that it is deterministic. Scripts that produce
-  references must not import `bionemo_ir.pipeline.models`.
+  references must not import a BioIR data pipeline, in `bionemo_ir.models`.
 - **One sample set covers every step.** Write the sample list once. Every
   step checks that it processed exactly that set: no missing, extra, or
   renamed samples.
@@ -302,9 +302,10 @@ libraries. Make it refuse to run when any BioIR pipeline module is in
 ```python
 import sys
 
-assert not any(name.startswith("bionemo_ir.pipeline.models") for name in sys.modules), (
-    "reference generation must not import the code under test"
-)
+assert not any(
+    name.startswith(("bionemo_ir.models", "bionemo_ir.experimental.workflows.tasks.folding.stages"))
+    for name in sys.modules
+), "reference generation must not import the code under test"
 ```
 
 When the upstream pipeline cannot run as a whole in your environment, call
@@ -349,7 +350,7 @@ Suspect a format mismatch in the following cases:
 ### Compute BioIR Features
 
 Run BioIR's parser, tokenizer, and feature stages in process. The following
-helper constructs every component the way `build_processor` does, and calls
+helper constructs every component the way `FoldingAdapter` does, and calls
 the production stage code:
 
 ```python
@@ -359,9 +360,9 @@ import sys
 sys.path.insert(0, str(REPO / "examples" / "folding"))
 from run_demo import load_requests  # resolves MSA and template paths in the sample JSON
 
-from bionemo_ir.pipeline.stages.feature_generator_stage import FeatureGeneratorUDF
-from bionemo_ir.pipeline.stages.parser_stage import ParserUDF
-from bionemo_ir.pipeline.stages.tokenizer_stage import TokenizerUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import FeatureGeneratorUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.parser_stage import ParserUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.tokenizer_stage import TokenizerUDF
 from bionemo_ir.registry import get_feature_factory, get_model_class, get_tokenizer, load_metadata
 
 UDF_ARGS = {"compute_by_rows": True, "drop_keys": None, "expected_input_keys": [], "update_row": True}
@@ -590,7 +591,7 @@ Continue to Level 2 only when every sample passes.
 
 ### Run the BioIR Pipeline
 
-Level 2 runs `build_processor`, the public entry point, with the same
+Level 2 runs `build_workflow`, the public entry point, with the same
 samples, seeds, and inference settings as the upstream baseline. Compare the
 BioIR settings with `upstream_config.json` before you start. The following
 example runs the manifest samples serially:
@@ -598,8 +599,9 @@ example runs the manifest samples serially:
 ```python
 import json
 
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
 
 with open(WORKDIR / "ref_data" / "sample_manifest.json") as f:
     manifest = json.load(f)
@@ -609,35 +611,37 @@ requests = [
     for request in load_requests(REPO / sample["input"])
     if request["input_id"] == sample["sample_id"]
 ]
-rows = [{"record": r, "__record_id": r["input_id"], "random_seed": 0} for r in requests]
 
 
-def processor_config(executor_backend, output_path):
-    return EngineProcessorConfig(
-        model_source="my-model",
-        executor_backend=executor_backend,
-        # The values recorded in NOTES.md, matching the upstream run.
-        runtime_args={"recycling_steps": 3, "num_sampling_steps": 200, "diffusion_samples": 1},
-        feature_generator_stage=FeatureGeneratorStageConfig(init_context={"random_seed": 0}),
-        writer_stage=WriterStageConfig(output_path=output_path, format="cif"),
+def workflow_config(backend, output_path):
+    return WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source="my-model",
+            # The values recorded in NOTES.md, matching the upstream run.
+            runtime_args={"recycling_steps": 3, "num_sampling_steps": 200, "diffusion_samples": 1},
+        ),
+        stages=FoldingStagesSpec(
+            feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": 0}),
+            writer=WriterStageConfig(output_path=output_path, format="cif"),
+        ),
+        execution=ExecutionSpec(backend=backend),
     )
 
 
-results = build_processor(processor_config(None, str(WORKDIR / "bioir" / "serial")))(rows)
-assert_manifest_coverage(row["__record_id"] for row in results)
+with build_workflow(workflow_config("inline", str(WORKDIR / "bioir" / "serial"))) as workflow:
+    results = workflow.run(requests)
+assert_manifest_coverage(candidate.task_id for candidate in results)
 ```
 
 If Level 1 used a modified configuration, pass the same object to
-`EngineProcessorConfig` as `engine_kwargs={"config": config}`. Every stage,
-including the model, then uses it.
+`FoldingEngineSpec` as `engine_kwargs={"config": config}`. Every
+stage, including the model, then uses it.
 
-Run the same rows through Ray as well:
+Run the same requests through Ray as well:
 
 ```python
-import ray
-
-ray_processor = build_processor(processor_config("ray", str(WORKDIR / "bioir" / "ray")))
-ray_results = list(ray_processor(ray.data.from_items(rows)).materialize().iter_rows())
+with build_workflow(workflow_config("ray", str(WORKDIR / "bioir" / "ray"))) as workflow:
+    ray_results = workflow.run(requests)
 ```
 
 Score every BioIR structure with the same OpenStructure and DockQ commands
@@ -724,8 +728,8 @@ Attach the evidence to your pull request:
 ## Related
 
 - [Port a Data Pipeline][port] — build the pipeline this guide validates.
-- [Python API][api] — `build_processor`, `EngineProcessorConfig`, and
-  output rows.
+- [Python API][api] — `build_workflow`, `WorkflowConfig`, `FoldingEngineSpec`,
+  and output rows.
 - [Benchmarks][benchmarks] — how BioIR compares its own models with their
   upstream baselines.
 

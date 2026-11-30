@@ -41,7 +41,7 @@ from bionemo_ir.configs import BaseConfig
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs import load_weights as load_weights_from_hubs
 from bionemo_ir.logger import logger
-from bionemo_ir.pipeline.models.boltz2.const import num_pocket_contact_info, num_tokens
+from bionemo_ir.models.boltz2.const import num_pocket_contact_info, num_tokens
 from bionemo_ir.utils import str_dtype_to_torch
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin

@@ -78,7 +78,11 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
         self.padding_mask = padding_mask
         self.can_be_encoded = can_be_encoded
         self.save_trajectory_every = save_trajectory_every
-        self.target_backbone = None if target_backbone is None else target_backbone.clone()
+        if target_backbone is None:
+            self.target_backbone = None
+        else:
+            mask = padding_mask.to(device=target_backbone.device, dtype=torch.bool).unsqueeze(-1)
+            self.target_backbone = torch.where(mask, target_backbone, torch.zeros_like(target_backbone))
         self.flow_matcher = flow_matcher
         self.coordinate_condition_mask = coordinate_condition_mask
         self.groups = groups

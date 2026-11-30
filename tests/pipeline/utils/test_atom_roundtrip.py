@@ -24,18 +24,24 @@ from rdkit.Chem import GetPeriodicTable
 from bionemo_ir.data.utils import get_all_atom_types, get_all_residue_types
 from bionemo_ir.data.writers.cif_writer import CIFWriter
 from bionemo_ir.data.writers.pdb_writer import PDBWriter
-from bionemo_ir.pipeline.models.boltz1.feature_generators import Boltz1AtomFeatureGenerator, Boltz1TokenFeatureGenerator
-from bionemo_ir.pipeline.models.boltz2.feature_collators import Boltz2FinalFeatureCollator
-from bionemo_ir.pipeline.models.boltz2.feature_generators import (
+from bionemo_ir.models.boltz1.components.feature_generators import (
+    Boltz1AtomFeatureGenerator,
+    Boltz1TokenFeatureGenerator,
+)
+from bionemo_ir.models.boltz2.components.feature_collators import Boltz2FinalFeatureCollator
+from bionemo_ir.models.boltz2.components.feature_generators import (
     Boltz2AtomFeatureGenerator,
     Boltz2EnsembleFeatureGenerator,
     Boltz2TokenFeatureGenerator,
 )
-from bionemo_ir.pipeline.models.boltz2.structure import build_structure_from_input
-from bionemo_ir.pipeline.models.boltz2.tokenizer_logic import tokenize_structure
-from bionemo_ir.pipeline.models.openfold3.feature_collators import OpenFold3FinalFeatureCollator
-from bionemo_ir.pipeline.models.openfold3.feature_context import _build_structure_from_polymers
-from bionemo_ir.pipeline.models.openfold3.feature_generators import ConformerFeatureGenerator, StructureFeatureGenerator
+from bionemo_ir.models.boltz2.components.structure import build_structure_from_input
+from bionemo_ir.models.boltz2.components.tokenizer_logic import tokenize_structure
+from bionemo_ir.models.openfold3.components.feature_collators import OpenFold3FinalFeatureCollator
+from bionemo_ir.models.openfold3.components.feature_context import _build_structure_from_polymers
+from bionemo_ir.models.openfold3.components.feature_generators import (
+    ConformerFeatureGenerator,
+    StructureFeatureGenerator,
+)
 from bionemo_ir.registry import ModelRegistry
 
 

@@ -17,7 +17,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from bionemo_ir.pipeline.models.openfold3 import feature_context as fc
+from bionemo_ir.models.openfold3.components import feature_context as fc
 
 
 @pytest.fixture(autouse=True)

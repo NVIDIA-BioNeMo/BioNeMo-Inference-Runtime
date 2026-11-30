@@ -90,7 +90,7 @@ The other task-specific playbooks live in `.agents/skills/`.
   pipeline architecture. The procedure lives in
   `docs/advanced/port-data-pipeline.md` and
   `docs/advanced/validate-data-pipeline.md`. Level 2 is one full
-  `build_processor` run of the manifest, serial and Ray.
+  `build_workflow` run of the manifest, serial and Ray.
 - `model-onboard` — implementing an upstream pretrained model natively in
   BioIR, with checkpoint conversion, numerical validation, and data pipeline
   integration when requested. The procedure lives in

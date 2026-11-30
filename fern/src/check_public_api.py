@@ -61,19 +61,37 @@ def _module_constant(tree: ast.Module, name: str) -> ast.expr | None:
     return None
 
 
+def _lists_exports(node: ast.expr | None) -> bool:
+    """Return whether ``node`` is ``sorted(_EXPORTS)``, ``list(_EXPORTS)`` or ``tuple(_EXPORTS)``."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in {"sorted", "list", "tuple"}
+        and len(node.args) == 1
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "_EXPORTS"
+    )
+
+
 def _lazy_exports(path: Path, tree: ast.Module) -> set[str]:
     """Return the ``__all__`` names that a module-level ``__getattr__`` resolves.
 
     A lazy module maps each export to a relative submodule in an ``_EXPORTS`` dict. A name counts only when
     it is listed in ``__all__``, mapped in ``_EXPORTS``, and defined or re-exported by the mapped submodule.
+    ``__all__`` is a literal list or tuple, or ``sorted(_EXPORTS)``, which lists every mapped name.
     """
     if not any(isinstance(node, ast.FunctionDef) and node.name == "__getattr__" for node in tree.body):
         return set()
     all_node = _module_constant(tree, "__all__")
     exports_node = _module_constant(tree, "_EXPORTS")
-    if not isinstance(all_node, (ast.List, ast.Tuple)) or not isinstance(exports_node, ast.Dict):
+    if not isinstance(exports_node, ast.Dict):
         return set()
-    listed = {elt.value for elt in all_node.elts if isinstance(elt, ast.Constant)}
+    if isinstance(all_node, (ast.List, ast.Tuple)):
+        listed = {elt.value for elt in all_node.elts if isinstance(elt, ast.Constant)}
+    elif _lists_exports(all_node):
+        listed = {key.value for key in exports_node.keys if isinstance(key, ast.Constant)}
+    else:
+        return set()
     names: set[str] = set()
     for key, value in zip(exports_node.keys, exports_node.values, strict=True):
         if not (

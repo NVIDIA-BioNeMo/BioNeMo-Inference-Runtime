@@ -16,7 +16,7 @@
 import numpy as np
 import pytest
 
-from bionemo_ir.pipeline.utils.template import masked_distogram
+from bionemo_ir.data.features.template import masked_distogram
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

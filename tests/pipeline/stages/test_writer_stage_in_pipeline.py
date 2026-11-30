@@ -27,9 +27,14 @@ from biotite.structure import AtomArrayStack
 
 from bionemo_ir.data.parsers import read_fasta
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.processor.base import SerialProcessor
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, Processor, build_processor
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig, ParserStageConfig, WriterStageConfig
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.processor import Processor, SerialProcessor
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
+    FeatureGeneratorStageConfig,
+    ParserStageConfig,
+    WriterStageConfig,
+)
 from tests.common.test_utils.checkpoints import checkpoint_available
 
 SAMPLE_DIR = Path("examples") / "data" / "samples" / "monomers"
@@ -96,15 +101,19 @@ def test_ray_processor_pdb_cif_match(tmp_path: Path, ray_local: None) -> None:
     ds = ray.data.from_items(records)
 
     # (3) Define and run processors for pdb and cif formats
-    config = EngineProcessorConfig(
-        model_source=model_source,
-        executor_backend="ray",
-        parser_stage=ParserStageConfig(compute=2),
-        feature_generator_stage=FeatureGeneratorStageConfig(compute=4),
-        writer_stage=WriterStageConfig(compute=2, output_path=output_path, format=["pdb", "cif"]),
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(model_source=model_source),
+        stages=FoldingStagesSpec(
+            parser=ParserStageConfig(compute=2),
+            feature_generator=FeatureGeneratorStageConfig(compute=4),
+            writer=WriterStageConfig(compute=2, output_path=output_path, format=["pdb", "cif"]),
+        ),
+        execution=ExecutionSpec(backend="ray"),
     )
-    processor: Processor = build_processor(config)
-    processor(ds).materialize()
+    with build_workflow(config) as workflow:
+        processor = workflow.as_processor()
+        assert isinstance(processor, Processor)
+        processor(ds).materialize()
 
     # (5) metrics to compare output
     for input_id in [req["input_id"] for req in requests]:
@@ -132,12 +141,15 @@ def test_serial_processor_pdb_cif_match(tmp_path: Path):
     requests = create_sample_requests()
     records = [{"record": req, "__record_id": req["input_id"]} for req in requests]
 
-    config = EngineProcessorConfig(
-        model_source=model_source, writer_stage=WriterStageConfig(output_path=output_path, format=["pdb", "cif"])
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(model_source=model_source),
+        stages=FoldingStagesSpec(writer=WriterStageConfig(output_path=output_path, format=["pdb", "cif"])),
+        execution=ExecutionSpec(backend="inline"),
     )
-    processor = build_processor(config)
-    assert isinstance(processor, SerialProcessor)
-    results = processor(records)
+    with build_workflow(config) as workflow:
+        processor = workflow.as_processor()
+        assert isinstance(processor, SerialProcessor)
+        results = processor(records)
     assert len(results) == len(requests)
     for row in results:
         err = row.get("__inference_error__")
@@ -169,13 +181,15 @@ def test_serial_processor_returns_output_paths(tmp_path: Path):
     requests = create_sample_requests()
     records = [{"record": req, "__record_id": req["input_id"]} for req in requests]
 
-    config = EngineProcessorConfig(
-        model_source=model_source, writer_stage=WriterStageConfig(output_path=output_path, format="pdb")
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(model_source=model_source),
+        stages=FoldingStagesSpec(writer=WriterStageConfig(output_path=output_path, format="pdb")),
+        execution=ExecutionSpec(backend="inline"),
     )
-    processor = build_processor(config)
-    assert isinstance(processor, SerialProcessor)
-
-    results = processor(records)
+    with build_workflow(config) as workflow:
+        processor = workflow.as_processor()
+        assert isinstance(processor, SerialProcessor)
+        results = processor(records)
     assert len(results) == len(requests)
 
     for row, req in zip(results, requests, strict=True):

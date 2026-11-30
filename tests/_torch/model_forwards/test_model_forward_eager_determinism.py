@@ -21,8 +21,8 @@ run-to-run?" — because the CUDA-graph parity premise (graph trajectory ==
 eager trajectory over a diffusion rollout) only holds when the
 underlying kernels are deterministic.
 
-Each model is run through the public ``build_processor`` API on the in-process
-**serial** backend **twice**, eager (no acceleration), with the *same* seed and
+Each model is run through the public ``build_workflow`` API on the in-process
+**inline** backend **twice**, eager (no acceleration), with the *same* seed and
 inputs, over the same two bundled CASP14 monomers. The two runs' predicted
 structures are then compared per target (CA lDDT + max coordinate deviation).
 
@@ -52,10 +52,11 @@ import torch
 
 import tests
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
+from bionemo_ir.experimental.workflows import ExecutionSpec, ProgramStageError, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import WriterStageConfig
+from bionemo_ir.experimental.workflows.tasks.folding.stages.engine_stage import FoldingPredictionError
 from bionemo_ir.hubs.integrity import HF_REVISIONS
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.configs import WriterStageConfig
-from bionemo_ir.pipeline.stages.engine_stage import FoldingPredictionError
 from tests._torch.model_forwards.test_model_forward_with_cuda_graph import _eager_model_config
 from tests.common.test_utils.basic import path_for_package_in_repo
 from tests.common.test_utils.seeding import seed_everything
@@ -180,25 +181,27 @@ def _load_request(sample_id: str) -> InputRequest:
 
 
 # ===========================================================================
-# Pipeline construction + execution (serial backend, eager, via build_processor)
+# Pipeline construction + execution (inline serial backend, eager, via build_workflow)
 # ===========================================================================
-def _build_processor_config(model_source: str, output_dir: Path) -> EngineProcessorConfig:
-    """Build a serial-backend, eager ``EngineProcessorConfig`` for the model.
+def _build_workflow_config(model_source: str, output_dir: Path) -> WorkflowConfig:
+    """Build an inline-backend, eager ``WorkflowConfig`` for the model.
 
     The config clears every default graph-region policy and no ``accelerated_configs`` is given, so the run is eager.
     """
     engine_kwargs: dict = {"profile_inference": True, "config": _eager_model_config(model_source)}
 
-    return EngineProcessorConfig(
-        model_source=model_source,
-        executor_backend=None,  # None -> in-process SerialProcessor
-        engine_kwargs=engine_kwargs,
-        runtime_args={
-            "recycling_steps": RECYCLING_STEPS,
-            "num_sampling_steps": NUM_SAMPLING_STEPS,
-            "diffusion_samples": DIFFUSION_SAMPLES,
-        },
-        writer_stage=WriterStageConfig(output_path=str(output_dir), format="cif"),
+    return WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source=model_source,
+            engine_kwargs=engine_kwargs,
+            runtime_args={
+                "recycling_steps": RECYCLING_STEPS,
+                "num_sampling_steps": NUM_SAMPLING_STEPS,
+                "diffusion_samples": DIFFUSION_SAMPLES,
+            },
+        ),
+        stages=FoldingStagesSpec(writer=WriterStageConfig(output_path=str(output_dir), format="cif")),
+        execution=ExecutionSpec(backend="inline"),
     )
 
 
@@ -208,8 +211,8 @@ def _run_pipeline(model_source: str, requests: list[InputRequest], output_dir: P
     ``should_continue_on_error`` defaults to False, so any per-request failure
     raises rather than silently producing an empty output.
     """
-    config = _build_processor_config(model_source, output_dir)
-    processor = build_processor(config)
+    config = _build_workflow_config(model_source, output_dir)
+    processor = build_workflow(config).as_processor()
 
     records = [
         {
@@ -226,12 +229,11 @@ def _run_pipeline(model_source: str, requests: list[InputRequest], output_dir: P
     seed_everything(SEED)
     try:
         processor(records)
-    except FoldingPredictionError as exc:
-        # The engine wraps the real per-request error in a batch-level
-        # FoldingPredictionError; surface the underlying model/postprocess
-        # exception (with its own traceback) so failures are diagnosable, and
-        # so a weights/metadata availability error still reaches the skip
-        # handler in the test body.
+    except (ProgramStageError, FoldingPredictionError) as exc:
+        # The stage wraps the real per-request error; surface the underlying
+        # model/postprocess exception (with its own traceback) so failures are
+        # diagnosable, and so a weights/metadata availability error still reaches
+        # the skip handler in the test body.
         raise (exc.__cause__ or exc) from None
 
     paths: dict[str, Path] = {}

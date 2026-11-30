@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer, Template
-from bionemo_ir.pipeline.stages.parser_stage import FileContentCache, ParserUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.parser_stage import FileContentCache, ParserUDF
 
 SAMPLES_DIR = Path(__file__).parent.parent.parent.parent / "examples" / "data" / "samples" / "monomers"
 
@@ -417,3 +417,24 @@ class TestParserUDFContentExtraction:
         assert len(msa_parsed["sequences"]) > 0
         assert msa_parsed["sequences"][0] is not None
         assert len(msa_parsed["sequences"][0]) > 0
+
+
+def test_file_content_cache_evicts_stale_path_binding_when_replacement_uncached(tmp_path):
+    target = tmp_path / "sample.a3m"
+    target.write_text("old")
+    resolved = str(target.resolve())
+
+    cache = FileContentCache(allowed_root=tmp_path, max_chars=8)
+    assert cache.get_or_load(str(target)) == "old"
+    assert cache.get_by_path(resolved) == "old"
+
+    # Cached replacement still updates the path binding.
+    assert cache.cache_content("new", path=resolved) == "new"
+    assert cache.get_by_path(resolved) == "new"
+
+    # Uncached replacement (> max_chars) must drop the old binding instead of serving stale content.
+    oversized = "0123456789"
+    target.write_text(oversized)
+    assert cache.cache_content(oversized, path=resolved) == oversized
+    assert cache.get_by_path(resolved) is None
+    assert cache.get_or_load(str(target)) == oversized

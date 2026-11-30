@@ -27,9 +27,13 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
-import bionemo_ir.pipeline.stages.writer_stage as writer_stage
+import bionemo_ir.experimental.workflows.tasks.folding.stages.writer_stage as writer_stage
 from bionemo_ir.data.schemas.basic import FoldingOutput
-from bionemo_ir.pipeline.stages.writer_stage import WriterUDF, _encode_float_array, _encode_rounded_float32_array
+from bionemo_ir.experimental.workflows.tasks.folding.stages.writer_stage import (
+    WriterUDF,
+    _encode_float_array,
+    _encode_rounded_float32_array,
+)
 
 
 def _udf(output_path: str | None) -> WriterUDF:

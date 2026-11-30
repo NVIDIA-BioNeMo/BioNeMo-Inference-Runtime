@@ -21,8 +21,8 @@ import pytest
 from rdkit import Chem
 from rdkit.Chem.rdDistGeom import EmbedParameters
 
-from bionemo_ir.pipeline.models.openfold3 import feature_context as fc
-from bionemo_ir.pipeline.models.openfold3.feature_context import (
+from bionemo_ir.models.openfold3.components import feature_context as fc
+from bionemo_ir.models.openfold3.components.feature_context import (
     _build_nucleotide_rdkit_mol,
     _build_structure_from_polymers,
 )
@@ -74,7 +74,7 @@ def test_cached_topology_keeps_distinct_conformers_and_masks() -> None:
 def test_topology_prefetch_failure_uses_residue_fallback() -> None:
     sequence = "A" * 32
     with patch(
-        "bionemo_ir.pipeline.models.openfold3.feature_context._nucleotide_rdkit_topology",
+        "bionemo_ir.models.openfold3.components.feature_context._nucleotide_rdkit_topology",
         side_effect=ValueError("missing topology"),
     ) as topology:
         structure = _build_structure_from_polymers([{"sequence": sequence, "chain_id": "A", "polymer_type": "rna"}])

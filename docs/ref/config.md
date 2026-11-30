@@ -11,17 +11,18 @@ share types.
 
 - **Model configs** describe the `nn.Module`. Every node is a
   `BaseConfig`.
-- **Pipeline configs** describe the five-stage processor. The root is
-  `EngineProcessorConfig`.
+- **Workflow configs** describe the five-stage pipeline. The root is
+  `WorkflowConfig`, carrying `FoldingEngineSpec`, `FoldingStagesSpec`, and
+  `ExecutionSpec`.
 
-They meet at `EngineConfig`: the processor puts a model tree (or
+They meet at `EngineConfig`: `FoldingAdapter` puts a model tree (or
 `get_pretrained_config()`) next to device and acceleration settings,
 then `FoldingEngine` builds the module. How to *call* that surface is
 in the [API reference][api].
 
 ```mermaid
 flowchart TB
-    EPC[EngineProcessorConfig] --> EC[EngineConfig]
+    WC[WorkflowConfig / FoldingEngineSpec] --> EC[EngineConfig]
     BC[BaseConfig tree] --> EC
     EC --> FE[FoldingEngine]
     FE --> MOD[nn.Module]
@@ -57,7 +58,7 @@ root.
 `set_*` helpers (`set_dtype`, `set_triangle_attention_backend`, …)
 walk the tree **by value**. Class defaults are not what a run uses —
 `get_pretrained_config()` in `modeling.py` fills dtypes and backends.
-`runtime_args` (`recycling_steps`, …) are a processor dict, not fields
+`runtime_args` (`recycling_steps`, …) are a workflow dict, not fields
 on this tree.
 
 `EngineConfig` does **not** inherit `BaseConfig`. It wraps one:
@@ -124,53 +125,55 @@ GPU memory alongside model weights and activations; choose limits for the device
 and workload. Pass the returned config when constructing the model or as
 `engine_kwargs["config"]`.
 
-## Pipeline Configs
+## Workflow Configs
 
-`ProcessorConfig` is the executor (batch size, Ray vs serial).
-`EngineProcessorConfig` adds the model key, `engine_kwargs`,
-`runtime_args`, and one field per stage (parser, tokenizer, feature
-generator, engine, writer). Those five types all inherit
-`_StageConfigBase`.
+`ExecutionSpec` configures the executor (`backend`, `batch_size`, Ray
+worker counts). `FoldingEngineSpec` adds the model key, `engine_kwargs`,
+`runtime_args`, and `metadata`, while `FoldingStagesSpec` configures each
+stage (`parser`, `tokenizer`, `feature_generator`, `engine`, `writer`). Those
+five stage configs all inherit `StageConfigBase`.
 
 ```mermaid
 classDiagram
-    ProcessorConfig <|-- EngineProcessorConfig
-    _StageConfigBase <|-- StageConfig
-    EngineProcessorConfig --> StageConfig : five stages
+    WorkflowConfig *-- FoldingEngineSpec
+    WorkflowConfig *-- FoldingStagesSpec
+    WorkflowConfig *-- ExecutionSpec
+    StageConfigBase <|-- StageConfig
+    FoldingStagesSpec --> StageConfig : five stages
 ```
 
 Each stage field accepts `bool`, `dict`, or a typed `*StageConfig`.
-`True` means "run with processor defaults."
-`resolve_stage_config()` is the only constructor `build_processor`
+`True` means "run with workflow defaults."
+`resolve_stage_config()` is the constructor `FoldingAdapter`
 uses: copy a typed config, wrap a `bool`, or parse a `dict`, then fill
-`None` fields from the processor (`batch_size`, `compute`,
+`None` fields from `ExecutionSpec` (`batch_size`, `concurrency`,
 `runtime_env`, `model_source`).
 
-`build_processor` always runs all five stages. `enabled` is not a
-public skip switch.
+`build_workflow` always runs all five folding stages. `False` and
+`enabled=False` are rejected.
 
 Stage extras: `init_context` on tokenizer / feature generator (set a default
 `random_seed` on the **feature-generator** stage; a row-level seed overrides
 it), `output_path` / `format` on the writer,
 `parallelism_mode=REPLICA` and `num_gpus` on the engine. Worked examples:
-[API — `build_processor`][build-processor].
+[API — `build_workflow`][build-workflow].
 
 ```text
-EngineProcessorConfig
-  ├─ *StageConfig          → five stages
-  ├─ runtime_args          → model.forward kwargs
-  └─ engine_kwargs.config  → BaseConfig → EngineConfig
+WorkflowConfig
+  ├─ FoldingEngineSpec     → model_source, runtime_args, engine_kwargs.config → EngineConfig
+  ├─ FoldingStagesSpec     → five *StageConfig specs
+  └─ ExecutionSpec         → backend, batch_size, concurrency, Ray settings
 ```
 
 ## Related
 
-- [API reference][api] — constructing a processor or an `nn.Module`.
+- [API reference][api] — constructing a workflow or an `nn.Module`.
 - [Architecture][architecture] — stages, registry, acceleration.
 - [Support matrix][support-matrix] — which keys have a pipeline.
 
 [accel]: architecture.md#acceleration
 [api]: api.md
 [architecture]: architecture.md
-[build-processor]: api.md#build_processor
+[build-workflow]: api.md#build_workflow
 [cuda-graphs]: api.md#cuda-graphs
 [support-matrix]: support-matrix.md

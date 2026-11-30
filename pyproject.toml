@@ -32,8 +32,9 @@ name = "bionemo-ir"
 description = "BioNeMo Inference Runtime: GPU accelerated framework for protein folding"
 requires-python = ">=3.12,<3.15"
 authors = [{ name = "NVIDIA-BioNeMo team" }]
-# The base install is the model side only: the modules outside bionemo_ir/pipeline
-# and bionemo_ir/data import nothing else. The data pipelines need the `all` extra.
+# The base install is the model side only: the modules outside bionemo_ir/data,
+# bionemo_ir/experimental/workflows, and bionemo_ir/models/*/components import
+# nothing else. The data pipelines need the `all` extra.
 # An extra can only add requirements, so pipeline packages cannot live here.
 dependencies = [
   "cuda-python>=13",
@@ -58,6 +59,7 @@ dependencies = [
   "lru-dict==1.4.1",
   "einops>=0.8",  # rearrange() and einsum() are imported directly.
   "pydantic>=2.14.2,<3",
+  "safetensors>=0.4,<1",  # Needed for RFProteina.from_bundle() model.safetensors loading.
 ]
 # readme is dynamic because setup.py rewrites it for a package index: an index
 # renders it standalone, resolving no relative path and stripping no frontmatter.

@@ -22,20 +22,20 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold3 import feature_context
-from bionemo_ir.pipeline.models.openfold3.const import (
+from bionemo_ir.models.openfold3.components import feature_context
+from bionemo_ir.models.openfold3.components.feature_generators import (
+    MsaFeatureGenerator,
+    _deletion_rows,
+    _encode_msa_rows,
+    _pad_columns,
+)
+from bionemo_ir.models.openfold3.const import (
     GAP_IDX,
     MOL_TYPE_DNA,
     MOL_TYPE_LIGAND,
     MOL_TYPE_PROTEIN,
     MOL_TYPE_RNA,
     NUM_MSA_CLASSES,
-)
-from bionemo_ir.pipeline.models.openfold3.feature_generators import (
-    MsaFeatureGenerator,
-    _deletion_rows,
-    _encode_msa_rows,
-    _pad_columns,
 )
 
 ALPHABET = list("ACDEFGHIKLMNPQRSTVWYXBZUO-.acgtnx")
@@ -71,7 +71,7 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 def test_rna_unknown_chars_warn_like_per_char_dispatch(caplog: pytest.LogCaptureFixture) -> None:
     seqs = ["ACGUNXn", "NNxxZz", "acgu-.J"]
-    logger = "bionemo_ir.pipeline.models.openfold3.feature_context"
+    logger = "bionemo_ir.models.openfold3.components.feature_context"
     with caplog.at_level(logging.WARNING, logger=logger):
         expected_rows = _reference_rows(seqs, MOL_TYPE_RNA, 7)
     expected_warnings = _warnings(caplog)

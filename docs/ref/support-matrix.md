@@ -7,12 +7,16 @@
 # BioIR Support Matrix
 
 What BioNeMo Inference Runtime (BioIR) runs, on which GPUs, and which fused
-kernels it uses. How to construct a model or call `build_processor` is in
+kernels it uses. How to construct a model or call `build_workflow` is in
 [Python API](api.md).
 
-Model keys are the strings in
-`bionemo_ir.hubs.FoldingSupportMatrix`. Pass them as
-`EngineProcessorConfig.model_source` or as `model_name=` on the constructor.
+Model keys are the strings in `bionemo_ir.hubs.FoldingSupportMatrix`. Pass them
+as `FoldingEngineSpec.model_source` or as `model_name=` on the
+constructor. Generative protein design models live in
+`bionemo_ir.hubs.GenerativeSupportMatrix` (currently `rfproteina`; refer to
+[RFProteína](rfproteina.md) and [Workflows — Design](workflows.md#design)).
+Forward-scoring models live in `bionemo_ir.hubs.ScoringSupportMatrix` (currently
+`boltz-2-affinity`; refer to [Workflows — Scoring](workflows.md#scoring)).
 
 ## Wheel Compatibility
 
@@ -28,7 +32,7 @@ See [Installation](../install.md) for build tools, dependencies, and setup.
 
 Every model below runs on the **optimized PyTorch backend**.
 
-Distributed execution in `build_processor` is **replica mode** only: each
+Distributed execution in `build_workflow` is **replica mode** only: each
 engine worker holds a full model copy on a single GPU and folds independent
 inputs (`ParallelismMode.REPLICA`;
 [`api.md` Ray replicas](api.md#ray-multi-gpu-replicas)). Splitting one
@@ -36,23 +40,25 @@ forward pass across GPUs (model / context parallelism, as in
 [Fold-CP](https://github.com/NVIDIA-Digital-Bio/boltz-cp)) is planned, not
 available yet.
 
-| Model key                                                                  | `nn.Module`                   | Pipeline (`build_processor`) | Default `runtime_args`                                                          |
-| -------------------------------------------------------------------------- | ----------------------------- | ---------------------------- | ------------------------------------------------------------------------------- |
-| `alphafold2_1` … `alphafold2_5`                                            | `OpenFold2`                   | Yes                          | `{}` — recycle count is the feature axis (`max_recycling_iters + 1`, default 4) |
-| `alphafold2_multimer_1` … `_5`                                             | `OpenFold2` (multimer config) | Yes                          | `{}`                                                                            |
-| `openfold2_finetuning_2` … `_5`, `openfold2_ptm_*`, `openfold2_no_templ_*` | `OpenFold2`                   | Yes                          | `{}`                                                                            |
-| `boltz-1`                                                                  | `Boltz1`                      | Yes                          | `{recycling_steps: 3, num_sampling_steps: 200, diffusion_samples: 1}`           |
-| `boltz-2`                                                                  | `Boltz2`                      | Yes                          | same as Boltz-1                                                                 |
-| `openfold3`                                                                | `OpenFold3`                   | Yes                          | same Boltz-style names ([`api.md` runtime args](api.md#runtime-args))           |
-| `protenix-v2`                                                              | `Protenix`                    | Yes                          | `{recycling_steps: 9, num_sampling_steps: 200, diffusion_samples: 5}`           |
-| `boltz-2-affinity`                                                         | `Boltz2Affinity`              | **No**                       | —                                                                               |
+| Model key                                                                  | `nn.Module`                   | Pipeline (`build_workflow`) | Default `runtime_args`                                                          |
+| -------------------------------------------------------------------------- | ----------------------------- | --------------------------- | ------------------------------------------------------------------------------- |
+| `alphafold2_1` … `alphafold2_5`                                            | `OpenFold2`                   | Yes                         | `{}` — recycle count is the feature axis (`max_recycling_iters + 1`, default 4) |
+| `alphafold2_multimer_1` … `_5`                                             | `OpenFold2` (multimer config) | Yes                         | `{}`                                                                            |
+| `openfold2_finetuning_2` … `_5`, `openfold2_ptm_*`, `openfold2_no_templ_*` | `OpenFold2`                   | Yes                         | `{}`                                                                            |
+| `boltz-1`                                                                  | `Boltz1`                      | Yes                         | `{recycling_steps: 3, num_sampling_steps: 200, diffusion_samples: 1}`           |
+| `boltz-2`                                                                  | `Boltz2`                      | Yes                         | same as Boltz-1                                                                 |
+| `openfold3`                                                                | `OpenFold3`                   | Yes                         | same Boltz-style names ([`api.md` runtime args](api.md#runtime-args))           |
+| `protenix-v2`                                                              | `Protenix`                    | Yes                         | `{recycling_steps: 9, num_sampling_steps: 200, diffusion_samples: 5}`           |
+| `boltz-2-affinity`                                                         | `Boltz2Affinity`              | Scoring workflow only       | `{recycling_steps: 5, num_sampling_steps: 200, diffusion_samples: 3}`           |
 
-`boltz-2-affinity` has an `nn.Module` but no tokenizer, feature factory, or
-postprocessor. Do not pass it to `build_processor`.
+`boltz-2-affinity` belongs to `ScoringSupportMatrix` (`ScoringRegistry`), not
+`FoldingSupportMatrix`. Run it through the experimental `scoring` workflow or
+`EngineScorerSpec` ([Workflows — Scoring](workflows.md#scoring)) rather than
+`FoldingEngineSpec`.
 
 `protenix-v2` builds the same model inputs as the Protenix v2.0.0 release
 data pipeline. Its postprocessor requires `return_full_data=True`;
-`build_processor` rejects `False`. The pipeline defaults to
+`FoldingEngineSpec` rejects `False`. The pipeline defaults to
 `consume_input_features=True`, which frees model inputs during the forward
 except the postprocessor's (`keep_input_features`). The default
 `compact_confidence=True` sets `ProtenixConfig.compact_output`.

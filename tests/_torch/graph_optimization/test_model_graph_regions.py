@@ -27,7 +27,7 @@ import torch.nn as nn
 
 from bionemo_ir._torch.graph_optimization import GraphRegion
 from bionemo_ir.configs import AcceleratedConfig, BackendType, BaseConfig
-from bionemo_ir.registry import get_model_class
+from bionemo_ir.registry import ScoringRegistry, get_model_class
 
 
 def _torch_cfg():
@@ -57,11 +57,17 @@ def test_explicit_policy_overrides_region_policy(structural_model):
     assert model.config.trunk.graph_optimization_config is policy
 
 
+def _resolve_model_class(model_name: str):
+    if model_name in ScoringRegistry.get_models():
+        return ScoringRegistry.get_model_class(model_name)
+    return get_model_class(model_name)
+
+
 @pytest.mark.parametrize(
     "model_name", ["boltz-1", "boltz-2", "boltz-2-affinity", "openfold3", "protenix-v2", "alphafold2_1"]
 )
 def test_graph_regions_capture_by_default(model_name, structural_model):
-    model = structural_model(get_model_class(model_name), model_name=model_name, include_load_weights=False).eval()
+    model = structural_model(_resolve_model_class(model_name), model_name=model_name, include_load_weights=False).eval()
     regions = {role: model.get_submodule(path) for role, path in model.GRAPH_REGIONS.items()}
     with_policy = {path for path, m in model.named_modules() if isinstance(m, GraphRegion) and m.policy is not None}
     assert regions and set(model.GRAPH_REGIONS.values()) == with_policy

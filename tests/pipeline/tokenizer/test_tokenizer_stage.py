@@ -13,11 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from bionemo_ir.pipeline.stages.configs import TokenizerStageConfig
-from bionemo_ir.pipeline.stages.tokenizer_stage import (
-    TokenizerStage,
-    TokenizerUDF,
-)
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import TokenizerStageConfig
+from bionemo_ir.experimental.workflows.tasks.folding.stages.tokenizer_stage import TokenizerStage, TokenizerUDF
 
 
 class TestTokenizerStageConfiguration:

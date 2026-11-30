@@ -34,13 +34,13 @@ from bionemo_ir._torch.modules.openfold3.confidence import (
 )
 from bionemo_ir._torch.modules.openfold3.utils.confidence import reduce_pae_logits
 from bionemo_ir._torch.utils import ChunkPolicy
-from bionemo_ir.models.openfold3.config import AuxiliaryHeadsConfig
-from bionemo_ir.pipeline.models.openfold3.postprocessor import (
+from bionemo_ir.models.openfold3.components.postprocessor import (
     _compact_confidence,
     _plddt_per_atom,
     _reduce_confidence,
     _select_best_sample,
 )
+from bionemo_ir.models.openfold3.config import AuxiliaryHeadsConfig
 from tests._torch.test_openfold3_confidence_memory import _FakePairformerEmbedding
 
 TOKENS, CHANNELS = 8, 8

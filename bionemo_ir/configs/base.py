@@ -242,3 +242,12 @@ class EngineConfig(BaseModel):
     accelerated: dict[str, AcceleratedConfig] | None = None
     postprocessor: PostProcessorConfig | None = None
     profile_inference: bool = False
+    all_samples: bool = Field(
+        default=False,
+        description="Read out every sample of a forward, best first, instead of the best one alone.",
+    )
+    keep_extras: bool = Field(
+        default=False,
+        description="Report the finite scalar extras of the postprocessor's output (keys beyond the structure fields) "
+        "as candidate metrics.",
+    )

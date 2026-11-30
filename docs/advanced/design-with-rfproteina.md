@@ -152,7 +152,10 @@ python examples/design/rfproteina.py \
 
 This supplies a toy state and explicit ODE grids, then prints tensor shapes. A
 host application provides assembled structures, partial redesign, inverse
-folding and search.
+folding and search. For an experimental workflow wrapper running
+unconditional, partial, best-of-N, and beam-search design with annotated
+mmCIF I/O and design metrics, refer to `examples/programs/design_samples.py` and
+[Workflows](../ref/workflows.md#design).
 
 ## Graphs and reproducibility
 

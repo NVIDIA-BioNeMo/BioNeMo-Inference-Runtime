@@ -24,19 +24,32 @@ import pytest
 import torch
 
 from bionemo_ir._torch.modules.openfold3.embedders import MSAModuleEmbedder
-from bionemo_ir.pipeline.base import ContextGeneratorBase, FeatureGeneratorBase, default_context_and_feature_merger
-from bionemo_ir.pipeline.models.boltz1.feature_factory import pre_init as boltz1_init
-from bionemo_ir.pipeline.models.boltz2.feature_factory import pre_init as boltz2_init
-from bionemo_ir.pipeline.models.boltz2.structure import _build_smiles_mol
-from bionemo_ir.pipeline.models.openfold2.feature_factory import pre_init as of2_init
-from bionemo_ir.pipeline.models.openfold3.feature_factory import pre_init as of3_init
-from bionemo_ir.pipeline.models.protenix.feature_factory import pre_init as protenix_init
-from bionemo_ir.pipeline.processor.base import ProcessorConfig, SerialProcessor
-from bionemo_ir.pipeline.processor.pipelined import PipelinedSerialProcessor
-from bionemo_ir.pipeline.stages.base import StatefulStage, StatefulStageUDF
-from bionemo_ir.pipeline.stages.feature_generator_stage import FeatureGeneratorStage, FeatureGeneratorUDF
-from bionemo_ir.pipeline.stages.tokenizer_stage import TokenizerUDF
-from bionemo_ir.pipeline.utils._rng import _feature_rng, _python_rng, _RequestRNG, _torch_generator
+from bionemo_ir.data.features.rng import (
+    _feature_rng,
+    _initialize_request_rng,
+    _python_rng,
+    _RequestRNG,
+    _torch_generator,
+    ensure_seed,
+)
+from bionemo_ir.experimental.workflows.components import (
+    ContextGeneratorBase,
+    FeatureGeneratorBase,
+    default_context_and_feature_merger,
+)
+from bionemo_ir.experimental.workflows.processor import PipelinedSerialProcessor, ProcessorConfig, SerialProcessor
+from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
+from bionemo_ir.experimental.workflows.tasks.folding.stages.feature_generator_stage import (
+    FeatureGeneratorStage,
+    FeatureGeneratorUDF,
+)
+from bionemo_ir.experimental.workflows.tasks.folding.stages.tokenizer_stage import TokenizerUDF
+from bionemo_ir.models.boltz1.components.feature_factory import pre_init as boltz1_init
+from bionemo_ir.models.boltz2.components.feature_factory import pre_init as boltz2_init
+from bionemo_ir.models.boltz2.components.structure import _build_smiles_mol
+from bionemo_ir.models.openfold2.components.feature_factory import pre_init as of2_init
+from bionemo_ir.models.openfold3.components.feature_factory import pre_init as of3_init
+from bionemo_ir.models.protenix.components.feature_factory import pre_init as protenix_init
 
 FACTORIES = [of2_init, of3_init, boltz1_init, boltz2_init, protenix_init]
 
@@ -229,3 +242,18 @@ def test_smiles_rng_isolation(pre_init: Callable) -> None:
     np.testing.assert_array_equal(first, again)
     assert not np.allclose(first, other)
     assert random.getstate() == state
+
+
+def test_a_request_without_a_seed_draws_one_and_keeps_it() -> None:
+    row: dict[str, Any] = {}
+    seed = ensure_seed(row)
+    assert row["random_seed"] == seed and ensure_seed(row) == seed, "drawn once, then read back"
+    assert ensure_seed({"random_seed": 3}) == 3
+
+    drawn = _initialize_request_rng({})
+    assert drawn["random_seed"] == drawn["sampling_seed"] and 0 <= drawn["random_seed"] < 2**31
+    assert _initialize_request_rng({})["random_seed"] != drawn["random_seed"], "no default of zero"
+    assert _initialize_request_rng({"random_seed": 3})["sampling_seed"] == 3
+    for bad in (True, 3.5):
+        with pytest.raises(ValueError, match="seed must be an integer"):
+            ensure_seed({"random_seed": bad})

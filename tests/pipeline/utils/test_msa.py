@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.pipeline.utils.msa import (
+from bionemo_ir.data.features.msa import (
     a3m_columns,
     code_points,
     map_code_points,

@@ -16,45 +16,45 @@
 
 import pytest
 
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec
 from bionemo_ir.models.openfold3.config import OpenFold3Config
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig
 from bionemo_ir.registry import ModelRegistry
 
 
 def test_opt_out_preserves_engine_kwargs() -> None:
-    config = EngineProcessorConfig(model_source="openfold3", executor_backend=None, compact_confidence=False)
-    assert config.compact_confidence is False
-    assert config.get_model_pretrained_config().auxiliary_heads_config.compact_output is False
-    assert "config" not in config.folding_engine_kwargs()
+    spec = FoldingEngineSpec(model_source="openfold3", compact_confidence=False)
+    assert spec.compact_confidence is False
+    assert spec.get_model_pretrained_config().auxiliary_heads_config.compact_output is False
+    assert "config" not in spec.folding_engine_kwargs()
 
 
 def test_opt_in_enables_compact_output_on_a_copy_for_the_engine() -> None:
     user_config = OpenFold3Config()
-    config = EngineProcessorConfig(
+    spec = FoldingEngineSpec(
         model_source="openfold3",
-        executor_backend=None,
         compact_confidence=True,
         engine_kwargs={"config": user_config, "profile_inference": True},
     )
-    engine_kwargs = config.folding_engine_kwargs()
+    engine_kwargs = spec.folding_engine_kwargs()
     assert engine_kwargs["profile_inference"] is True
     assert engine_kwargs["config"].auxiliary_heads_config.compact_output is True
     assert engine_kwargs["config"] is not user_config
     assert user_config.auxiliary_heads_config.compact_output is False
-    assert config.get_model_pretrained_config().auxiliary_heads_config.compact_output is True
+    assert spec.get_model_pretrained_config().auxiliary_heads_config.compact_output is True
 
 
 def test_opt_in_works_from_the_pretrained_config() -> None:
-    config = EngineProcessorConfig(model_source="openfold3", executor_backend=None, compact_confidence=True)
-    assert config.folding_engine_kwargs()["config"].auxiliary_heads_config.compact_output is True
+    spec = FoldingEngineSpec(model_source="openfold3", compact_confidence=True)
+    assert spec.folding_engine_kwargs()["config"].auxiliary_heads_config.compact_output is True
 
 
 @pytest.mark.parametrize("model_source", ModelRegistry.get_models())
 def test_default_supports_every_model(model_source: str) -> None:
     factory = ModelRegistry.get_factory(model_source)
     original = factory.get_model_class().get_pretrained_config(model_source)
-    config = EngineProcessorConfig(model_source=model_source, engine_kwargs={"config": original})
-    actual = config.folding_engine_kwargs()["config"]
+    spec = FoldingEngineSpec(model_source=model_source, engine_kwargs={"config": original})
+    actual = spec.folding_engine_kwargs()["config"]
     assert actual is not original
     expected_head = original
     actual_head = actual
@@ -63,34 +63,30 @@ def test_default_supports_every_model(model_source: str) -> None:
         actual_head = getattr(actual_head, name)
     assert expected_head.compact_output is False
     assert actual_head.compact_output is True
-    assert config.engine_kwargs["config"] is original
+    assert spec.engine_kwargs["config"] is original
 
 
 def test_batched_of3_preserves_raw_config() -> None:
     original = OpenFold3Config()
     original.auxiliary_heads_config.memory_efficient_mode = False
-    config = EngineProcessorConfig(model_source="openfold3", engine_kwargs={"config": original})
-    assert config.folding_engine_kwargs()["config"] is original
+    spec = FoldingEngineSpec(model_source="openfold3", engine_kwargs={"config": original})
+    assert spec.folding_engine_kwargs()["config"] is original
     assert original.auxiliary_heads_config.compact_output is False
 
 
-def test_protenix_merges_release_runtime_defaults():
-    from bionemo_ir.pipeline.processor.engine_proc import _resolve_runtime_args
+def test_protenix_merges_release_runtime_defaults() -> None:
+    spec = FoldingEngineSpec(model_source="protenix-v2", runtime_args={"diffusion_samples": 2})
+    resolved = spec.resolve_runtime_args()
+    from bionemo_ir.models.protenix.components.postprocessor import INPUT_FEATURES
 
-    config = EngineProcessorConfig(
-        model_source="protenix-v2", executor_backend=None, runtime_args={"diffusion_samples": 2}
-    )
-    _resolve_runtime_args(config)
-    from bionemo_ir.pipeline.models.protenix.postprocessor import INPUT_FEATURES
-
-    assert config.runtime_args == {
+    assert resolved == {
         "recycling_steps": 9,
         "num_sampling_steps": 200,
         "diffusion_samples": 2,
         "consume_input_features": True,
         "keep_input_features": INPUT_FEATURES,
     }
-    assert config.folding_engine_kwargs()["config"].compact_output is True
+    assert spec.folding_engine_kwargs()["config"].compact_output is True
 
 
 @pytest.mark.parametrize(
@@ -103,23 +99,22 @@ def test_protenix_merges_release_runtime_defaults():
 def test_protenix_rejects_runtime_options_before_loading_metadata(
     monkeypatch: pytest.MonkeyPatch, runtime_args: dict, message: str
 ) -> None:
-    from bionemo_ir.pipeline.processor import engine_proc
-
-    def unexpected_metadata_load(config: EngineProcessorConfig) -> None:
+    def unexpected_metadata_load(self: FoldingEngineSpec) -> None:
         pytest.fail("Runtime validation must precede metadata loading")
 
-    monkeypatch.setattr(engine_proc, "_resolve_metadata", unexpected_metadata_load)
-    config = EngineProcessorConfig(model_source="protenix-v2", executor_backend=None, runtime_args=runtime_args)
+    monkeypatch.setattr(FoldingEngineSpec, "resolve_metadata", unexpected_metadata_load)
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(model_source="protenix-v2", runtime_args=runtime_args),
+        execution=ExecutionSpec(backend="inline"),
+    )
     with pytest.raises(ValueError, match=message):
-        engine_proc.build_processor(config)
+        build_workflow(config)
 
 
 @pytest.mark.parametrize("model_source", ModelRegistry.get_models())
 def test_runtime_resolution_preserves_caller_arguments(model_source: str) -> None:
-    from bionemo_ir.pipeline.processor.engine_proc import _resolve_runtime_args
-
     supplied = {"diffusion_samples": 2, "compact_output": False}
-    config = EngineProcessorConfig(model_source=model_source, runtime_args=supplied, compact_confidence=False)
-    _resolve_runtime_args(config)
-    assert config.runtime_args == {**ModelRegistry.get_factory(model_source).get_default_runtime_args(), **supplied}
+    spec = FoldingEngineSpec(model_source=model_source, runtime_args=supplied, compact_confidence=False)
+    resolved = spec.resolve_runtime_args()
+    assert resolved == {**ModelRegistry.get_factory(model_source).get_default_runtime_args(), **supplied}
     assert supplied == {"diffusion_samples": 2, "compact_output": False}

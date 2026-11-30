@@ -24,7 +24,7 @@ from bionemo_ir._torch.utils import dict_multimap, dist_one_hot, recursive_calli
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.dsl_kernels.triton.distance_embedding import project_distance_bins
 from bionemo_ir.dsl_kernels.triton.fused_relpos_embed import fused_relpos_embed
-from bionemo_ir.pipeline.models.openfold2 import const as rc
+from bionemo_ir.models.openfold2 import const as rc
 
 from .template import TemplatePairStack, TemplatePointwiseAttention
 from .utils import all_atom_multimer, geometry

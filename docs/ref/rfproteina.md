@@ -327,7 +327,11 @@ kernel differences can still change trajectories.
 
 - [RFProteína numerical engine](../advanced/design-with-rfproteina.md) —
   API, tensor contracts, and a runnable numerical example.
+- [Workflows (design task)](workflows.md#design) — experimental `DesignAdapter`,
+  `DesignEngine`, annotated mmCIF I/O, and
+  `examples/programs/design_samples.py`.
 - [Sampling architecture](sampling.md) — the shared rollout runtime the
   flow-matching integrator plugs into.
-- [Custom structure oracles](oracles.md) — the provider contract used for
-  search rewards.
+- [Custom structure oracles](oracles.md) and
+  [metrics providers](workflows.md#metrics-providers) — the consolidated batch
+  provider contracts used for search rewards and custom design metrics.

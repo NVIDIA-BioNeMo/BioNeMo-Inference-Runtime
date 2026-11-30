@@ -24,19 +24,19 @@ import pytest
 import torch
 
 from bionemo_ir.configs.base import DeviceConfig
-from bionemo_ir.pipeline import engine as engine_module
-from bionemo_ir.pipeline.engine import FoldingEngine
-from bionemo_ir.pipeline.models.openfold3.feature_collators import OpenFold3FinalFeatureCollator
-from bionemo_ir.pipeline.models.openfold3.feature_generators import TemplateFeatureGenerator as OpenFold3Templates
-from bionemo_ir.pipeline.models.protenix.feature_collators import ProtenixFeatureCollator
-from bionemo_ir.pipeline.models.protenix.templates import TemplateFeatureGenerator as ProtenixTemplates
-from bionemo_ir.pipeline.models.protenix.templates import template_geometry
-from bionemo_ir.pipeline.utils._template_transfer import (
+from bionemo_ir.data.features.template_transfer import (
     TEMPLATE_TRANSFER_COLUMN,
     attach_template_slots,
     record_template_slots,
     transfer_template_tensor,
 )
+from bionemo_ir.experimental.workflows.tasks.folding import engine as engine_module
+from bionemo_ir.experimental.workflows.tasks.folding.engine import FoldingEngine
+from bionemo_ir.models.openfold3.components.feature_collators import OpenFold3FinalFeatureCollator
+from bionemo_ir.models.openfold3.components.feature_generators import TemplateFeatureGenerator as OpenFold3Templates
+from bionemo_ir.models.protenix.components.feature_collators import ProtenixFeatureCollator
+from bionemo_ir.models.protenix.components.templates import TemplateFeatureGenerator as ProtenixTemplates
+from bionemo_ir.models.protenix.components.templates import template_geometry
 
 
 def _assert_bytes_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
@@ -233,8 +233,8 @@ _TEMPLATE_FIXTURES = Path(__file__).resolve().parents[2] / "examples" / "data" /
 def _openfold3_template_output(target: str) -> tuple[dict[str, object], dict[str, object]]:
     """OpenFold3 template features and their collated output for a template fixture, without its MSA."""
     from bionemo_ir.data.schemas.basic import InputParsed, PolymerParsed, PolymerType, TemplateParsed
-    from bionemo_ir.pipeline.models.openfold3.feature_context import OpenFold3ContextGenerator
-    from bionemo_ir.pipeline.models.openfold3.feature_generators import StructureFeatureGenerator
+    from bionemo_ir.models.openfold3.components.feature_context import OpenFold3ContextGenerator
+    from bionemo_ir.models.openfold3.components.feature_generators import StructureFeatureGenerator
 
     doc = json.loads((_TEMPLATE_FIXTURES / f"{target}.json").read_text())[0]
     polymers = []

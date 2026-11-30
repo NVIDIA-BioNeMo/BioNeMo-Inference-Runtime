@@ -24,7 +24,7 @@ from bionemo_ir.configs import (
 )
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.models.boltz2.config import MSAModuleConfig, diffusion_graph_config
-from bionemo_ir.pipeline.models.boltz2.const import num_tokens
+from bionemo_ir.models.boltz2.const import num_tokens
 
 
 class _Default:

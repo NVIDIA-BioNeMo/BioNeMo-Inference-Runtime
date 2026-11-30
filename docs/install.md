@@ -322,12 +322,12 @@ repair is required.
 ## Next Steps
 
 - Run your first Boltz-2 prediction in the [Quickstart][quickstart].
-- Use the [`build_processor` API][build-processor] to run a supported
+- Use the [`build_workflow` API][build-workflow] to run a supported
   structure-prediction pipeline.
 - Review the [model and GPU support matrix][model-gpu-support].
 - Follow the [development workflow][development] to build, test, or contribute
   to BioIR.
 
-[build-processor]: ref/api.md#build_processor
+[build-workflow]: ref/api.md#build_workflow
 [model-gpu-support]: ref/support-matrix.md
 [development]: dev.md

@@ -31,9 +31,9 @@ import torch
 
 import tests
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
+from bionemo_ir.experimental.workflows import ProgramStageError, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding.stages.engine_stage import FoldingPredictionError
 from bionemo_ir.hubs.integrity import HF_REVISIONS
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.engine_stage import FoldingPredictionError
 from tests.common.test_utils.basic import path_for_package_in_repo
 from tests.common.test_utils.seeding import seed_everything
 
@@ -159,7 +159,7 @@ def _load_request(sample_id: str) -> InputRequest:
 
 
 # ===========================================================================
-# Pipeline construction + execution (serial backend, via build_processor)
+# Pipeline construction + execution (inline serial backend, via build_workflow)
 # ===========================================================================
 def _default_model_config(model_source: str):
     """Pretrained model config with any checkpoint-compatibility overrides.
@@ -211,18 +211,17 @@ def _default_model_config(model_source: str):
 
 
 def _run_pipeline(
-    config: EngineProcessorConfig, requests: list[InputRequest], sample_ids: tuple[str, ...], output_dir: Path
+    config: WorkflowConfig, requests: list[InputRequest], sample_ids: tuple[str, ...], output_dir: Path
 ) -> tuple[dict[str, Path], object]:
     """Run the serial pipeline over ``requests`` and return written CIF paths.
 
-    ``config`` is a fully-built ``EngineProcessorConfig`` (the per-suite
-    ``_build_processor_config`` helpers build these). Returns
-    ``(paths_by_id, processor)``; the processor is returned so the caller can
-    introspect the in-process model (serial backend) to confirm the graph
-    engaged. ``should_continue_on_error`` defaults to False, so any per-request
-    failure raises rather than silently producing an empty output.
+    ``config`` is a fully-built ``WorkflowConfig`` (the per-suite config
+    helpers build these). Returns ``(paths_by_id, processor)``; the processor is
+    returned so the caller can introspect the in-process model (serial backend)
+    to confirm the graph engaged. ``should_continue_on_error`` defaults to False,
+    so any per-request failure raises rather than silently producing an empty output.
     """
-    processor = build_processor(config)
+    processor = build_workflow(config).as_processor()
 
     records = [
         {
@@ -240,12 +239,11 @@ def _run_pipeline(
     seed_everything(SEED)
     try:
         processor(records)
-    except FoldingPredictionError as exc:
-        # The engine wraps the real per-request error in a batch-level
-        # FoldingPredictionError; surface the underlying model/postprocess
-        # exception (with its own traceback) so failures are diagnosable, and
-        # so a weights/metadata availability error still reaches the caller's
-        # skip handler.
+    except (ProgramStageError, FoldingPredictionError) as exc:
+        # The stage wraps the real per-request error; surface the underlying
+        # model/postprocess exception (with its own traceback) so failures are
+        # diagnosable, and so a weights/metadata availability error still reaches
+        # the caller's skip handler.
         raise (exc.__cause__ or exc) from None
 
     paths: dict[str, Path] = {}

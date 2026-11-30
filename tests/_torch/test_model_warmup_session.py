@@ -26,8 +26,8 @@ from torch import nn
 
 from bionemo_ir.dsl_kernels import triton_cache
 from bionemo_ir.dsl_kernels.triton_cache import CachedKernel, TritonKernelCache
+from bionemo_ir.experimental.workflows.tasks.folding.engine import FoldingEngine
 from bionemo_ir.models.optimize_module_setter import OptimizedModuleSetterMixin
-from bionemo_ir.pipeline.engine import FoldingEngine
 
 _ECHO_WORKER = "import sys\nfor line in sys.stdin: print('ok', flush=True)\n"
 

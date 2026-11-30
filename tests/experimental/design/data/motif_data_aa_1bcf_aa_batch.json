@@ -1,0 +1,323 @@
+{
+ "atom37_mask": {
+  "__tensor__": "/atom37_mask",
+  "dtype": "bool"
+ },
+ "bond_mask": {
+  "__tensor__": "/bond_mask",
+  "dtype": "bool"
+ },
+ "bond_order": {
+  "__tensor__": "/bond_order",
+  "dtype": "int16"
+ },
+ "canonical_polymer_ordering": {
+  "__tensor__": "/canonical_polymer_ordering",
+  "dtype": "int8"
+ },
+ "centroid_of_atoms_without_coordinate_conditioning": {
+  "__tensor__": "/centroid_of_atoms_without_coordinate_conditioning",
+  "dtype": "float32"
+ },
+ "chain_iid": {
+  "__tensor__": "/chain_iid",
+  "dtype": "int16"
+ },
+ "charge": {
+  "__tensor__": "/charge",
+  "dtype": "int16"
+ },
+ "chiral_frame_atoms": {
+  "__tensor__": "/chiral_frame_atoms",
+  "dtype": "int64"
+ },
+ "chiral_slot_owner": {
+  "__tensor__": "/chiral_slot_owner",
+  "dtype": "int64"
+ },
+ "chirality": {
+  "__tensor__": "/chirality",
+  "dtype": "float32"
+ },
+ "condition_ChainCentroid_1_chain": {
+  "__tensor__": "/condition_ChainCentroid_1_chain",
+  "dtype": "float32"
+ },
+ "condition_CoordinateGroup_1_atom": {
+  "__tensor__": "/condition_CoordinateGroup_1_atom",
+  "dtype": "int16"
+ },
+ "condition_InternalCoordinate_1_atom": {
+  "__tensor__": "/condition_InternalCoordinate_1_atom",
+  "dtype": "float32"
+ },
+ "condition_cath-label_1_residue": {
+  "__tensor__": "/condition_cath-label_1_residue",
+  "dtype": "int32"
+ },
+ "condition_coordinate_1_atom": {
+  "__tensor__": "/condition_coordinate_1_atom",
+  "dtype": "float32"
+ },
+ "condition_hbond_1_atom": {
+  "__tensor__": "/condition_hbond_1_atom",
+  "dtype": "int16"
+ },
+ "condition_hotspot_1_atom": {
+  "__tensor__": "/condition_hotspot_1_atom",
+  "dtype": "bool"
+ },
+ "condition_hydrophobic_1_atom": {
+  "__tensor__": "/condition_hydrophobic_1_atom",
+  "dtype": "bool"
+ },
+ "condition_index-group_1_token": {
+  "__tensor__": "/condition_index-group_1_token",
+  "dtype": "int16"
+ },
+ "condition_index_1_residue": {
+  "__tensor__": "/condition_index_1_residue",
+  "dtype": "bool"
+ },
+ "condition_metal-coord_1_atom": {
+  "__tensor__": "/condition_metal-coord_1_atom",
+  "dtype": "int16"
+ },
+ "condition_pication_1_atom": {
+  "__tensor__": "/condition_pication_1_atom",
+  "dtype": "int16"
+ },
+ "condition_pistack_1_atom": {
+  "__tensor__": "/condition_pistack_1_atom",
+  "dtype": "bool"
+ },
+ "condition_rasa-binned_1_atom": {
+  "__tensor__": "/condition_rasa-binned_1_atom",
+  "dtype": "int16"
+ },
+ "condition_saltbridge_1_atom": {
+  "__tensor__": "/condition_saltbridge_1_atom",
+  "dtype": "int16"
+ },
+ "condition_secondary-structure_1_residue": {
+  "__tensor__": "/condition_secondary-structure_1_residue",
+  "dtype": "int16"
+ },
+ "condition_sequence-probability-ALA_1_residue": {
+  "__tensor__": "/condition_sequence-probability-ALA_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-ARG_1_residue": {
+  "__tensor__": "/condition_sequence-probability-ARG_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-ASN_1_residue": {
+  "__tensor__": "/condition_sequence-probability-ASN_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-ASP_1_residue": {
+  "__tensor__": "/condition_sequence-probability-ASP_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-A_1_residue": {
+  "__tensor__": "/condition_sequence-probability-A_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-CYS_1_residue": {
+  "__tensor__": "/condition_sequence-probability-CYS_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-C_1_residue": {
+  "__tensor__": "/condition_sequence-probability-C_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-DA_1_residue": {
+  "__tensor__": "/condition_sequence-probability-DA_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-DC_1_residue": {
+  "__tensor__": "/condition_sequence-probability-DC_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-DG_1_residue": {
+  "__tensor__": "/condition_sequence-probability-DG_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-DT_1_residue": {
+  "__tensor__": "/condition_sequence-probability-DT_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-GLN_1_residue": {
+  "__tensor__": "/condition_sequence-probability-GLN_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-GLU_1_residue": {
+  "__tensor__": "/condition_sequence-probability-GLU_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-GLY_1_residue": {
+  "__tensor__": "/condition_sequence-probability-GLY_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-G_1_residue": {
+  "__tensor__": "/condition_sequence-probability-G_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-HIS_1_residue": {
+  "__tensor__": "/condition_sequence-probability-HIS_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-ILE_1_residue": {
+  "__tensor__": "/condition_sequence-probability-ILE_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-LEU_1_residue": {
+  "__tensor__": "/condition_sequence-probability-LEU_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-LYS_1_residue": {
+  "__tensor__": "/condition_sequence-probability-LYS_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-MET_1_residue": {
+  "__tensor__": "/condition_sequence-probability-MET_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-PHE_1_residue": {
+  "__tensor__": "/condition_sequence-probability-PHE_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-PRO_1_residue": {
+  "__tensor__": "/condition_sequence-probability-PRO_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-SER_1_residue": {
+  "__tensor__": "/condition_sequence-probability-SER_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-THR_1_residue": {
+  "__tensor__": "/condition_sequence-probability-THR_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-TRP_1_residue": {
+  "__tensor__": "/condition_sequence-probability-TRP_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-TYR_1_residue": {
+  "__tensor__": "/condition_sequence-probability-TYR_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-U_1_residue": {
+  "__tensor__": "/condition_sequence-probability-U_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence-probability-VAL_1_residue": {
+  "__tensor__": "/condition_sequence-probability-VAL_1_residue",
+  "dtype": "float32"
+ },
+ "condition_sequence_1_residue": {
+  "__tensor__": "/condition_sequence_1_residue",
+  "dtype": "int64"
+ },
+ "coord_cond_mask": {
+  "__tensor__": "/coord_cond_mask",
+  "dtype": "bool"
+ },
+ "coords": {
+  "__tensor__": "/coords",
+  "dtype": "float32"
+ },
+ "dataset_name": [
+  "unknown"
+ ],
+ "element": {
+  "__tensor__": "/element",
+  "dtype": "int16"
+ },
+ "example_id": [
+  "motif_data_aa_1bcf_aa"
+ ],
+ "ground_truth_element": {
+  "__tensor__": "/ground_truth_element",
+  "dtype": "int16"
+ },
+ "incident_bond_type_counts": {
+  "__tensor__": "/incident_bond_type_counts",
+  "dtype": "int16"
+ },
+ "insertion_source_idx": {
+  "__tensor__": "/insertion_source_idx",
+  "dtype": "int32"
+ },
+ "is_aromatic": {
+  "__tensor__": "/is_aromatic",
+  "dtype": "bool"
+ },
+ "is_in_context_conditioning": {
+  "__tensor__": "/is_in_context_conditioning",
+  "dtype": "bool"
+ },
+ "is_resolved_mask": {
+  "__tensor__": "/is_resolved_mask",
+  "dtype": "bool"
+ },
+ "loss_weight": {
+  "__tensor__": "/loss_weight",
+  "dtype": "float32"
+ },
+ "molecule_entity_id": {
+  "__tensor__": "/molecule_entity_id",
+  "dtype": "int16"
+ },
+ "molecule_iid": {
+  "__tensor__": "/molecule_iid",
+  "dtype": "int16"
+ },
+ "na_ss_pair": {
+  "__tensor__": "/na_ss_pair",
+  "dtype": "int16"
+ },
+ "na_ss_pair_mask": {
+  "__tensor__": "/na_ss_pair_mask",
+  "dtype": "bool"
+ },
+ "na_ss_state": {
+  "__tensor__": "/na_ss_state",
+  "dtype": "int16"
+ },
+ "na_ss_state_mask": {
+  "__tensor__": "/na_ss_state_mask",
+  "dtype": "bool"
+ },
+ "padding_mask": {
+  "__tensor__": "/padding_mask",
+  "dtype": "bool"
+ },
+ "residue_type": {
+  "__tensor__": "/residue_type",
+  "dtype": "int64"
+ },
+ "supports_local_latent": {
+  "__tensor__": "/supports_local_latent",
+  "dtype": "bool"
+ },
+ "task": [
+  "motif_data_aa_1bcf_aa"
+ ],
+ "tetrahedral_vertices": {
+  "__tensor__": "/tetrahedral_vertices",
+  "dtype": "int64"
+ },
+ "tok_idx": {
+  "__tensor__": "/tok_idx",
+  "dtype": "int16"
+ },
+ "token_bond_path_length": {
+  "__tensor__": "/token_bond_path_length",
+  "dtype": "int16"
+ },
+ "token_type": {
+  "__tensor__": "/token_type",
+  "dtype": "int32"
+ }
+}

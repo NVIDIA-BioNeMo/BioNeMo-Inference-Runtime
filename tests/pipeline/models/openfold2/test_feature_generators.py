@@ -18,7 +18,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 
-from bionemo_ir.pipeline.models.openfold2.feature_generators import (
+from bionemo_ir.models.openfold2.components.feature_generators import (
     Atom37ToTorsionAngles,
     MakeAtom14Masks,
     MakeHhblitsProfile,

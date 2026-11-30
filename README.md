@@ -160,11 +160,11 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
 - [Design proteins with RFProteína](docs/advanced/design-with-rfproteina.md) —
   API and usage for the RFProteína numerical engine
 - [Port a data pipeline](docs/advanced/port-data-pipeline.md) — run a new model
-  family through `build_processor`
+  family through `build_workflow`
 - [Validate a ported pipeline](docs/advanced/validate-data-pipeline.md) —
   feature equivalence and end-to-end accuracy against upstream
 - [Developer guide](docs/dev.md) — build, test, stage weights, contribute
-- [API reference](docs/ref/api.md) — `build_processor`, model constructors,
+- [API reference](docs/ref/api.md) — `build_workflow`, model constructors,
   inputs/outputs
 - [Architecture](docs/ref/architecture.md) — five-stage pipeline and runtime
   design
@@ -185,8 +185,11 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
 - [Docker images](docs/ref/docker-images.md) — development and runtime images
 - [Coding guidelines](docs/coding.md) — style, naming, and tooling
 - [Changelog](CHANGELOG.md) — release notes for each final version
-- [Folding example](examples/folding/README.md) — runnable `build_processor`
+- [Folding example](examples/folding/README.md) — runnable `build_workflow`
   demo
+- [Programs example](examples/programs/README.md) — folding, design, and scoring
+  through the experimental `build_workflow` (`single_pass`, `partial`,
+  `best_of_n`, `beam_search`, `cascade`)
 
 ## Benchmarks
 

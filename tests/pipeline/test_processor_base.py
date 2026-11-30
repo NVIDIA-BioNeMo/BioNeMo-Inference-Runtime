@@ -18,7 +18,12 @@ from typing import Any
 
 import pytest
 
-from bionemo_ir.pipeline.processor.base import Processor, ProcessorConfig, SerialProcessor, _ProcessorBase
+from bionemo_ir.experimental.workflows.processor import (
+    Processor,
+    ProcessorConfig,
+    SerialProcessor,
+    _ProcessorBase,
+)
 
 _payload_executed = False
 
@@ -94,7 +99,7 @@ def test_processors_accept_flat_input() -> None:
 
 
 def test_live_serial_stage_is_created_once_and_used_for_requests() -> None:
-    from bionemo_ir.pipeline.stages.base import StatefulStage, StatefulStageUDF
+    from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
 
     class StageUDF(StatefulStageUDF):
         pack_output = False
@@ -111,3 +116,14 @@ def test_live_serial_stage_is_created_once_and_used_for_requests() -> None:
     assert processor([{"value": 2, "__record_id": "test"}])[0]["value"] == 9
     with pytest.raises(ValueError, match="Stage missing not found"):
         processor.get_stage_udf("missing")
+
+
+def test_processor_config_rejects_unknown_fields() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        ProcessorConfig(should_continue_on_eror=True)
+
+    cfg = ProcessorConfig()
+    with pytest.raises(ValidationError, match="Object has no attribute"):
+        cfg.should_continue_on_eror = True

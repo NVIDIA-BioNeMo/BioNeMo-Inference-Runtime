@@ -30,10 +30,10 @@ from bionemo_ir._torch.modules.protenix.confidence import ProtenixConfidenceHead
 from bionemo_ir._torch.modules.protenix.summary import ProtenixConfidenceSummary
 from bionemo_ir._torch.utils import ChunkPolicy
 from bionemo_ir.configs import PairformerConfig
+from bionemo_ir.data.features.atom import encode_atom_name_chars_one_hot
+from bionemo_ir.models.protenix.components.postprocessor import PostProcessor
 from bionemo_ir.models.protenix.config import ConfidenceHeadConfig, ConfidenceSummaryConfig
 from bionemo_ir.models.protenix.modeling import Protenix
-from bionemo_ir.pipeline.models.protenix.postprocessor import PostProcessor
-from bionemo_ir.pipeline.utils.atom import encode_atom_name_chars_one_hot
 from tests._torch.test_compact_confidence import initialize_heads
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

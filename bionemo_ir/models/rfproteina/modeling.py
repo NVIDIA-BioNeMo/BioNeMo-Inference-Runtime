@@ -13,11 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping, Sequence
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
+from safetensors.torch import load_file
 
 from bionemo_ir._torch.attention_backend import auto_select_pairwise_attention_backend
 from bionemo_ir._torch.attention_backend.interface import AttentionMetadata
@@ -39,6 +45,7 @@ from bionemo_ir._torch.modules.rfproteina.contracts import (
     RFProteinaSimulationOutput,
     RFProteinaState,
 )
+from bionemo_ir._torch.modules.rfproteina.flow_matcher import PRODUCT_SPACE_MODALITIES
 from bionemo_ir._torch.modules.rfproteina.groups import extract_groups
 from bionemo_ir._torch.modules.rfproteina.representation_builder import (
     ATOM37_SIZE,
@@ -57,6 +64,16 @@ from bionemo_ir._torch.sampling.flow_matching import FlowMatchingSchedule
 from bionemo_ir.configs import AcceleratedConfig, BackendType, BaseConfig
 from bionemo_ir.hubs import resolve_rfproteina_autoencoder_checkpoint, resolve_rfproteina_checkpoint
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as SupMat
+from bionemo_ir.models.rfproteina.components.restore import expand_batch_features, leading_batch_size
+from bionemo_ir.models.rfproteina.components.sampler import (
+    MODALITIES,
+    SamplerSpec,
+    Schedule,
+    build_schedule,
+    recycle_depths,
+    simulation_config_from_sampler,
+    start_times,
+)
 from bionemo_ir.models.rfproteina.config import (
     PRETRAINED_CONFIG_REGISTRY,
     RFProteinaConfig,
@@ -89,6 +106,98 @@ MODEL_NAME = "RFProteína"
 #: Tokens whose backbone the flow generates, ``[B, N]``. A token outside it only conditions: the trunk
 #: attends to it, but it holds zero state, takes no step and takes no part in centering.
 FLOW_BACKBONE_MASK = "flow_backbone_mask"
+_MASK_CLASS_INDEX = 0
+_UNIFIED_BASE_RESIDUE_TYPES = 33
+_DEFAULT_BUNDLE_ENV = "RFPROTEINA_BUNDLE"
+_BUNDLE_MODEL_TYPE = "rfd4_proteina"
+_BUNDLE_FORMAT_VERSION = 1
+
+
+def _resolve_target_device(device: torch.device | str | None) -> torch.device:
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu") if device is None else torch.device(device)
+
+
+def _resolve_bundle_directory(bundle_path: str | Path) -> Path:
+    directory = Path(bundle_path).expanduser()
+    if directory.is_dir():
+        return directory
+    if isinstance(bundle_path, Path) or str(bundle_path).startswith(("/", ".", "~")):
+        raise FileNotFoundError(f"RFProteína bundle directory does not exist: {bundle_path}")
+    from huggingface_hub import snapshot_download
+
+    downloaded = snapshot_download(
+        repo_id=str(bundle_path),
+        allow_patterns=["config.json", "model.safetensors"],
+        local_files_only=bool(os.getenv("HF_HUB_OFFLINE")),
+    )
+    return Path(downloaded)
+
+
+def bundle_path_length_cutoff(bundle_path: str | Path, default: int = 64) -> int:
+    """Return the bond-path cutoff a bundle was built with, reading its config and no weights.
+
+    The featurizer runs on CPU, before any weights load, and has to cut bond paths exactly where the bundle
+    did, so it reads the same value from the same place.
+
+    Args:
+        bundle_path: Bundle directory or Hugging Face repository.
+        default: Value for a bundle that states none.
+
+    Returns:
+        The cutoff, in bonds.
+    """
+    cfg_file = _resolve_bundle_directory(bundle_path) / "config.json"
+    if not cfg_file.is_file():
+        raise FileNotFoundError(f"{cfg_file} is missing: not an RFProteína bundle")
+    cutoffs = json.loads(cfg_file.read_text()).get("config", {}).get("path_length_search_cutoffs")
+    return int(cutoffs[0]) if cutoffs else default
+
+
+def _same_device(lhs: torch.device, rhs: torch.device) -> bool:
+    if lhs.type != rhs.type:
+        return False
+    return lhs.index is None or rhs.index is None or lhs.index == rhs.index
+
+
+def _device_generator(generator: torch.Generator | None, device: torch.device) -> torch.Generator | None:
+    if generator is None or _same_device(generator.device, device):
+        return generator
+    # A keyed plan may default to CPU; derive a deterministic generator on the model's device.
+    seed = int(torch.randint(0, 2**63 - 1, (), device=generator.device, generator=generator).item())
+    derived = torch.Generator(device=device)
+    derived.manual_seed(seed)
+    return derived
+
+
+_DECODE_BATCH_KEYS = frozenset(
+    {
+        "padding_mask",
+        "is_in_context_conditioning",
+        "supports_local_latent",
+        "coord_cond_mask",
+        "token_type",
+        "condition_sequence_1_residue",
+    }
+)
+
+
+def _compute_masks(features: Mapping[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    padding = features["padding_mask"].to(torch.bool)
+    in_ctx = features.get("is_in_context_conditioning")
+    if in_ctx is not None:
+        in_ctx = in_ctx.to(device=padding.device, dtype=torch.bool)
+        bb_mask = padding & ~in_ctx
+    else:
+        bb_mask = padding
+    supports_latent = features.get("supports_local_latent")
+    if supports_latent is not None:
+        emit = bb_mask & supports_latent.to(device=padding.device, dtype=torch.bool)
+    else:
+        emit = bb_mask
+    coord_cond = features.get("coord_cond_mask")
+    if coord_cond is not None:
+        coord_cond = coord_cond.to(device=padding.device, dtype=torch.bool)
+    return bb_mask, emit, coord_cond
 
 
 def _normalize_token_mask(name: str, value: torch.Tensor, padding_mask: torch.Tensor) -> torch.Tensor:
@@ -237,7 +346,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         lora_alpha: float | None = RELEASED_LORA_ALPHA,
         heads: torch.nn.Module | None = None,
         reference_config: Mapping | None = None,
-    ) -> "RFProteina":
+    ) -> RFProteina:
         """Build a model from weights a host already holds, inferring every width.
 
         An embedding application that has loaded and selected its own weights —
@@ -284,26 +393,80 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         if lora_alpha is not None:
             flow = merge_rfproteina_lora(flow, lora_alpha=lora_alpha)
         autoencoder = load_rfproteina_checkpoint_state(autoencoder_state)
-        reference = cls.get_pretrained_config()
+        target_device = None if device is None else torch.device(device)
         if attention_backend is not None:
-            reference.trunk.set_pairwise_attention_backend(attention_backend)
-            if reference.decoder.use_pair_bias:
-                reference.decoder.set_pairwise_attention_backend(attention_backend)
+            pair_backend = attention_backend
+        elif target_device is not None and target_device.type != "cuda":
+            pair_backend = "SDPA"
+        else:
+            pair_backend = auto_select_pairwise_attention_backend(torch.bfloat16)
+        config = cls._config_from_state_dicts(
+            flow,
+            autoencoder,
+            simulation_config=simulation_config,
+            pair_backend=pair_backend,
+            noise_align_chirality=noise_align_chirality,
+            noise_align_chirality_translate=noise_align_chirality_translate,
+            reference_config=reference_config,
+            include_encoder=True,
+        )
+        model = cls(config, heads=heads)
+        model.load_weights(flow, lora_alpha=None)
+        del flow
+        model.load_decoder_weights(autoencoder)
+        model.load_encoder_weights(autoencoder)
+        del autoencoder
+        model.eval()
+        return model if target_device is None else model.to(target_device)
+
+    @classmethod
+    def _config_from_state_dicts(
+        cls,
+        flow: Mapping[str, torch.Tensor],
+        autoencoder: Mapping[str, torch.Tensor],
+        *,
+        simulation_config: RFProteinaSimulationConfig,
+        pair_backend: str,
+        noise_align_chirality: bool | None,
+        noise_align_chirality_translate: bool | None,
+        reference_config: Mapping[str, Any] | None,
+        include_encoder: bool,
+    ) -> RFProteinaConfig:
+        reference = cls._default_mixed_precision_config(pair_backend=pair_backend)
         decoder = rfproteina_decoder_config_from_weights(
             autoencoder,
             dtype=reference.decoder.dtype,
             transformer_dtype=reference.decoder.transformer_dtype,
-            pairwise_attention_backend=reference.decoder.pairwise_attention_backend,
+            pairwise_attention_backend="SDPA",
         )
+        if decoder.use_pair_bias:
+            decoder.set_pairwise_attention_backend(pair_backend)
         trunk = rfproteina_trunk_config_from_weights(
             flow,
             latent_dim=decoder.latent_dim,
             dtype=reference.trunk.dtype,
-            pairwise_attention_backend=reference.trunk.pairwise_attention_backend,
+            pairwise_attention_backend=pair_backend,
         )
         if reference_config is not None:
-            noise_align_chirality = bool(reference_config.get("noise_align_chirality", False))
-            noise_align_chirality_translate = bool(reference_config.get("noise_align_chirality_translate", False))
+            align_chirality = bool(reference_config.get("noise_align_chirality", False))
+            align_translate = bool(reference_config.get("noise_align_chirality_translate", False))
+        else:
+            align_chirality = (
+                (decoder.num_residue_types > _UNIFIED_BASE_RESIDUE_TYPES)
+                if noise_align_chirality is None
+                else bool(noise_align_chirality)
+            )
+            align_translate = bool(noise_align_chirality_translate)
+        encoder = (
+            rfproteina_encoder_config_from_weights(
+                autoencoder,
+                dtype=decoder.dtype,
+                transformer_dtype=decoder.transformer_dtype,
+                pairwise_attention_backend=decoder.pairwise_attention_backend,
+            )
+            if include_encoder
+            else None
+        )
         config = RFProteinaConfig(
             dtype=trunk.dtype,
             trunk=trunk,
@@ -312,26 +475,16 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 latent_dim=trunk.latent_dim,
                 dtype=reference.representation.dtype,
                 pair_adaln_dtype=reference.representation.pair_adaln_dtype,
-                noise_align_chirality=noise_align_chirality,
-                noise_align_chirality_translate=noise_align_chirality_translate,
+                noise_align_chirality=align_chirality,
+                noise_align_chirality_translate=align_translate,
             ),
             decoder=decoder,
-            encoder=rfproteina_encoder_config_from_weights(
-                autoencoder,
-                dtype=decoder.dtype,
-                transformer_dtype=decoder.transformer_dtype,
-                pairwise_attention_backend=decoder.pairwise_attention_backend,
-            ),
+            encoder=encoder,
             simulation=simulation_config,
         )
         if reference_config is not None:
             validate_reference_config(reference_config, config.trunk, config.representation)
-        model = cls(config, heads=heads)
-        model.load_weights(flow)
-        model.load_decoder_weights(autoencoder)
-        model.load_encoder_weights(autoencoder)
-        model.eval()
-        return model if device is None else model.to(device)
+        return config
 
     def configure_graphs(
         self,
@@ -425,12 +578,11 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         region.policy = None
 
     @staticmethod
-    def get_pretrained_config(model_name: str = SupMat.RFProteina) -> RFProteinaConfig:
-        """Create the optimized default inference configuration.
-
-        The architecture is the latest released checkpoint's. Older ones need
-        :func:`~...convert.rfproteina_trunk_config_from_checkpoint`.
-        """
+    def _default_mixed_precision_config(
+        model_name: str = SupMat.RFProteina,
+        *,
+        pair_backend: str,
+    ) -> RFProteinaConfig:
         config_class = PRETRAINED_CONFIG_REGISTRY.get(model_name)
         if config_class is None:
             raise ValueError(f"RFProteína pretrained config not found for model name: {model_name}")
@@ -443,13 +595,22 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         config.representation.pair_adaln_dtype = "bfloat16"
         config.decoder.set_dtype(torch.float32)
         config.decoder.transformer_dtype = "bfloat16"
-        pair_backend = auto_select_pairwise_attention_backend(torch.bfloat16)
         config.trunk.set_pairwise_attention_backend(pair_backend)
         # CuTeDSL's pairwise kernel requires a pair bias. The unified AE has
         # no pair track, so its mask-only attention remains on SDPA.
         if config.decoder.use_pair_bias:
             config.decoder.set_pairwise_attention_backend(pair_backend)
         return config
+
+    @classmethod
+    def get_pretrained_config(cls, model_name: str = SupMat.RFProteina) -> RFProteinaConfig:
+        """Create the optimized default inference configuration.
+
+        The architecture is the latest released checkpoint's. Older ones need
+        :func:`~...convert.rfproteina_trunk_config_from_checkpoint`.
+        """
+        pair_backend = auto_select_pairwise_attention_backend(torch.bfloat16)
+        return cls._default_mixed_precision_config(model_name, pair_backend=pair_backend)
 
     def __init__(
         self,
@@ -459,9 +620,15 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         autoencoder_checkpoint_path: str | Path | None = None,
         lora_alpha: float | None = RELEASED_LORA_ALPHA,
         heads: torch.nn.Module | None = None,
+        *,
+        sampler: SamplerSpec | None = None,
+        path_length_cutoff: int | None = 64,
     ) -> None:
         super().__init__()
         self.model_name = MODEL_NAME
+        self._sampler: SamplerSpec | None = sampler
+        self._schedule: tuple[Schedule, tuple[int, ...]] | None = None
+        self.path_length_cutoff: int | None = path_length_cutoff
         self.config = config or self.get_pretrained_config()
         resolved_checkpoint = resolve_rfproteina_checkpoint(
             checkpoint_path if checkpoint_path is not None else self.config.checkpoint_path
@@ -514,7 +681,9 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 replace_with_fused_rmsnorm(module)
 
     def load_weights(
-        self, checkpoint_path: str | Path, lora_alpha: float | None = RELEASED_LORA_ALPHA
+        self,
+        checkpoint_path: str | Path | Mapping[str, torch.Tensor],
+        lora_alpha: float | None = RELEASED_LORA_ALPHA,
     ) -> RFProteinaConversionReport:
         """Load the released score network and representation-builder weights.
 
@@ -525,7 +694,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         of per-tensor size errors from the builder.
 
         Args:
-            checkpoint_path: Released score-network checkpoint.
+            checkpoint_path: Released score-network checkpoint path or in-memory state dict.
             lora_alpha: ``lora_alpha`` used to fold PEFT adapters the checkpoint
                 still carries, as the released vocab-147 flow checkpoint does.
                 The default is that release's value; a checkpoint without
@@ -547,7 +716,9 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         reject_unused_source(self.conversion_report, self.representation_conversion_report, component="score network")
         return self.conversion_report
 
-    def load_decoder_weights(self, checkpoint_path: str | Path) -> RFProteinaConversionReport:
+    def load_decoder_weights(
+        self, checkpoint_path: str | Path | Mapping[str, torch.Tensor]
+    ) -> RFProteinaConversionReport:
         """Load the released partial-autoencoder decoder weights."""
         self.decoder_conversion_report = load_rfproteina_decoder_checkpoint(
             self.decoder,
@@ -557,9 +728,12 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         reject_unused_source(self.decoder_conversion_report, component="decoder")
         return self.decoder_conversion_report
 
-    def load_encoder_weights(self, checkpoint_path: str | Path) -> RFProteinaConversionReport:
+    def load_encoder_weights(
+        self, checkpoint_path: str | Path | Mapping[str, torch.Tensor]
+    ) -> RFProteinaConversionReport:
         """Build when needed and strictly load the autoencoder encoder."""
-        self._autoencoder_checkpoint_path = checkpoint_path
+        if isinstance(checkpoint_path, str | Path):
+            self._autoencoder_checkpoint_path = checkpoint_path
         if self.encoder is None:
             encoder_config = rfproteina_encoder_config_from_checkpoint(
                 checkpoint_path,
@@ -983,3 +1157,446 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         if presence is not None:
             output["atom_presence_logits"] = presence
         return output
+
+    @property
+    def sampler(self) -> SamplerSpec:
+        """Sampler schedule and recycle preset used when running directly under workflows/programs."""
+        if self._sampler is None:
+            self._sampler = SamplerSpec()
+        return self._sampler
+
+    @sampler.setter
+    def sampler(self, value: SamplerSpec) -> None:
+        self._sampler = value
+        self._schedule = None
+
+    @property
+    def device(self) -> torch.device:
+        """Device holding this model's parameters."""
+        return next(self.parameters()).device
+
+    @classmethod
+    def from_bundle(
+        cls,
+        bundle_path: str | Path | None = None,
+        *,
+        sampler: SamplerSpec | None = None,
+        device: torch.device | str | None = None,
+        attention_backend: str | None = None,
+        lora_alpha: float | None = RELEASED_LORA_ALPHA,
+        cuda_graphs: bool = True,
+        max_graphs: int = 2,
+        max_tokens: int | None = None,
+        path_length_cutoff: int | None = None,
+    ) -> RFProteina:
+        """Construct an :class:`RFProteina` model from an exported bundle (``config.json`` + ``model.safetensors``)."""
+        resolved = bundle_path or os.getenv(_DEFAULT_BUNDLE_ENV)
+        if not resolved:
+            raise ValueError(f"bundle_path or {_DEFAULT_BUNDLE_ENV} must be set to load an RFProteína bundle")
+        directory = _resolve_bundle_directory(resolved)
+        cfg_file = directory / "config.json"
+        weights_file = directory / "model.safetensors"
+        if not cfg_file.is_file() or not weights_file.is_file():
+            raise FileNotFoundError(
+                f"{directory} is not an RFProteína bundle: expected config.json and model.safetensors"
+            )
+        payload = json.loads(cfg_file.read_text())
+        if payload.get("model_type") != _BUNDLE_MODEL_TYPE or payload.get("format_version") != _BUNDLE_FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported RFProteína bundle {payload.get('model_type')!r} v{payload.get('format_version')!r}"
+            )
+        bundle_cfg = payload["config"]
+        spec = sampler or SamplerSpec()
+        sim_cfg = simulation_config_from_sampler(spec, bundle_cfg.get("product_flowmatcher"))
+        raw = load_file(weights_file)
+        flow_state = {k: v for k, v in raw.items() if k.startswith("nn.")}
+        ae_state = {k.removeprefix("autoencoder."): v for k, v in raw.items() if k.startswith("autoencoder.")}
+        if not flow_state or not ae_state:
+            raise ValueError(f"{weights_file} must hold both 'nn.*' and 'autoencoder.*' tensors")
+
+        target_device = _resolve_target_device(device)
+        model = cls.from_reference_state_dicts(
+            flow_state,
+            ae_state,
+            simulation_config=sim_cfg,
+            device=target_device,
+            attention_backend=attention_backend,
+            lora_alpha=lora_alpha,
+            reference_config=bundle_cfg.get("nn"),
+        )
+        cutoffs = bundle_cfg.get("path_length_search_cutoffs") or [64]
+        model.sampler = spec
+        model.path_length_cutoff = int(cutoffs[0]) if path_length_cutoff is None else path_length_cutoff
+        return model._finalize_inference(
+            target_device, cuda_graphs=cuda_graphs, max_graphs=max_graphs, max_tokens=max_tokens
+        )
+
+    def _finalize_inference(
+        self,
+        device: torch.device,
+        *,
+        cuda_graphs: bool,
+        max_graphs: int,
+        max_tokens: int | None,
+    ) -> RFProteina:
+        model = self.to(device)
+        model.eval()
+        if cuda_graphs and device.type == "cuda":
+            model.configure_graphs(capacity=max_graphs, verify_capture=False, max_tokens=max_tokens)
+        return model
+
+    @classmethod
+    def from_checkpoints(
+        cls,
+        checkpoint_path: str | Path | None = None,
+        autoencoder_checkpoint_path: str | Path | None = None,
+        *,
+        sampler: SamplerSpec | None = None,
+        device: torch.device | str | None = None,
+        attention_backend: str | None = None,
+        lora_alpha: float | None = RELEASED_LORA_ALPHA,
+        use_rslora: bool = False,
+        cuda_graphs: bool = True,
+        max_graphs: int = 2,
+        max_tokens: int | None = None,
+        path_length_cutoff: int | None = 64,
+        noise_align_chirality: bool | None = None,
+        noise_align_chirality_translate: bool | None = None,
+        reference_by_mode: Mapping[str, Mapping[str, Any]] | None = None,
+        reference_config: Mapping[str, Any] | None = None,
+    ) -> RFProteina:
+        """Construct an :class:`RFProteina` model from native LDM and autoencoder checkpoints.
+
+        Derives trunk, representation, and decoder architectures from the checkpoint tensors,
+        folding PEFT LoRA adapters when ``lora_alpha`` is set. The autoencoder encoder stays
+        unloaded until :meth:`encode` is called.
+
+        Args:
+            checkpoint_path: Path to the released score-network checkpoint, or ``None`` to use
+                the configured default path.
+            autoencoder_checkpoint_path: Path to the released autoencoder checkpoint, or ``None``
+                to use the configured default path.
+            sampler: Sampler schedule and step configuration; defaults to :class:`SamplerSpec`.
+            device: Target device for the model.
+            attention_backend: Optional pairwise attention backend override.
+            lora_alpha: Adapter scaling factor used to merge PEFT LoRA tensors. ``None`` refuses
+                unmerged adapters.
+            use_rslora: Whether the PEFT LoRA adapter uses rank-stabilised scaling.
+            cuda_graphs: Whether to capture CUDA graphs when ``device`` is CUDA.
+            max_graphs: Maximum number of captured graph buckets.
+            max_tokens: Longest sequence length eligible for CUDA graph capture.
+            path_length_cutoff: Maximum bond-path distance kept in static features.
+            noise_align_chirality: Whether chirality vectors rotate onto the noisy frame. Defaults
+                to ``True`` for vocab-147 checkpoints and ``False`` otherwise when ``reference_config``
+                is not supplied.
+            noise_align_chirality_translate: Whether chirality vectors also translate to the noisy
+                frame. Defaults to ``False`` when ``reference_config`` is not supplied.
+            reference_by_mode: Optional per-modality reference-distribution settings (keys
+                ``"bb_ca"`` and ``"local_latents"``) passed to :func:`simulation_config_from_sampler`.
+            reference_config: Optional training network settings (e.g. ``cfg_exp["nn"]``) used to
+                check feature semantics and determine chirality alignment; cannot be combined with
+                explicit ``noise_align_chirality`` or ``noise_align_chirality_translate``.
+        """
+        if reference_config is not None and (
+            noise_align_chirality is not None or noise_align_chirality_translate is not None
+        ):
+            raise ValueError("pass either reference_config or explicit noise_align_chirality* overrides, not both")
+        resolved_checkpoint = resolve_rfproteina_checkpoint(checkpoint_path)
+        resolved_autoencoder = resolve_rfproteina_autoencoder_checkpoint(autoencoder_checkpoint_path)
+        if resolved_checkpoint is None:
+            raise ValueError("RFProteína checkpoint path is required")
+        if resolved_autoencoder is None:
+            raise ValueError("RFProteína autoencoder checkpoint path is required")
+
+        flow = load_rfproteina_checkpoint_state(resolved_checkpoint)
+        if lora_alpha is not None:
+            flow = merge_rfproteina_lora(flow, lora_alpha=lora_alpha, use_rslora=use_rslora)
+        autoencoder = load_rfproteina_checkpoint_state(resolved_autoencoder)
+
+        target_device = _resolve_target_device(device)
+        if attention_backend is not None:
+            pair_backend = attention_backend
+        elif target_device.type == "cuda":
+            pair_backend = auto_select_pairwise_attention_backend(torch.bfloat16)
+        else:
+            pair_backend = "SDPA"
+
+        spec = sampler or SamplerSpec()
+        cfg = cls._config_from_state_dicts(
+            flow,
+            autoencoder,
+            simulation_config=simulation_config_from_sampler(spec, reference_by_mode),
+            pair_backend=pair_backend,
+            noise_align_chirality=noise_align_chirality,
+            noise_align_chirality_translate=noise_align_chirality_translate,
+            reference_config=reference_config,
+            include_encoder=False,
+        )
+        if not cfg.trunk.use_sequence_readout and spec.condition_decoder_on_sequence_prediction:
+            spec = spec.model_copy(update={"condition_decoder_on_sequence_prediction": False})
+
+        model = cls(
+            config=cfg,
+            include_load_weights=False,
+            autoencoder_checkpoint_path=resolved_autoencoder,
+            sampler=spec,
+            path_length_cutoff=path_length_cutoff,
+        )
+        model.load_weights(flow, lora_alpha=None)
+        del flow
+        model.load_decoder_weights(autoencoder)
+        del autoencoder
+        return model._finalize_inference(
+            target_device, cuda_graphs=cuda_graphs, max_graphs=max_graphs, max_tokens=max_tokens
+        )
+
+    @staticmethod
+    def _target_backbone(
+        features: Mapping[str, torch.Tensor],
+        rollout_mask: torch.Tensor,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Extract the masked target backbone ``[B, N, 3]`` in nm for inverse folding."""
+        coords_nm = features.get("coords_nm")
+        if coords_nm is None:
+            raise ValueError("inverse_folding requires input coordinates ('coords' or 'coords_nm') in batch")
+        backbone = coords_nm[:, :, 1].to(device=rollout_mask.device, dtype=dtype)
+        # Expanded batch-1 inputs share row 0; only scan every row when rows are distinct.
+        check_bb = backbone[:1] if backbone.stride(0) == 0 else backbone
+        check_mask = rollout_mask[:1] if rollout_mask.stride(0) == 0 else rollout_mask
+        if check_bb.shape[0] != check_mask.shape[0]:
+            check_bb, check_mask = backbone, rollout_mask
+        finite = torch.isfinite(check_bb).all(dim=-1)
+        if not bool((finite | ~check_mask).all()):
+            raise ValueError("inverse_folding requires finite backbone coordinates on every generated token")
+        return torch.where(rollout_mask.unsqueeze(-1), backbone, torch.zeros_like(backbone))
+
+    def _prepare_batch(
+        self,
+        batch: Mapping[str, Any],
+        *,
+        batch_size: int | None = None,
+        keys: Iterable[str] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        raw = batch["features"] if "features" in batch else batch
+        dev = self.device
+        selected = raw.items() if keys is None else ((key, raw[key]) for key in keys if key in raw)
+        features: dict[str, torch.Tensor] = {}
+        for key, value in selected:
+            if not torch.is_tensor(value):
+                continue
+            if value.ndim > 0 and value.shape[0] > 1 and value.stride(0) == 0:
+                features[key] = value[:1].to(dev).expand(value.shape)
+            else:
+                features[key] = value.to(dev)
+        if keys is None and "coords_nm" not in features and "coords" in features:
+            features["coords_nm"] = features["coords"] / 10.0
+        bb_mask, emit, _ = _compute_masks(features)
+        features.setdefault("can_be_encoded", emit)
+        features.setdefault("ae_attention_mask", features["padding_mask"].to(torch.bool))
+        features.setdefault("flow_backbone_mask", bb_mask)
+        if batch_size is not None:
+            features = expand_batch_features(features, batch_size)
+        # Fused CuTeDSL kernels require contiguous token masks; keep large >=3D pair/atom37 tensors zero-copy.
+        for key, value in features.items():
+            if value.ndim <= 2 and not value.is_contiguous():
+                features[key] = value.contiguous()
+        return features
+
+    def plan_steps(self) -> int:
+        """Return the denoising steps of a full workflow rollout."""
+        return self.sampler.nsteps
+
+    def schedule(self) -> tuple[Schedule, tuple[int, ...]]:
+        """Return ``(Schedule, recycle_depths)`` for the model's sampler specification.
+
+        A run integrates one schedule, so it is built on first use and kept until :attr:`sampler` is replaced.
+        """
+        if self._schedule is None:
+            spec = self.sampler
+            self._schedule = (build_schedule(spec), recycle_depths(spec, spec.nsteps))
+        return self._schedule
+
+    @torch.no_grad()
+    def encode_state(
+        self,
+        batch: Mapping[str, Any],
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Encode an input feature batch into a clean product-space state."""
+        features = self._prepare_batch(batch)
+        dev = self.device
+        dev_gen = _device_generator(generator, dev)
+        with torch.autocast(device_type=dev.type, enabled=False):
+            return dict(self.encode(features, generator=dev_gen).clean_state)
+
+    @torch.no_grad()
+    def sample_reference(
+        self,
+        batch: Mapping[str, Any],
+        generator: torch.Generator | None = None,
+        rows: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Sample an initial noisy product-space state, optionally across ``rows`` batched members."""
+        features = self._prepare_batch(batch, batch_size=rows)
+        bb_mask, emit, coord_cond = _compute_masks(features)
+        fm = self.simulator.flow_matcher
+        groups = extract_groups(features) if fm.group_keys else None
+        dev_gen = _device_generator(generator, self.device)
+        # sample_noise places the draw itself from the padding mask's device.
+        state = fm.sample_noise(
+            features["padding_mask"].to(torch.bool),
+            dtype=self.state_dtype,
+            generator=dev_gen,
+            coordinate_condition_mask=coord_cond,
+            groups=groups,
+            emit_masks={"bb_ca": bb_mask, "local_latents": emit},
+        )
+        if self.sampler.inverse_folding:
+            target_bb = self._target_backbone(features, bb_mask, self.state_dtype)
+            t0 = self.schedule()[0].times["bb_ca"][0].to(device=self.device, dtype=self.state_dtype)
+            state["bb_ca"] = fm.sample_noised_backbone(
+                target_bb,
+                t0.expand(bb_mask.shape[0]),
+                bb_mask,
+                generator=dev_gen,
+                coordinate_condition_mask=coord_cond,
+                groups=groups,
+            )
+        return state
+
+    @torch.no_grad()
+    def corrupt(
+        self,
+        batch: Mapping[str, Any],
+        clean: Mapping[str, torch.Tensor],
+        step: int,
+        schedule: tuple[Schedule, tuple[int, ...]] | None = None,
+        generator: torch.Generator | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Corrupt ``clean`` state to the time ``schedule`` holds at ``step``."""
+        sched, _ = schedule if schedule is not None else self.schedule()
+        batch_size = int(clean["bb_ca"].shape[0])
+        features = self._prepare_batch(batch, batch_size=batch_size)
+        bb_mask, emit, coord_cond = _compute_masks(features)
+        fm = self.simulator.flow_matcher
+        groups = extract_groups(features) if fm.group_keys else None
+        dev = self.device
+        dev_gen = _device_generator(generator, dev)
+        t_by_mode = start_times(sched, step)
+        clean_dev = {mode: clean[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
+        return fm.corrupt(
+            clean_dev,
+            t_by_mode,
+            features["padding_mask"].to(torch.bool),
+            dtype=self.state_dtype,
+            generator=dev_gen,
+            coordinate_condition_mask=coord_cond,
+            groups=groups,
+            emit_masks={"bb_ca": bb_mask, "local_latents": emit},
+        )
+
+    @torch.no_grad()
+    def advance(
+        self,
+        batch: Mapping[str, Any],
+        state: Mapping[str, torch.Tensor],
+        segment: tuple[int, int],
+        schedule: tuple[Schedule, tuple[int, ...]] | None = None,
+        generator: torch.Generator | None = None,
+        clean_prediction: Mapping[str, torch.Tensor] | None = None,
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None, Mapping[str, Any]]:
+        """Advance ``state`` over ``segment`` using :meth:`partial_simulation`."""
+        sched, depths = schedule if schedule is not None else self.schedule()
+        batch_size = int(state["bb_ca"].shape[0])
+        features = self._prepare_batch(batch, batch_size=batch_size)
+        start, end = segment
+        dev = self.device
+        state_dev = {mode: state[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
+        clean_dev = (
+            None
+            if clean_prediction is None
+            else {
+                mode: clean_prediction[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES
+            }
+        )
+        dev_gen = _device_generator(generator, dev)
+        ctx = None if dev_gen is None else SamplingContext(generator=dev_gen, seed=dev_gen.initial_seed())
+        carry = clean_dev is not None and self.config.simulation.self_condition
+        target_backbone = None
+        if self.sampler.inverse_folding:
+            target_backbone = self._target_backbone(features, features["flow_backbone_mask"], self.state_dtype)
+        with torch.autocast(device_type=dev.type, enabled=False):
+            output = self.partial_simulation(
+                features,
+                state_dev,
+                start_step=start,
+                end_step=end,
+                initial_clean=clean_dev if carry else None,
+                carry_self_condition=carry,
+                ts={mode: sched.times[mode].to(dev) for mode in MODALITIES},
+                gt={mode: sched.noise_rate[mode].to(dev) for mode in MODALITIES},
+                recycle_depths=depths,
+                context=ctx,
+                target_backbone=target_backbone,
+            )
+        extras = {
+            "sequence_logits": (
+                None if output.trunk_sequence_logits is None else output.trunk_sequence_logits.detach().cpu()
+            ),
+            "insertion_logits": None if output.insertion_logits is None else output.insertion_logits.detach().cpu(),
+        }
+        return output.state, output.clean_prediction, extras
+
+    @torch.no_grad()
+    def decode_batch(
+        self, raw_features: Mapping[str, Any], state: Mapping[str, torch.Tensor]
+    ) -> dict[str, torch.Tensor]:
+        """Run :meth:`decode` on a feature mapping and normalize outputs onto CPU."""
+        batch_size = int(state["bb_ca"].shape[0])
+        features = self._prepare_batch(raw_features, batch_size=batch_size, keys=_DECODE_BATCH_KEYS)
+        emit = features["can_be_encoded"]
+        dev = self.device
+        state_dev = {mode: state[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
+        cond_seq = features.get("condition_sequence_1_residue")
+        cond_mask = None if cond_seq is None else (cond_seq != _MASK_CLASS_INDEX)
+        with torch.autocast(device_type=dev.type, enabled=False):
+            decoded = self.decode(
+                state_dev,
+                features["padding_mask"],
+                token_type=features.get("token_type"),
+                can_be_encoded=emit,
+                conditional_residue_type=cond_seq,
+                conditional_residue_mask=cond_mask,
+            )
+        if "atom_presence_logits" not in decoded:
+            raise RuntimeError("RFProteina.decode() must emit atom_presence_logits for design decoding")
+        types = decoded["residue_type"]
+        if decoded["sequence_logits"].shape[-1] == 20:
+            types = torch.where(types >= 0, types + 1, types)
+        return {
+            "coors_nm": decoded["coords"].detach().cpu().float(),
+            "emit_mask": emit.detach().cpu().bool(),
+            "aatype_max": types.detach().cpu().long(),
+            "atom_presence_logits": decoded["atom_presence_logits"].detach().cpu(),
+        }
+
+    def split_rows(self, decoded: Mapping[str, Any], prepared: Any = None) -> list[dict[str, Any]]:
+        """Split a batched decoded payload into one owning payload dict per row."""
+        del prepared
+        if "_batched_rows" in decoded:
+            return [dict(row) for row in decoded["_batched_rows"]]
+        if "structure" in decoded:
+            return [dict(decoded)]
+        batch_size = leading_batch_size(decoded)
+        return [
+            {
+                key: (
+                    value[row : row + 1].clone()
+                    if torch.is_tensor(value) and value.ndim > 0 and value.shape[0] == batch_size
+                    else (value.clone() if torch.is_tensor(value) else value)
+                )
+                for key, value in decoded.items()
+            }
+            for row in range(batch_size)
+        ]

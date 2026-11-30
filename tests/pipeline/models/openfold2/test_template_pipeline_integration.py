@@ -29,9 +29,13 @@ import torch
 from biotite.structure.io import pdbx
 
 from bionemo_ir.data.schemas import InputRequest, Polymer, Template
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
-from bionemo_ir.pipeline.stages.parser_stage import ParserUDF
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
+    FeatureGeneratorStageConfig,
+    WriterStageConfig,
+)
+from bionemo_ir.experimental.workflows.tasks.folding.stages.parser_stage import ParserUDF
 from bionemo_ir.registry import get_model_class, get_tokenizer
 from tests.common.test_utils.checkpoints import checkpoint_available
 from tests.common.test_utils.seeding import seed_everything
@@ -169,14 +173,18 @@ def test_real_template_pipelines_monomer_and_multimer(tmp_path: Path):
         assert with_template_state[2][-2:] == (case["residue_count"], 37)
 
         output_dir = tmp_path / model_source
-        processor_config = EngineProcessorConfig(
-            model_source=model_source,
-            executor_backend=None,
-            engine_kwargs={"config": config},
-            feature_generator_stage=FeatureGeneratorStageConfig(init_context={"random_seed": SEED}),
-            writer_stage=WriterStageConfig(output_path=str(output_dir), format="cif"),
+        workflow_config = WorkflowConfig(
+            engine=FoldingEngineSpec(
+                model_source=model_source,
+                engine_kwargs={"config": config},
+            ),
+            stages=FoldingStagesSpec(
+                feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": SEED}),
+                writer=WriterStageConfig(output_path=str(output_dir), format="cif"),
+            ),
+            execution=ExecutionSpec(backend="inline"),
         )
-        processor = build_processor(processor_config)
+        processor = build_workflow(workflow_config).as_processor()
         records = [
             {
                 "record": request,

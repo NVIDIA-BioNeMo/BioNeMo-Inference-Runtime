@@ -22,10 +22,10 @@ from pathlib import Path
 import pytest
 from rdkit import Chem
 
-from bionemo_ir.pipeline.models.boltz1.feature_context import Boltz1ContextGenerator
-from bionemo_ir.pipeline.models.boltz2 import feature_context
-from bionemo_ir.pipeline.models.boltz2.const import bond_type_ids
-from bionemo_ir.pipeline.models.boltz2.feature_context import Boltz2ContextGenerator
+from bionemo_ir.models.boltz1.components.feature_context import Boltz1ContextGenerator
+from bionemo_ir.models.boltz2.components import feature_context
+from bionemo_ir.models.boltz2.components.feature_context import Boltz2ContextGenerator
+from bionemo_ir.models.boltz2.const import bond_type_ids
 
 _PARSED = {"polymers": [{"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "BNZ"}]}
 

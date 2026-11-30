@@ -22,7 +22,7 @@ from torch import nn
 
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, CONTACT_PROB, ChunkPolicy, chunk_apply
 from bionemo_ir._torch.utils.confidence import pair_expectations
-from bionemo_ir.pipeline.models.boltz2.const import chain_type_ids
+from bionemo_ir.models.boltz2.const import chain_type_ids
 
 
 @dataclass(frozen=True)

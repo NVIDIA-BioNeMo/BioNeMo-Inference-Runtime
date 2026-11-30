@@ -44,7 +44,7 @@ from bionemo_ir._torch.modules.openfold3.utils.confidence import (
     reduce_pae_logits,
     tm_per_bin,
 )
-from bionemo_ir.pipeline.models.openfold3.postprocessor import (
+from bionemo_ir.models.openfold3.components.postprocessor import (
     _compute_plddt,
     _frame_mask,
     _pae_logits,

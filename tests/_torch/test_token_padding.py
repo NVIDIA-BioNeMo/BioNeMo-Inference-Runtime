@@ -24,9 +24,9 @@ from bionemo_ir._torch.modules.protenix import ProtenixConfidenceHead
 from bionemo_ir.configs import PairformerConfig
 from bionemo_ir.models.boltz1.config import Boltz1Config
 from bionemo_ir.models.boltz2.config import Boltz2Config, MSAModuleConfig, TemplateV2ModuleConfig, TrunkConfig
+from bionemo_ir.models.boltz2.const import num_tokens
 from bionemo_ir.models.openfold3.config import AuxiliaryHeadsConfig
 from bionemo_ir.models.protenix.config import ConfidenceHeadConfig
-from bionemo_ir.pipeline.models.boltz2.const import num_tokens
 from tests._torch import run_post_load_weights
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the layers build their weights on CUDA")

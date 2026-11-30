@@ -25,6 +25,7 @@ from typing import Any
 from bionemo_ir.hubs.hf import hf_hub_download
 from bionemo_ir.hubs.integrity import HF_REVISIONS, verify_sha256
 from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix as SupMat
+from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +222,7 @@ HF_MODEL_METADATA: dict[str, list[MetadataFile]] = {
             prepare=_prepare_tar_archive,
         ),
     ],
-    SupMat.Boltz2Affinity: [
+    ScoreSupMat.Boltz2Affinity: [
         MetadataFile(
             metadata_key="ccd_path",
             repo_id="boltz-community/boltz-1",
@@ -243,6 +244,21 @@ HF_MODEL_METADATA: dict[str, list[MetadataFile]] = {
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+
+def register_metadata(name: str, files: list[MetadataFile]) -> None:
+    """Register the metadata files of ``name``, for a model that is not one of the shipped names.
+
+    :func:`load_metadata` then resolves them for ``name`` like it does for a shipped model. Registering the same
+    files again is a no-op.
+
+    Raises:
+        ValueError: ``name`` already holds different files.
+    """
+    existing = HF_MODEL_METADATA.get(name)
+    if existing is not None and existing != files:
+        raise ValueError(f"metadata files are already registered for {name!r}")
+    HF_MODEL_METADATA[name] = list(files)
 
 
 def load_metadata(

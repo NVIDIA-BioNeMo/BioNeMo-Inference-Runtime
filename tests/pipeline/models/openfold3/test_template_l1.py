@@ -73,8 +73,8 @@ def _build_template_features(target: str) -> dict[str, torch.Tensor]:
 
     from bionemo_ir.data.parsers import parse_a3m_content
     from bionemo_ir.data.schemas.basic import InputParsed, PolymerParsed, PolymerType, TemplateParsed
-    from bionemo_ir.pipeline.models.openfold3.feature_context import OpenFold3ContextGenerator
-    from bionemo_ir.pipeline.models.openfold3.feature_generators import (
+    from bionemo_ir.models.openfold3.components.feature_context import OpenFold3ContextGenerator
+    from bionemo_ir.models.openfold3.components.feature_generators import (
         StructureFeatureGenerator,
         TemplateFeatureGenerator,
     )
@@ -168,8 +168,8 @@ def test_template_l1_matches_golden(target: str) -> None:
 
 
 def test_no_template_placeholder_uses_one_equivalent_slot() -> None:
-    from bionemo_ir.pipeline.models.openfold3.const import GAP_IDX, NUM_RESTYPE_CLASSES
-    from bionemo_ir.pipeline.models.openfold3.feature_generators import TemplateFeatureGenerator
+    from bionemo_ir.models.openfold3.components.feature_generators import TemplateFeatureGenerator
+    from bionemo_ir.models.openfold3.const import GAP_IDX, NUM_RESTYPE_CLASSES
 
     n_tokens = 11
     features = TemplateFeatureGenerator(config=None, name="t")(
@@ -192,9 +192,9 @@ def test_no_template_placeholder_uses_one_equivalent_slot() -> None:
 
 @pytest.mark.parametrize("distinct", [None, "query", "content", "chain"])
 def test_template_selection_cache_is_request_local(distinct: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
-    from bionemo_ir.pipeline.models.openfold3 import template_logic
-    from bionemo_ir.pipeline.models.openfold3.const import MOL_TYPE_PROTEIN
-    from bionemo_ir.pipeline.models.openfold3.feature_generators import TemplateFeatureGenerator
+    from bionemo_ir.models.openfold3.components import template_logic
+    from bionemo_ir.models.openfold3.components.feature_generators import TemplateFeatureGenerator
+    from bionemo_ir.models.openfold3.const import MOL_TYPE_PROTEIN
 
     calls = []
     parses = []
@@ -264,7 +264,7 @@ if __name__ == "__main__":
 def test_empty_template_slots(active: list[int]) -> None:
     import numpy as np
 
-    from bionemo_ir.pipeline.models.openfold3.feature_generators import _pad_template_slots
+    from bionemo_ir.models.openfold3.components.feature_generators import _pad_template_slots
 
     values = torch.arange(len(active) * 6, dtype=torch.float32).reshape(len(active), 2, 3)
     before = values.clone()

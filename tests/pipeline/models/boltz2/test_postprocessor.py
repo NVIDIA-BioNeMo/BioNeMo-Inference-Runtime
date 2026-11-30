@@ -14,6 +14,7 @@
 # limitations under the License.
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,10 +23,13 @@ import torch.nn.functional as F
 
 from bionemo_ir.data.utils import get_all_atom_types, get_all_residue_types
 from bionemo_ir.data.writers.cif_writer import CIFWriter
-from bionemo_ir.pipeline.models.boltz1.feature_collators import Boltz1FinalFeatureCollator
-from bionemo_ir.pipeline.models.boltz2.const import chain_type_ids, token_ids, tokens
-from bionemo_ir.pipeline.models.boltz2.feature_collators import Boltz2FinalFeatureCollator
-from bionemo_ir.pipeline.models.boltz2.postprocessor import PostProcessor, _extract_pair_matrix
+from bionemo_ir.experimental.workflows.conformance import payload_equal
+from bionemo_ir.models.boltz1.components.feature_collators import Boltz1FinalFeatureCollator
+from bionemo_ir.models.boltz2.components.feature_collators import Boltz2FinalFeatureCollator
+from bionemo_ir.models.boltz2.components.postprocessor import PostProcessor, _extract_pair_matrix
+from bionemo_ir.models.boltz2.const import chain_type_ids, token_ids, tokens
+
+_NAN = float("nan")
 
 
 def _encode_atom_names(atom_names: list[str]) -> torch.Tensor:
@@ -165,3 +169,74 @@ def test_pair_matrix_rounds_on_device_like_host() -> None:
         host = _extract_pair_matrix({"pae": pae}, "pae", 1, 180)
         device = _extract_pair_matrix({"pae": pae.cuda()}, "pae", 1, 180)
         np.testing.assert_array_equal(device, host, strict=True)
+
+
+def _sampled_inputs(scores: list[float]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A four-atom ligand and one diffusion sample per score, each sample with values of its own."""
+    atom_names = ["PG", "O1G", "C1", "N9"]
+    num_tokens, num_samples = len(atom_names), len(scores)
+    generator = torch.Generator().manual_seed(0)
+    batch = {
+        "atom_to_token": torch.eye(num_tokens)[None],
+        "ref_atom_name_chars": _encode_atom_names(atom_names)[None],
+        "res_type": F.one_hot(torch.full((num_tokens,), token_ids["UNK"]), num_classes=len(tokens))[None],
+        "residue_index": torch.zeros(1, num_tokens, dtype=torch.int64),
+        "asym_id": torch.zeros(1, num_tokens, dtype=torch.int64),
+        "mol_type": torch.full((1, num_tokens), chain_type_ids["NONPOLYMER"], dtype=torch.int64),
+    }
+    output = {
+        "masks": torch.ones(1, num_tokens),
+        "token_masks": torch.ones(1, num_tokens),
+        "confidence_score": torch.tensor([scores]),
+        "coords": torch.randn(1, num_samples, num_tokens, 3, generator=generator),
+        "plddt": torch.rand(1, num_samples, num_tokens, generator=generator) * 100,
+        "pae": torch.rand(1, num_samples, num_tokens, num_tokens, generator=generator) * 30,
+        "ptm": torch.rand(1, num_samples, generator=generator),
+    }
+    return batch, output
+
+
+def _only(output: dict[str, Any], index: int) -> dict[str, Any]:
+    """``output`` restricted to sample ``index``."""
+    return {
+        key: value if key in ("masks", "token_masks") else value[:, index : index + 1] for key, value in output.items()
+    }
+
+
+@pytest.mark.parametrize("scores", [pytest.param([0.2], id="S1"), pytest.param([0.2, 0.9, 0.4], id="S3")])
+def test_samples_are_every_sample_best_first(scores: list[float]) -> None:
+    batch, output = _sampled_inputs(scores)
+    postprocessor = PostProcessor(config=None)
+
+    records = postprocessor.samples(batch, output)
+
+    order = [0] if len(scores) == 1 else [1, 2, 0]
+    assert [record["best_sample_idx"] for record in records] == order
+    assert [record["confidence_score"] for record in records] == pytest.approx(sorted(scores, reverse=True))
+    assert payload_equal(records[0], postprocessor(batch, output))
+    for record, index in zip(records, order, strict=True):
+        # What __call__ returns for that sample alone, but with the sample's index among the raw samples.
+        expected = postprocessor(batch, _only(output, index))
+        expected["n_samples"], expected["best_sample_idx"] = len(scores), index
+        assert payload_equal(record, expected)
+
+
+@pytest.mark.parametrize(
+    ("scores", "order"),
+    [
+        pytest.param([0.5, 0.5, 0.5], [0, 1, 2], id="ties-to-the-lower-index"),
+        pytest.param([0.4, 0.9, 0.9], [1, 2, 0], id="tied-best"),
+        # torch's argmax takes a NaN as the largest value, so __call__ selects that sample and it stays first.
+        pytest.param([0.2, _NAN, 0.4], [1, 2, 0], id="nan-pick-stays-first"),
+        pytest.param([_NAN, 0.9, _NAN], [0, 1, 2], id="nan-after-finite"),
+        pytest.param([0.3, _NAN, _NAN], [1, 0, 2], id="nan-pick-finite-nan"),
+    ],
+)
+def test_samples_order_breaks_ties_low_and_puts_nan_scores_last(scores: list[float], order: list[int]) -> None:
+    batch, output = _sampled_inputs(scores)
+    postprocessor = PostProcessor(config=None)
+
+    records = postprocessor.samples(batch, output)
+
+    assert [record["best_sample_idx"] for record in records] == order
+    assert payload_equal(records[0], postprocessor(batch, output))

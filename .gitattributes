@@ -11,6 +11,7 @@
 *.npz -text
 *.pt -text
 *.fasta -text
+*.zst -text
 
 *.a filter=lfs diff=lfs merge=lfs -text
 *.lib filter=lfs diff=lfs merge=lfs -text

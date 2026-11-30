@@ -19,13 +19,8 @@ from __future__ import annotations
 
 import logging
 
-from bionemo_ir.pipeline.models.openfold3.const import (
-    _PROTEIN_1TO3,
-    AA_1_TO_IDX,
-    RESNAME_TO_IDX,
-    UNK_IDX,
-)
-from bionemo_ir.pipeline.models.openfold3.feature_context import _build_structure_from_polymers
+from bionemo_ir.models.openfold3.components.feature_context import _build_structure_from_polymers
+from bionemo_ir.models.openfold3.const import _PROTEIN_1TO3, AA_1_TO_IDX, RESNAME_TO_IDX, UNK_IDX
 
 
 def test_protein_1to3_maps_x_to_unk() -> None:
@@ -37,7 +32,7 @@ def test_structure_builder_treats_x_as_unk_without_warning(
     caplog: logging.LogCaptureFixture,
 ) -> None:
     polymers = [{"sequence": "AXG", "chain_id": "A", "polymer_type": "protein"}]
-    with caplog.at_level(logging.WARNING, logger="bionemo_ir.pipeline.models.openfold3.feature_context"):
+    with caplog.at_level(logging.WARNING, logger="bionemo_ir.models.openfold3.components.feature_context"):
         structure = _build_structure_from_polymers(polymers)
     assert structure["token_resnames"] == ["ALA", "UNK", "GLY"]
     assert "Unknown protein residue" not in caplog.text
@@ -47,7 +42,7 @@ def test_structure_builder_warns_on_noncanonical_protein_letter(
     caplog: logging.LogCaptureFixture,
 ) -> None:
     polymers = [{"sequence": "AJ", "chain_id": "A", "polymer_type": "protein"}]
-    with caplog.at_level(logging.WARNING, logger="bionemo_ir.pipeline.models.openfold3.feature_context"):
+    with caplog.at_level(logging.WARNING, logger="bionemo_ir.models.openfold3.components.feature_context"):
         structure = _build_structure_from_polymers(polymers)
     assert structure["token_resnames"] == ["ALA", "UNK"]
     assert "Unknown protein residue 'J'" in caplog.text

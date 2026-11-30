@@ -32,7 +32,7 @@ from bionemo_ir.configs import (
     PairformerConfig,
     TrunkPadSpec,
 )
-from bionemo_ir.registry import SupMat
+from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 
 # Batch features the denoising step reads: relative-position features, reference
 # conformer, atom layout and the gather tables of ``prepare_atom_reduction``.

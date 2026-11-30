@@ -1,0 +1,1772 @@
+{
+ "calls": [
+  {
+   "args": {},
+   "kind": "encode_sample",
+   "result": {
+    "bb_ca": {
+     "__tensor__": "/calls/0/result/bb_ca",
+     "dtype": "float32"
+    },
+    "local_latents": {
+     "__tensor__": "/calls/0/result/local_latents",
+     "dtype": "float32"
+    }
+   }
+  },
+  {
+   "kind": "add_clean_samples",
+   "x_1": {
+    "bb_ca": {
+     "__tensor__": "/calls/1/x_1/bb_ca",
+     "dtype": "float32"
+    },
+    "local_latents": {
+     "__tensor__": "/calls/1/x_1/local_latents",
+     "dtype": "float32"
+    }
+   }
+  },
+  {
+   "args": {
+    "full_nsteps": 60,
+    "nsteps": 60
+   },
+   "kind": "recycle_depths",
+   "result": [
+    6,
+    6,
+    6,
+    6,
+    6,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    5,
+    4,
+    4,
+    4,
+    4,
+    4,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+   ]
+  },
+  {
+   "args": {
+    "nsteps": 60,
+    "sampling_model_args": "<DictConfig>"
+   },
+   "kind": "sample_schedule",
+   "result": [
+    {
+     "bb_ca": {
+      "__tensor__": "/calls/3/result/0/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/3/result/0/local_latents",
+      "dtype": "float32"
+     }
+    },
+    {
+     "bb_ca": {
+      "__tensor__": "/calls/3/result/1/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/3/result/1/local_latents",
+      "dtype": "float32"
+     }
+    }
+   ]
+  },
+  {
+   "args": {
+    "coord_cond_mask": {
+     "__tensor__": "/calls/4/args/coord_cond_mask",
+     "dtype": "bool"
+    },
+    "device": "<device>",
+    "emit_masks": {
+     "bb_ca": {
+      "__tensor__": "/calls/4/args/emit_masks/bb_ca",
+      "dtype": "bool"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/4/args/emit_masks/local_latents",
+      "dtype": "bool"
+     }
+    },
+    "groups": {
+     "chain_iid": {
+      "__tensor__": "/calls/4/args/groups/chain_iid",
+      "dtype": "int64"
+     },
+     "coord_group": {
+      "__tensor__": "/calls/4/args/groups/coord_group",
+      "dtype": "int64"
+     },
+     "molecule_iid": {
+      "__tensor__": "/calls/4/args/groups/molecule_iid",
+      "dtype": "int64"
+     },
+     "pn_unit_iid": null
+    },
+    "n": 100,
+    "shape": [
+     1
+    ],
+    "training": false
+   },
+   "kind": "sample_noise",
+   "result": {
+    "bb_ca": {
+     "__tensor__": "/calls/4/result/bb_ca",
+     "dtype": "float32"
+    },
+    "local_latents": {
+     "__tensor__": "/calls/4/result/local_latents",
+     "dtype": "float32"
+    }
+   }
+  },
+  {
+   "args": {
+    "device": "<device>",
+    "dump_noisy_trajectories": false,
+    "gt": {
+     "bb_ca": {
+      "__tensor__": "/calls/5/args/gt/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/5/args/gt/local_latents",
+      "dtype": "float32"
+     }
+    },
+    "guidance_w": 1.0,
+    "nsteps": 60,
+    "recycle_depths": [
+     6,
+     6,
+     6,
+     6,
+     6,
+     5,
+     5,
+     5,
+     5,
+     5,
+     5,
+     5,
+     5,
+     5,
+     5,
+     4,
+     4,
+     4,
+     4,
+     4,
+     3,
+     3,
+     3,
+     3,
+     3,
+     3,
+     3,
+     3,
+     3,
+     3,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     2,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1,
+     1
+    ],
+    "save_trajectory_every": 0,
+    "simulation_step_params": {
+     "bb_ca": "<DictConfig>",
+     "local_latents": "<DictConfig>"
+    },
+    "ts": {
+     "bb_ca": {
+      "__tensor__": "/calls/5/args/ts/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/5/args/ts/local_latents",
+      "dtype": "float32"
+     }
+    },
+    "x": {
+     "bb_ca": {
+      "__tensor__": "/calls/5/args/x/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/5/args/x/local_latents",
+      "dtype": "float32"
+     }
+    }
+   },
+   "kind": "partial_simulation",
+   "result": [
+    {
+     "bb_ca": {
+      "__tensor__": "/calls/5/result/0/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/5/result/0/local_latents",
+      "dtype": "float32"
+     }
+    },
+    {
+     "bb_ca": {
+      "__tensor__": "/calls/5/result/1/bb_ca",
+      "dtype": "float32"
+     },
+     "local_latents": {
+      "__tensor__": "/calls/5/result/1/local_latents",
+      "dtype": "float32"
+     }
+    },
+    {
+     "insertion_logits": {
+      "__tensor__": "/calls/5/result/2/insertion_logits",
+      "dtype": "bfloat16"
+     },
+     "sequence_logits": {
+      "__tensor__": "/calls/5/result/2/sequence_logits",
+      "dtype": "bfloat16"
+     },
+     "trajectory_steps": []
+    }
+   ]
+  },
+  {
+   "kind": "decode_sample",
+   "result": {
+    "aatype_max": {
+     "__tensor__": "/calls/6/result/aatype_max",
+     "dtype": "int64"
+    },
+    "atom_presence_logits": {
+     "__tensor__": "/calls/6/result/atom_presence_logits",
+     "dtype": "float32"
+    },
+    "coors_nm": {
+     "__tensor__": "/calls/6/result/coors_nm",
+     "dtype": "float32"
+    },
+    "emit_mask": {
+     "__tensor__": "/calls/6/result/emit_mask",
+     "dtype": "bool"
+    }
+   },
+   "x": {
+    "bb_ca": {
+     "__tensor__": "/calls/6/x/bb_ca",
+     "dtype": "float32"
+    },
+    "local_latents": {
+     "__tensor__": "/calls/6/x/local_latents",
+     "dtype": "float32"
+    }
+   }
+  },
+  {
+   "kind": "sample_formatting",
+   "result": {
+    "atom_mask": {
+     "__tensor__": "/calls/7/result/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/calls/7/result/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/calls/7/result/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/calls/7/result/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "ret_mode": "coors37_n_aatype",
+   "sequence_logits": {
+    "__tensor__": "/calls/7/sequence_logits",
+    "dtype": "bfloat16"
+   },
+   "x": {
+    "bb_ca": {
+     "__tensor__": "/calls/7/x/bb_ca",
+     "dtype": "float32"
+    },
+    "local_latents": {
+     "__tensor__": "/calls/7/x/local_latents",
+     "dtype": "float32"
+    }
+   }
+  }
+ ],
+ "cuda_state_entry": {
+  "__tensor__": "/cuda_state_entry",
+  "dtype": "uint8"
+ },
+ "cuda_state_exit": {
+  "__tensor__": "/cuda_state_exit",
+  "dtype": "uint8"
+ },
+ "draws": [
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "rdn_flow_matcher.py:234:sample_noise"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    3
+   ],
+   "site": "rdn_flow_matcher.py:126:_apply_stochastic_offset"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "rdn_flow_matcher.py:234:sample_noise"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    3
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.float32",
+   "op": "randn",
+   "shape": [
+    1,
+    100,
+    32
+   ],
+   "site": "random.py:74:randn"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  },
+  {
+   "dtype": "torch.int64",
+   "op": "randperm",
+   "shape": [
+    0
+   ],
+   "site": "random.py:56:randperm"
+  }
+ ],
+ "first_draws": [
+  {
+   "__tensor__": "/first_draws/0",
+   "dtype": "float32"
+  },
+  {
+   "__tensor__": "/first_draws/1",
+   "dtype": "float32"
+  },
+  {
+   "__tensor__": "/first_draws/2",
+   "dtype": "float32"
+  },
+  {
+   "__tensor__": "/first_draws/3",
+   "dtype": "float32"
+  },
+  {
+   "__tensor__": "/first_draws/4",
+   "dtype": "int64"
+  },
+  {
+   "__tensor__": "/first_draws/5",
+   "dtype": "int64"
+  }
+ ],
+ "meta": {
+  "backend": "bioir",
+  "cifs": [
+   "monomer-short_generated.cif"
+  ],
+  "generate_s": 38.9,
+  "inputs": "/workspace/tensorrt_bionemo/3rdparty/RFProteina-dev/data/benchmarks/monomer/monomer-short.cif.zst",
+  "n_draws": 146,
+  "name": "monomer_short",
+  "overrides": [],
+  "seed": 11
+ }
+}

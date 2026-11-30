@@ -24,7 +24,7 @@ from bionemo_ir._torch.layers.transformers.atom import AtomAttentionEncoder
 from bionemo_ir._torch.layers.transformers.diffusion_transformer import BoltzDiffusionTransformer
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir.configs import BaseConfig
-from bionemo_ir.pipeline.models.boltz2.const import num_chain_types, num_method_types, num_tokens
+from bionemo_ir.models.boltz2.const import num_chain_types, num_method_types, num_tokens
 
 
 class AtomEmbedding(nn.Module):

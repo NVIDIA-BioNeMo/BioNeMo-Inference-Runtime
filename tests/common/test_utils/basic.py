@@ -31,6 +31,11 @@ def path_for_package_in_repo(package: ModuleType) -> Path:
     return Path(package.__file__).parent
 
 
+def files_under(root: Path) -> list[str]:
+    """Return the files below ``root`` as sorted posix paths relative to it."""
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
+
+
 def require_vendored_submodule(path: Path) -> str:
     """Return *path* as a sys.path entry, skipping the caller if it is empty.
 

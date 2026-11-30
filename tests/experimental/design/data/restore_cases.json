@@ -1,0 +1,249 @@
+{
+ "cases": {
+  "all20_mutate": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/all20_mutate/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/all20_mutate/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/all20_mutate/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/all20_mutate/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "all20"
+  },
+  "all20_same": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/all20_same/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/all20_same/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/all20_same/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/all20_same/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "all20"
+  },
+  "len1_lys": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/len1_lys/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/len1_lys/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/len1_lys/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/len1_lys/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "len1"
+  },
+  "part_fixed": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/part_fixed/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/part_fixed/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/part_fixed/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/part_fixed/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "fixed_residues": {
+    "20": "GLU",
+    "21": "TRP",
+    "60": "GLY"
+   },
+   "input": "partial"
+  },
+  "part_mutate": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/part_mutate/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/part_mutate/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/part_mutate/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/part_mutate/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "partial"
+  },
+  "part_same": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/part_same/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/part_same/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/part_same/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/part_same/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "partial"
+  },
+  "part_shrink": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/part_shrink/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/part_shrink/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/part_shrink/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/part_shrink/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "partial"
+  },
+  "perm_mutate": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/perm_mutate/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/perm_mutate/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/perm_mutate/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/perm_mutate/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "partial",
+   "permutation": {
+    "__tensor__": "/cases/perm_mutate/permutation",
+    "dtype": "int64"
+   }
+  },
+  "perm_shrink": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/perm_shrink/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/perm_shrink/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/perm_shrink/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/perm_shrink/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "partial",
+   "permutation": {
+    "__tensor__": "/cases/perm_shrink/permutation",
+    "dtype": "int64"
+   }
+  },
+  "unc_all20": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/unc_all20/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/unc_all20/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/unc_all20/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/unc_all20/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "unconditional"
+  },
+  "unc_sparse": {
+   "decoded": {
+    "atom_mask": {
+     "__tensor__": "/cases/unc_sparse/decoded/atom_mask",
+     "dtype": "bool"
+    },
+    "coors": {
+     "__tensor__": "/cases/unc_sparse/decoded/coors",
+     "dtype": "float32"
+    },
+    "padding_mask": {
+     "__tensor__": "/cases/unc_sparse/decoded/padding_mask",
+     "dtype": "bool"
+    },
+    "residue_type": {
+     "__tensor__": "/cases/unc_sparse/decoded/residue_type",
+     "dtype": "int64"
+    }
+   },
+   "input": "unconditional"
+  }
+ },
+ "permutation_note": "atom permutation applied to the partial input of the permuted cases"
+}

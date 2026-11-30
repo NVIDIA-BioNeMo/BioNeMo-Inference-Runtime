@@ -27,8 +27,9 @@ import ray
 import torch
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.configs import (
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
     EngineStageConfig,
     FeatureGeneratorStageConfig,
     WriterStageConfig,
@@ -44,20 +45,21 @@ replicas = torch.cuda.device_count()
 if not replicas:
     raise RuntimeError("this example requires at least one visible GPU")
 
-rows = []
+requests = []
 for index in range(replicas):
     record_id = f"1UBQ-{index + 1}"
-    request = InputRequest(
-        input_id=record_id,
-        polymers=[
-            Polymer(
-                chain_id=["A1"],
-                sequence=SEQUENCE,
-                msas=[MSARecord(content=f">{record_id}\n{SEQUENCE}\n")],
-            )
-        ],
+    requests.append(
+        InputRequest(
+            input_id=record_id,
+            polymers=[
+                Polymer(
+                    chain_id=["A1"],
+                    sequence=SEQUENCE,
+                    msas=[MSARecord(content=f">{record_id}\n{SEQUENCE}\n")],
+                )
+            ],
+        )
     )
-    rows.append({"record": request, "__record_id": record_id})
 
 # Step 2:
 # ------------------------------------------------------------------------------
@@ -75,19 +77,20 @@ def seed_worker() -> None:
 # ------------------------------------------------------------------------------
 # Add Ray execution and one complete Boltz-2 model replica per visible GPU.
 launch_dir = Path.cwd()
-config = EngineProcessorConfig(
-    model_source="boltz-2",
-    executor_backend="ray",
-    runtime_args={"num_sampling_steps": SAMPLING_STEPS},
-    feature_generator_stage=FeatureGeneratorStageConfig(
-        init_context={"random_seed": SEED},
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(
+        model_source="boltz-2",
+        runtime_args={"num_sampling_steps": SAMPLING_STEPS},
     ),
-    engine_stage=EngineStageConfig(compute=replicas),
-    writer_stage=WriterStageConfig(
-        output_path=str(launch_dir / f"output/ray-{replicas}gpu"),
-        format="cif",
+    stages=FoldingStagesSpec(
+        feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": SEED}),
+        engine=EngineStageConfig(compute=replicas),
+        writer=WriterStageConfig(
+            output_path=str(launch_dir / f"output/ray-{replicas}gpu"),
+            format="cif",
+        ),
     ),
-    should_continue_on_error=False,
+    execution=ExecutionSpec(backend="ray", should_continue_on_error=False),
 )
 
 # Start workers outside a mounted source checkout so they import the installed wheel.
@@ -104,15 +107,17 @@ data_context = ray.data.DataContext.get_current()
 data_context.enable_progress_bars = False
 data_context.enable_operator_progress_bars = False
 
-# Submit the independent requests as a Ray Dataset and wait for every output.
+# Submit the independent requests as a Ray worklist and wait for every output.
 start = time.perf_counter()
 try:
-    dataset = ray.data.from_items(rows)
-    outputs = list(build_processor(config)(dataset).materialize().iter_rows())
+    with build_workflow(config) as workflow:
+        results = workflow.run(requests)
     resources = ray.cluster_resources()
 finally:
     elapsed = time.perf_counter() - start
     ray.shutdown()
+
+outputs = [result.candidates[0].payload for result in results]
 
 # Decode one representative result and report whole-worklist throughput.
 row = sorted(outputs, key=lambda output: output["__record_id"])[0]
@@ -121,7 +126,7 @@ throughput = len(outputs) * 3600 / elapsed
 summary = {
     "visible_gpus": replicas,
     "ray_gpus": resources.get("GPU", 0),
-    "completed_structures": f"{len(outputs)}/{len(rows)}",
+    "completed_structures": f"{len(outputs)}/{len(requests)}",
     "worklist_wall_s": round(elapsed, 2),
     "structures_per_hour": round(throughput, 2),
     "structures_per_gpu_hour": round(throughput / replicas, 2),

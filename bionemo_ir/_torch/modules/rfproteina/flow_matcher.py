@@ -106,6 +106,7 @@ class RFProteinaProductSpaceFlowMatcher:
         generator: torch.Generator | None = None,
         coordinate_condition_mask: torch.Tensor | None = None,
         groups: Mapping[str, torch.Tensor | None] | None = None,
+        emit_masks: Mapping[str, torch.Tensor] | None = None,
     ) -> RFProteinaState:
         """Draw one reference state for every product-space modality.
 
@@ -119,6 +120,8 @@ class RFProteinaProductSpaceFlowMatcher:
             groups: Token-level group tensors from
                 :func:`~.groups.extract_groups`, read only by the ``per_group``
                 scope.
+            emit_masks: Optional per-modality boolean masks overriding
+                ``padding_mask`` for each modality.
 
         Returns:
             One ``[batch, tokens, dim]`` tensor per modality.
@@ -127,7 +130,7 @@ class RFProteinaProductSpaceFlowMatcher:
         return {
             name: self._sample_modality(
                 self.modalities[name],
-                padding_mask,
+                emit_masks[name].to(torch.bool) if emit_masks is not None and name in emit_masks else padding_mask,
                 dtype,
                 generator,
                 coordinate_condition_mask,
@@ -135,6 +138,97 @@ class RFProteinaProductSpaceFlowMatcher:
             )
             for name in PRODUCT_SPACE_MODALITIES
         }
+
+    def corrupt(
+        self,
+        clean_state: Mapping[str, torch.Tensor],
+        time: Mapping[str, torch.Tensor | float],
+        padding_mask: torch.Tensor,
+        dtype: torch.dtype = torch.float32,
+        generator: torch.Generator | None = None,
+        coordinate_condition_mask: torch.Tensor | None = None,
+        groups: Mapping[str, torch.Tensor | None] | None = None,
+        emit_masks: Mapping[str, torch.Tensor] | None = None,
+    ) -> RFProteinaState:
+        """Draw the forward marginal ``x_t`` for every modality at ``time``.
+
+        Draws noise for all modalities in :data:`PRODUCT_SPACE_MODALITIES` order
+        without ``x_0`` centering first, then applies stochastic centering and
+        linear interpolation per modality to preserve upstream's RNG draw order.
+        """
+        padding_mask = padding_mask.to(torch.bool)
+        batch = padding_mask.shape[0]
+        resolved_emit = {
+            name: emit_masks[name].to(torch.bool) if emit_masks is not None and name in emit_masks else padding_mask
+            for name in PRODUCT_SPACE_MODALITIES
+        }
+        # Draw all reference noises before applying x_0 centering offsets during interpolation.
+        noise_state = {
+            name: self._sample_modality(
+                self.modalities[name],
+                resolved_emit[name],
+                dtype,
+                generator,
+                coordinate_condition_mask,
+                groups,
+                apply_inference_offset=False,
+            )
+            for name in PRODUCT_SPACE_MODALITIES
+        }
+        return {
+            name: self._interpolate_modality(
+                self.modalities[name],
+                noise_state[name],
+                clean_state[name],
+                time[name],
+                resolved_emit[name],
+                batch,
+                dtype,
+                generator,
+                coordinate_condition_mask,
+                groups,
+            )
+            for name in PRODUCT_SPACE_MODALITIES
+        }
+
+    def _interpolate_modality(
+        self,
+        modality: ModalityReference,
+        x_0: torch.Tensor,
+        clean_target: torch.Tensor,
+        time: torch.Tensor | float,
+        emit_mask: torch.Tensor,
+        batch: int,
+        dtype: torch.dtype,
+        generator: torch.Generator | None,
+        coordinate_condition_mask: torch.Tensor | None,
+        groups: Mapping[str, torch.Tensor | None] | None,
+    ) -> torch.Tensor:
+        time_tensor = torch.as_tensor(time, device=emit_mask.device, dtype=dtype)
+        if time_tensor.ndim == 0:
+            time_tensor = time_tensor.expand(batch)
+        if time_tensor.shape != (batch,):
+            raise ValueError(f"time must be scalar or shape {(batch,)}, got {tuple(time_tensor.shape)}")
+        # A NaN compares false against both bounds, so it needs its own check before it reaches the draw.
+        if not torch.isfinite(time_tensor).all() or torch.any((time_tensor < 0) | (time_tensor >= 1)):
+            raise ValueError("corruption time must contain finite values in [0, 1)")
+
+        expected = (batch, emit_mask.shape[1], modality.dim)
+        if clean_target.shape != expected:
+            raise ValueError(f"target tensor must have shape {expected}, got {tuple(clean_target.shape)}")
+
+        emit_dtype = emit_mask.unsqueeze(-1).to(dtype)
+        x_1 = clean_target.to(device=emit_mask.device, dtype=dtype) * emit_dtype
+        mode = modality.config.stochastic_centering_mode
+        if mode == "x_0" and modality.config.stochastic_centering_scale:
+            x_0 = self._add_stochastic_offset(x_0, modality, emit_mask, generator, coordinate_condition_mask, groups)
+        elif mode == "x_1" and modality.config.stochastic_centering_scale:
+            x_1 = self._add_stochastic_offset(x_1, modality, emit_mask, generator, coordinate_condition_mask, groups)
+        time_value = time_tensor.unsqueeze(-1).unsqueeze(-1)
+        x_t = (1.0 - time_value) * x_0 + time_value * x_1
+        if mode == "x_t" and modality.config.stochastic_centering_scale:
+            x_t = self._add_stochastic_offset(x_t, modality, emit_mask, generator, coordinate_condition_mask, groups)
+        return x_t * emit_dtype
 
     def _sample_modality(
         self,

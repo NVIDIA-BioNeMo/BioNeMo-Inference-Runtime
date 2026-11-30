@@ -18,8 +18,12 @@
 import json
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.processor.engine_proc import EngineProcessorConfig, build_processor
-from bionemo_ir.pipeline.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
+    FeatureGeneratorStageConfig,
+    WriterStageConfig,
+)
 
 # Step 1:
 # ------------------------------------------------------------------------------
@@ -37,24 +41,26 @@ request = InputRequest(
     ],
 )
 
-# Wrap the request in the row schema accepted by the processor.
-rows = [{"record": request, "__record_id": request["input_id"]}]
-
 # Step 2:
 # ------------------------------------------------------------------------------
-# Configure a deterministic serial run before introducing Ray replicas.
-config = EngineProcessorConfig(
-    model_source="boltz-2",
-    runtime_args={
-        "num_sampling_steps": 50,
-    },
-    feature_generator_stage=FeatureGeneratorStageConfig(init_context={"random_seed": 42}),
-    writer_stage=WriterStageConfig(output_path="output/serial", format="cif"),
-    engine_kwargs={"profile_inference": True},
+# Configure a deterministic serial workflow before introducing Ray replicas.
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(
+        model_source="boltz-2",
+        runtime_args={"num_sampling_steps": 50},
+        engine_kwargs={"profile_inference": True},
+    ),
+    stages=FoldingStagesSpec(
+        feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": 42}),
+        writer=WriterStageConfig(output_path="output/serial", format="cif"),
+    ),
+    execution=ExecutionSpec(backend="inline"),
 )
 
 # Run the prediction and decode the writer's JSON score payload.
-row = build_processor(config)(rows)[0]
+with build_workflow(config) as workflow:
+    [result] = workflow.run([request])
+row = result.candidates[0].payload
 scores = json.loads(row["scores"])
 
 # Print compact scalars and shapes instead of large pLDDT and PAE arrays.

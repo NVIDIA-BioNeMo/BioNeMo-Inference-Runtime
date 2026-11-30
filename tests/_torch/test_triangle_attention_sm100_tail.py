@@ -39,7 +39,8 @@ pytestmark = pytest.mark.skipif(
 
 def _rows_for_sm100_bucket(tokens: int) -> int:
     """Rows I that put S = sqrt(I * J) on the native anchor (SM100/SM103: S >= 193, SM107: S >= 233) with few rows."""
-    return max(8, math.ceil(250**2 / tokens))
+    target = 250 if SM_VERSION == 107 else 200
+    return max(8, math.ceil(target**2 / tokens))
 
 
 def _lengths(i_dim: int, tokens: int) -> torch.Tensor:

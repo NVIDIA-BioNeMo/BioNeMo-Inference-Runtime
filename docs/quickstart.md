@@ -9,7 +9,7 @@
 In this tutorial, you run a complete Boltz-2 structure prediction with the
 installed BioNeMo Inference Runtime (BioIR) wheel. You create a protein
 request with an inline multiple sequence alignment (MSA), configure the serial
-inference pipeline, generate a CIF structure, and inspect its confidence scores.
+inference workflow, generate a CIF structure, and inspect its confidence scores.
 
 The complete runnable script is available at
 [`examples/quickstart/boltz2.py`][boltz2-example]. The following steps
@@ -40,11 +40,9 @@ Start at the top-level import.
 import json
 
 from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
-from bionemo_ir.pipeline.processor.engine_proc import (
-    EngineProcessorConfig,
-    build_processor,
-)
-from bionemo_ir.pipeline.stages.configs import (
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
     FeatureGeneratorStageConfig,
     WriterStageConfig,
 )
@@ -68,7 +66,6 @@ request = InputRequest(
         )
     ],
 )
-rows = [{"record": request, "__record_id": request["input_id"]}]
 ```
 
 This block creates one prediction request:
@@ -79,30 +76,28 @@ This block creates one prediction request:
 - `MSARecord` provides an inline A3M alignment containing only the query
   sequence. This keeps the example self-contained. Production requests should
   use a full MSA.
-- `rows` wraps the request in the row format consumed by `build_processor`.
-  `__record_id` becomes the output filename.
 
 Refer to [Input Requests][input-requests] for MSAs, templates,
 nucleic acids, ligands, and multiple chains.
 
 [input-requests]: ref/api.md#input-requests
 
-## Understand the Pipeline Configuration
+## Understand the Workflow Configuration
 
-The next block configures the serial prediction pipeline:
+The next block configures the serial prediction workflow:
 
 ```python
-config = EngineProcessorConfig(
-    model_source="boltz-2",
-    runtime_args={"num_sampling_steps": 50},
-    feature_generator_stage=FeatureGeneratorStageConfig(
-        init_context={"random_seed": 42},
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(
+        model_source="boltz-2",
+        runtime_args={"num_sampling_steps": 50},
+        engine_kwargs={"profile_inference": True},
     ),
-    writer_stage=WriterStageConfig(
-        output_path="output/serial",
-        format="cif",
+    stages=FoldingStagesSpec(
+        feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": 42}),
+        writer=WriterStageConfig(output_path="output/serial", format="cif"),
     ),
-    engine_kwargs={"profile_inference": True},
+    execution=ExecutionSpec(backend="inline"),
 )
 ```
 
@@ -116,15 +111,15 @@ The configuration controls the complete prediction pipeline:
 - `random_seed=42` makes request preprocessing and model sampling reproducible.
 - `WriterStageConfig` writes a CIF structure under `output/serial`.
 - `profile_inference=True` adds the GPU model-forward time to the output row.
-- Omitting `executor_backend` selects the serial processor. Ray replicas are
-  intended for processing many independent requests across several GPUs.
+- `ExecutionSpec(backend="inline")` runs every stage sequentially in process.
+  Ray replicas are intended for processing many independent requests across
+  several GPUs.
 
-Refer to [`EngineProcessorConfig`][engine-processor-config],
+Refer to [`WorkflowConfig` and `FoldingEngineSpec`][workflow-config],
 [Runtime Args][runtime-args], and
-[Ray Multi-GPU Replicas][ray-replicas] for the available
-controls.
+[Ray Multi-GPU Replicas][ray-replicas] for the available controls.
 
-[engine-processor-config]: ref/api.md#engineprocessorconfig
+[workflow-config]: ref/api.md#workflowconfig-and-foldingenginespec
 [runtime-args]: ref/api.md#runtime-args
 [ray-replicas]: ref/api.md#ray-multi-gpu-replicas
 
@@ -133,7 +128,9 @@ controls.
 The final block runs inference and builds a compact score summary:
 
 ```python
-row = build_processor(config)(rows)[0]
+with build_workflow(config) as workflow:
+    [result] = workflow.run([request])
+row = result.candidates[0].payload
 scores = json.loads(row["scores"])
 
 summary = {
@@ -148,16 +145,17 @@ summary = {
 print(json.dumps(summary, indent=2))
 ```
 
-`build_processor(config)` assembles the parser, tokenizer, feature generator,
-folding engine, and writer. Calling the processor returns one row for each
-input row. The writer stores `scores` as JSON, so the example decodes it before
-reading individual metrics.
+`build_workflow(config)` assembles the parser, tokenizer, feature generator,
+program stage with `FoldingEngine`, and writer. Calling
+`workflow.run([request])` returns one `CandidateSet` per request whose kept
+candidate carries the output payload. The writer stores `scores` as JSON, so the
+example decodes it before reading individual metrics.
 
 The summary prints scalar values and array shapes instead of the full pLDDT and
-PAE arrays. Refer to [`build_processor`][build-processor] and
+PAE arrays. Refer to [`build_workflow`][build-workflow] and
 [Outputs][outputs] for the complete row schema.
 
-[build-processor]: ref/api.md#build_processor
+[build-workflow]: ref/api.md#build_workflow
 [outputs]: ref/api.md#outputs
 
 ## Run the Example
@@ -218,7 +216,7 @@ The summary contains:
 - Process independent requests across several GPUs in
   [Ray Multi-GPU Inference][ray-inference].
 - Configure models and runtime arguments with
-  [`build_processor`][build-processor].
+  [`build_workflow`][build-workflow].
 - Check supported models, inputs, and GPUs in the
   [Support Matrix][support-matrix].
 

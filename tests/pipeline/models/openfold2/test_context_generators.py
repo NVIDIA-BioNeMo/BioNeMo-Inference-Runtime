@@ -21,7 +21,7 @@ from bionemo_ir.configs.base import BaseConfig
 from bionemo_ir.data.parsers import InputParsed, MSAParsed
 from bionemo_ir.data.schemas.basic import Polymer, PolymerParsed, PolymerType
 from bionemo_ir.data.utils import get_all_residue_types, sequence_to_onehot
-from bionemo_ir.pipeline.models.openfold2.feature_context import FeatureContextGenerator
+from bionemo_ir.models.openfold2.components.feature_context import FeatureContextGenerator
 
 
 class MockConfig(BaseConfig):

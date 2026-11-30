@@ -39,8 +39,7 @@ _MODEL_ALLOWED = {
     "boltz1": {
         "bionemo_ir.models.boltz2",
         "bionemo_ir.models.boltz2.config",
-        "bionemo_ir.pipeline.models.boltz2",
-        "bionemo_ir.pipeline.models.boltz2.const",
+        "bionemo_ir.models.boltz2.const",
     },
     "boltz2": {"bionemo_ir.models.boltz1", "bionemo_ir.models.boltz1.convert"},
 }
@@ -49,34 +48,47 @@ _MODEL_ALLOWED = {
 # atom vocabulary and OpenFold3's residue vocabulary and template selection.
 _PIPELINE_ALLOWED = {
     "boltz1": {
-        f"bionemo_ir.pipeline.models.boltz2.{name}"
-        for name in (
-            "feature_collators",
-            "feature_context",
-            "feature_factory",
-            "feature_generators",
-            "featurizer",
-            "postprocessor",
-            "structure",
-            "template_logic",
-            "tokenizer_logic",
-        )
+        "bionemo_ir.models.boltz2.components",
+        *(
+            f"bionemo_ir.models.boltz2.components.{name}"
+            for name in (
+                "feature_collators",
+                "feature_context",
+                "feature_factory",
+                "feature_generators",
+                "featurizer",
+                "postprocessor",
+                "structure",
+                "template_logic",
+                "tokenizer_logic",
+            )
+        ),
     },
     "protenix": {
-        "bionemo_ir.pipeline.models.boltz2",
-        "bionemo_ir.pipeline.models.boltz2.const",
-        "bionemo_ir.pipeline.models.openfold3",
-        "bionemo_ir.pipeline.models.openfold3.common",
-        "bionemo_ir.pipeline.models.openfold3.const",
-        "bionemo_ir.pipeline.models.openfold3.template_logic",
+        "bionemo_ir.models.boltz2",
+        "bionemo_ir.models.boltz2.const",
+        "bionemo_ir.models.openfold3",
+        "bionemo_ir.models.openfold3.const",
+        "bionemo_ir.models.openfold3.components",
+        "bionemo_ir.models.openfold3.components.common",
+        "bionemo_ir.models.openfold3.components.template_logic",
     },
+}
+
+# ``import bionemo_ir`` registers every model, so it imports each model's package shell and its factory module. A
+# factory declares its components and loads no network or data-pipeline code. Allowing exactly these names, not
+# everything under ``bionemo_ir.models.<model>``, lets a heavy import added to a factory fail the test.
+_SHELLS = {
+    name
+    for model in (*MODELS, "boltz2_affinity")
+    for name in (f"bionemo_ir.models.{model}", f"bionemo_ir.models.{model}.factory")
 }
 
 _PROBE = """
 import json, re, sys
 own, models = sys.argv[1], set(json.loads(sys.argv[2]))
 exec(sys.argv[3])
-pattern = re.compile(r"^bionemo_ir\\.(?:models|_torch\\.modules|pipeline\\.models)\\.(\\w+)")
+pattern = re.compile(r"^bionemo_ir\\.(?:models|_torch\\.modules)\\.(\\w+)")
 # The shared Boltz network modules belong to both Boltz models.
 owners = {"boltz": {"boltz1", "boltz2"}}
 foreign = sorted(
@@ -105,7 +117,7 @@ def _foreign_modules(own: str, code: str) -> set[str]:
 
 
 def _unexpected(model: str, foreign: set[str]) -> list[str]:
-    return sorted(foreign - _MODEL_ALLOWED.get(model, set()))
+    return sorted(foreign - _MODEL_ALLOWED.get(model, set()) - _SHELLS)
 
 
 @pytest.mark.parametrize(
@@ -128,7 +140,7 @@ def test_model_class_imports_only_its_model(model: str, attr: str) -> None:
 
 def test_models_package_imports_no_model() -> None:
     """``import bionemo_ir.models`` defers every model until its class is accessed."""
-    assert _foreign_modules("", "import bionemo_ir.models") == set()
+    assert _unexpected("", _foreign_modules("", "import bionemo_ir.models")) == []
 
 
 @pytest.mark.parametrize(
@@ -143,7 +155,7 @@ def test_models_package_imports_no_model() -> None:
     ],
 )
 def test_registry_factory_imports_only_its_model(model: str, factory: str) -> None:
-    """The registry calls that assemble a pipeline load no other model's modules but shared pipeline helpers."""
+    """The registry calls that assemble a pipeline load no other model's modules but factories and shared helpers."""
     code = (
         f"from bionemo_ir.registry import {factory} as f\n"
         "f.get_model_class(); f.get_tokenizer(); f.get_feature_factory(); f.get_postprocessor()"

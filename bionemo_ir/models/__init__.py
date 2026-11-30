@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Model classes, loaded on first access.
+"""Model packages: each holds a network, its checkpoint conversion, its constants and its data
+pipeline (``components``).
 
-Each attribute imports only its own model package, so a process that uses one
-model does not pay for the others.
+Exports load on first use, so importing a submodule such as ``const`` or ``components`` does not
+load the network.
 """
 
 from importlib import import_module
@@ -24,7 +25,8 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .boltz1 import Boltz1
-    from .boltz2 import Boltz2, Boltz2Affinity
+    from .boltz2 import Boltz2
+    from .boltz2_affinity import Boltz2Affinity
     from .openfold2 import OpenFold2
     from .openfold3 import OpenFold3
     from .rfproteina import RFProteina
@@ -32,7 +34,7 @@ if TYPE_CHECKING:
 _EXPORTS = {
     "Boltz1": ".boltz1",
     "Boltz2": ".boltz2",
-    "Boltz2Affinity": ".boltz2",
+    "Boltz2Affinity": ".boltz2_affinity",
     "OpenFold2": ".openfold2",
     "OpenFold3": ".openfold3",
     "RFProteina": ".rfproteina",

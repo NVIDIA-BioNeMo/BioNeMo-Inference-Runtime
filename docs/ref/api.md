@@ -648,6 +648,45 @@ except ProgramStageError as exc:
     raise (exc.__cause__ or exc) from None
 ```
 
+### Deprecated `build_processor` Compatibility Layer
+
+`build_processor` and `EngineProcessorConfig` in
+`bionemo_ir.pipeline.processor.engine_proc` are deprecated and emit
+`DeprecationWarning` on use. Existing callers from release `0.3.0rc0` keep
+working without signature changes, because `build_processor(config)` translates
+`config` via `config.to_workflow_config()` and delegates to
+`build_workflow(...).as_processor()`. When `executor_backend` is `None`, it
+returns `PipelinedSerialProcessor` (`backend="pipelined"`, `prefetch=2`); when
+`executor_backend` is `"ray"`, it returns `Processor` (`backend="ray"`).
+
+New code should migrate to `WorkflowConfig` and `build_workflow` in
+`bionemo_ir.experimental.workflows`. Each section of `EngineProcessorConfig`
+maps directly to a `WorkflowConfig` section:
+
+- `model_source`, `engine_kwargs`, `runtime_args`, `compact_confidence`,
+  `metadata`, and `metadata_loader` move into `FoldingEngineSpec`
+  (`config.engine`).
+- `parser_stage`, `tokenizer_stage`, `feature_generator_stage`, `engine_stage`,
+  and `writer_stage` move into `FoldingStagesSpec` (`config.stages`).
+- `executor_backend`, `batch_size`, `concurrency`, `accelerator_type`,
+  `runtime_env`, `max_pending_requests`, `max_concurrent_batches`, and
+  `should_continue_on_error` move into `ExecutionSpec` (`config.execution`).
+
+Legacy imports under `bionemo_ir.pipeline` also remain available as lazy
+compatibility proxies that emit `DeprecationWarning`:
+
+- `bionemo_ir.pipeline` and `bionemo_ir.pipeline.engine` proxy to
+  `bionemo_ir.experimental.workflows.tasks.folding` and its `engine` module.
+- `bionemo_ir.pipeline.base` proxies to
+  `bionemo_ir.experimental.workflows.components`.
+- `bionemo_ir.pipeline.processor` (`base`, `pipelined`, `utils`) proxies to
+  `bionemo_ir.experimental.workflows.processor`.
+- `bionemo_ir.pipeline.stages.base` proxies to
+  `bionemo_ir.experimental.workflows.stage`.
+- `bionemo_ir.pipeline.stages` and its stage submodules (including `configs`,
+  where `_StageConfigBase` aliases `StageConfigBase`) proxy to
+  `bionemo_ir.experimental.workflows.tasks.folding.stages`.
+
 ## Model Constructor and `forward`
 
 Use this at **inference** when you already have a feature dict (custom

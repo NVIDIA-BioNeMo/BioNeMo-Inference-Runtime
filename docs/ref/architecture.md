@@ -579,6 +579,7 @@ rather than failing the batch — a bad request does not take down the run.
 | `bionemo_ir/experimental/workflows/tasks/folding/` | folding stages, `FoldingEngine`, `FoldingAdapter`, `FoldingEngineSpec`                          |
 | `bionemo_ir/experimental/workflows/tasks/design/`  | model-agnostic `DesignEngine`, `DesignAdapter`, stages, `DesignMetricsProvider`                 |
 | `bionemo_ir/experimental/workflows/tasks/scoring/` | model-agnostic `ScoringEngine`, `ScoringAdapter`, reader and writer stages                      |
+| `bionemo_ir/pipeline/`                             | deprecated compatibility proxy for `bionemo_ir.experimental.workflows` and `build_processor`    |
 | `bionemo_ir/models/`                               | per family: network, `const.py`, data path (`components/`), `factory.py`                        |
 | `bionemo_ir/_torch/`                               | layers, transformers, attention backends, fused ops, graph optimization                         |
 | `bionemo_ir/configs/`                              | `BaseConfig`, `AcceleratedConfig`, `EngineConfig`                                               |

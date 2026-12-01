@@ -53,7 +53,9 @@ and each model's own `modeling.py` runs under a task engine directly. They and
 (`ModelRegistry`, `GenerativeRegistry`, and `ScoringRegistry`) are the only
 stable code that imports the experimental package, and they import only its
 `components` module. Each model's data pipeline lives next to its network, in
-`bionemo_ir.models.<model>.components`.
+`bionemo_ir.models.<model>.components`. `bionemo_ir.pipeline` stays only as a
+deprecated compatibility proxy for `bionemo_ir.experimental.workflows`, and
+internal BioIR code never imports it.
 
 ## Contracts
 
@@ -543,6 +545,17 @@ scorer's name, such as `refold.ptm` or `refold.plddt_mean` (with optional
 `refine=True` to pass refined structures downstream). Build a scoring workflow
 with `should_continue_on_error` and the `inline` (recommended) or `pipelined`
 backend, because it runs inside its caller.
+
+### Migrating from `build_processor`
+
+The legacy `bionemo_ir.pipeline.processor.engine_proc` API
+(`EngineProcessorConfig` and `build_processor`) is deprecated and emits
+`DeprecationWarning`. Callers that still import `bionemo_ir.pipeline` keep
+their existing signatures through lazy compatibility proxies backed by
+`build_workflow(config.to_workflow_config()).as_processor()`. For the field and
+import mapping to `WorkflowConfig` and `bionemo_ir.experimental.workflows`,
+refer to the
+[API reference](api.md#deprecated-build_processor-compatibility-layer).
 
 ### Per-request settings
 

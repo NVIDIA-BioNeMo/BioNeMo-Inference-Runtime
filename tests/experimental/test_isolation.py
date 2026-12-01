@@ -15,18 +15,21 @@
 
 """Dependencies around ``bionemo_ir.experimental`` point inward, and the workflow layers stay apart.
 
-``bionemo_ir.pipeline``, ``bionemo_ir.oracles``, and ``bionemo_ir.experimental.workflows.tasks.folding.processor``
-are gone. Each model's data pipeline lives in ``bionemo_ir.models.<model>.components``, the oracle
-provider contract in the workflow core, and the structure resolvers in ``bionemo_ir.data``. Stable
-code imports only the component contracts from the experimental package. Inside it, the runtime
-(``stage``, ``processor``, ``adapter``, ``config``, and ``workflow``) knows no domain: it imports no
-model code and no task, and the tasks build on it. Model packages load their exports on first use, so
-neither a data pipeline nor the model registration loads a network.
+``bionemo_ir.oracles`` and ``bionemo_ir.experimental.workflows.tasks.folding.processor`` are gone,
+and ``bionemo_ir.pipeline`` survives only as a deprecated compatibility proxy for
+``bionemo_ir.experimental.workflows`` that internal code does not import. Each model's data
+pipeline lives in ``bionemo_ir.models.<model>.components``, the oracle provider contract in the
+workflow core, and the structure resolvers in ``bionemo_ir.data``. Stable code imports only the
+component contracts from the experimental package. Inside it, the runtime (``stage``,
+``processor``, ``adapter``, ``config``, and ``workflow``) knows no domain: it imports no model code
+and no task, and the tasks build on it. Model packages load their exports on first use, so neither
+a data pipeline nor the model registration loads a network.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import importlib
 import importlib.util
 import subprocess
@@ -83,7 +86,6 @@ _MODELS = ("boltz1", "boltz2", "boltz2_affinity", "openfold2", "openfold3", "pro
 _MODEL_CODE = ("bionemo_ir.models", "bionemo_ir._torch.modules", "bionemo_ir.registry", "bionemo_ir.hubs")
 # Packages and modules removed without an alias; nothing may import them again.
 _REMOVED = (
-    "bionemo_ir.pipeline",
     "bionemo_ir.oracles",
     f"{_WORKFLOWS}.pipeline",
     f"{_WORKFLOWS}.specs",
@@ -105,12 +107,22 @@ _LOADED_ON_DEMAND = (
 )
 
 
+@functools.cache
+def _imports_of(path: Path) -> tuple[str, ...]:
+    package_parts = path.relative_to(_REPO).parts[:-1]
+    return tuple(_imported_modules(path.read_text(), package_parts))
+
+
+@functools.cache
+def _package_py_files() -> tuple[Path, ...]:
+    return tuple(sorted(_PACKAGE.rglob("*.py")))
+
+
 def _offenders(paths: list[Path], forbidden: str) -> list[str]:
     """Return ``file: module`` for every import in ``paths`` of ``forbidden`` or one of its submodules."""
     found = []
     for path in paths:
-        package_parts = path.relative_to(_REPO).parts[:-1]
-        names = _imported_modules(path.read_text(), package_parts)
+        names = _imports_of(path)
         found += [f"{path.relative_to(_REPO)}: {n}" for n in names if n == forbidden or n.startswith(f"{forbidden}.")]
     return found
 
@@ -130,26 +142,39 @@ def test_a_removed_module_is_gone(module: str) -> None:
     assert spec is None
 
 
-def _tracked_examples() -> list[Path]:
+@functools.cache
+def _tracked_examples() -> tuple[Path, ...]:
     """Example scripts git tracks; a checkout can hold many local, untracked ones."""
     listing = subprocess.run(
         ["git", "ls-files", "--", "examples"], cwd=_REPO, capture_output=True, text=True, check=False
     ).stdout
-    return [_REPO / line for line in listing.splitlines() if line.endswith(".py") and (_REPO / line).is_file()]
+    return tuple(_REPO / line for line in listing.splitlines() if line.endswith(".py") and (_REPO / line).is_file())
 
 
 def test_nothing_imports_a_removed_module() -> None:
-    sources = [path for root in ("bionemo_ir", "tests") for path in sorted((_REPO / root).rglob("*.py"))]
-    sources += _tracked_examples()
+    sources = [*_package_py_files(), *sorted((_REPO / "tests").rglob("*.py")), *_tracked_examples()]
     assert len(sources) >= 500, f"scanned only {len(sources)} files"
     markers = (*_REMOVED, *(module.rpartition(".")[2] for module in _REMOVED), "from .")
-    candidates = [path for path in sources if any(m in path.read_text(errors="ignore") for m in markers)]
+    candidates = [
+        path for path in sources if (text := path.read_text(errors="ignore")) and any(m in text for m in markers)
+    ]
     offenders = [hit for module in _REMOVED for hit in _offenders(candidates, module)]
     assert not offenders, offenders
 
 
+def test_non_legacy_code_does_not_import_deprecated_pipeline() -> None:
+    """Internal package code and tracked examples do not depend on the deprecated ``bionemo_ir.pipeline`` proxy."""
+    sources = [p for p in _package_py_files() if not p.is_relative_to(_PACKAGE / "pipeline")]
+    sources.extend(_tracked_examples())
+    assert len(sources) >= 200, f"scanned only {len(sources)} files"
+    offenders = _offenders(sources, "bionemo_ir.pipeline")
+    assert not offenders, offenders
+
+
 def test_stable_code_imports_only_the_contracts_of_experimental_code() -> None:
-    stable = [p for p in sorted(_PACKAGE.rglob("*.py")) if not p.is_relative_to(_PACKAGE / "experimental")]
+    # ``bionemo_ir/pipeline`` is the deprecated compatibility proxy for ``bionemo_ir.experimental.workflows``.
+    excluded = (_PACKAGE / "experimental", _PACKAGE / "pipeline")
+    stable = [p for p in _package_py_files() if not any(p.is_relative_to(root) for root in excluded)]
     assert len(stable) >= 100, f"scanned only {len(stable)} files"
     parents = {"bionemo_ir.experimental", "bionemo_ir.experimental.workflows"}
     offenders = [

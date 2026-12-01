@@ -148,9 +148,8 @@ class FoldingEngineSpec(EngineSpec):
 
     def get_model_pretrained_config(self) -> Any:
         """Return the model config with ``compact_confidence`` applied when enabled."""
-        if "config" in self.engine_kwargs:
-            result = self.engine_kwargs["config"]
-        else:
+        result = self.engine_kwargs.get("config")
+        if result is None:
             result = get_model_class(self.model_source).get_pretrained_config(self.model_source)
         if not self.compact_confidence:
             return result

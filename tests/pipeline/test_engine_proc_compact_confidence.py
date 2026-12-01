@@ -49,6 +49,15 @@ def test_opt_in_works_from_the_pretrained_config() -> None:
     assert spec.folding_engine_kwargs()["config"].auxiliary_heads_config.compact_output is True
 
 
+def test_explicit_none_config_falls_back_to_pretrained_config() -> None:
+    compact_spec = FoldingEngineSpec(model_source="openfold3", compact_confidence=True, engine_kwargs={"config": None})
+    assert compact_spec.get_model_pretrained_config().auxiliary_heads_config.compact_output is True
+    assert compact_spec.folding_engine_kwargs()["config"].auxiliary_heads_config.compact_output is True
+
+    raw_spec = FoldingEngineSpec(model_source="openfold3", compact_confidence=False, engine_kwargs={"config": None})
+    assert raw_spec.get_model_pretrained_config().auxiliary_heads_config.compact_output is False
+
+
 @pytest.mark.parametrize("model_source", ModelRegistry.get_models())
 def test_default_supports_every_model(model_source: str) -> None:
     factory = ModelRegistry.get_factory(model_source)

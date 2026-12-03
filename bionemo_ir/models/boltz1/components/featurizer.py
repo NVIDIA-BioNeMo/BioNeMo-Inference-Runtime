@@ -45,9 +45,9 @@ from bionemo_ir.models.boltz2.const import (
 )
 from bionemo_ir._torch.utils import pad_dim
 from bionemo_ir.models.boltz2.components.featurizer import (
+    AtomNameChars,
     _center_random_augmentation,
     _compute_collinear_mask,
-    _convert_atom_name,
     _fill_nonpolymer_frames,
     _frame_resolved_mask_oss,
 )
@@ -183,7 +183,7 @@ def process_atom_features(
         # mol_dir mols carry a different conformer set, so ref_pos would
         # diverge from the reference implementation.
         for a in token_atoms:
-            atom_name_list.append(_convert_atom_name(a.name))
+            atom_name_list.append(AtomNameChars.from_str(a.name))
             atom_element_list.append(a.element)
             atom_charge_list.append(a.charge)
             atom_conformer_list.append(a.conformer)

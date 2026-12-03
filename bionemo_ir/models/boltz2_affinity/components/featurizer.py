@@ -38,9 +38,9 @@ from bionemo_ir.data.schemas.scoring import ScoringRequest
 from bionemo_ir.hubs.metadata import load_metadata as hubs_load_metadata
 from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
 from bionemo_ir.models.boltz2.components.featurizer import (
+    AtomNameChars,
     _center_random_augmentation,
     _compute_collinear_mask,
-    _convert_atom_name,
     _frame_resolved_mask_oss,
     _msa_from_parsed,
     load_dummy_templates_features,
@@ -138,7 +138,7 @@ def process_affinity_atom_features(
     atom_to_token: list[int] = []
     token_to_rep_atom: list[int] = []
     ref_space_uid: list[int] = []
-    atom_name_list: list[tuple[int, int, int, int]] = []
+    atom_name_list: list[AtomNameChars] = []
     atom_element_list: list[int] = []
     atom_charge_list: list[float] = []
     atom_conformer_list: list[tuple[float, float, float]] = []
@@ -179,7 +179,7 @@ def process_affinity_atom_features(
         for local_i, a in enumerate(token_atoms):
             old_atom_to_cropped[start + local_i] = atom_idx + local_i
             resolved_flat.append(bool(a.is_present))
-            atom_name_list.append(_convert_atom_name(a.name))
+            atom_name_list.append(AtomNameChars.from_str(a.name))
             ref_atom = atom_name_to_ref.get(a.name)
             if ref_atom is not None:
                 atom_element_list.append(ref_atom.GetAtomicNum())

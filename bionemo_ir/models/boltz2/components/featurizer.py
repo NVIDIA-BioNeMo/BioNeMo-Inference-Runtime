@@ -17,13 +17,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
 from torch.nn.functional import one_hot
 
-from bionemo_ir._torch.layers.random_augmentation import random_rotations
+from bionemo_ir._torch.layers.random_augmentation import quaternion_to_matrix, random_rotations
 from bionemo_ir._torch.utils import pad_dim
 from bionemo_ir.data.features.atom import encode_atom_name_chars
 from bionemo_ir.data.features.msa import a3m_columns, map_code_points, msa_profile
@@ -77,6 +77,84 @@ def _center_random_augmentation(
         )
         atom_coords = atom_coords + random_trans
     return atom_coords
+
+
+def _augment_reference_conformers(
+    ref_pos: torch.Tensor, resolved_mask: torch.Tensor, ref_space_uid: torch.Tensor
+) -> torch.Tensor:
+    """Randomly rotate and translate each residue's reference conformer (OSS Algorithm 19).
+
+    ``ref_pos`` holds the reference conformer positions of all atoms, ``[N_atom, 3]``, and ``ref_space_uid``
+    the conformer of each atom: one per residue, numbered from 0. Each conformer with a resolved atom is
+    centred on the mean of its resolved atoms, rotated by a random rotation and shifted by a random
+    translation; conformers without one are returned unchanged.
+
+    The result is bit-identical to one ``_center_random_augmentation`` call per conformer, in conformer order:
+    the random draws are made in that order, one ``randn`` call each, and conformers are batched by atom count,
+    so each centre is summed as a per-conformer call sums it. Otherwise the same seed gives other values.
+    """
+    if not ref_space_uid.numel():
+        return ref_pos
+    # The conformers to augment: those with at least one resolved atom, in conformer order.
+    n_spaces = int(ref_space_uid.max()) + 1
+    resolved = torch.zeros(n_spaces, dtype=ref_pos.dtype).index_add_(0, ref_space_uid, resolved_mask) > 0
+    spaces = torch.nonzero(resolved).flatten()
+    if not spaces.numel():
+        return ref_pos
+
+    # Per conformer, a random quaternion then a random translation, from the request's generator.
+    generator = _torch_generator()
+    quaternions, translations = [], []
+    for _ in range(spaces.numel()):
+        quaternions.append(torch.randn((1, 4), dtype=ref_pos.dtype, generator=generator))
+        translations.append(torch.randn((1, 1, 3), dtype=ref_pos.dtype, generator=generator))
+    # Unit quaternions with a nonnegative real part, as ``random_quaternions`` makes them, then their
+    # rotation matrices, [n_augmented, 3, 3]; the translations are [n_augmented, 1, 3]. Row i of both
+    # belongs to conformer spaces[i].
+    versors = torch.cat(quaternions)
+    norms = torch.sqrt((versors * versors).sum(1))
+    rotations = quaternion_to_matrix(versors / torch.where(versors[:, 0] < 0, -norms, norms)[:, None])
+    shifts = torch.cat(translations)
+
+    # The atoms of conformer c, in atom order: order[starts[c] : starts[c] + sizes[c]].
+    sizes = torch.bincount(ref_space_uid, minlength=n_spaces)
+    starts = torch.cumsum(sizes, 0) - sizes
+    order = torch.argsort(ref_space_uid, stable=True)
+    space_sizes = sizes[spaces]
+    augmented = ref_pos.clone()
+    # One batch per atom count: the conformers of that many atoms, gathered as [n_batch, size, 3].
+    for size in torch.unique(space_sizes).tolist():
+        # The rows in spaces, rotations and shifts of the batch's conformers, and their atoms, [n_batch, size].
+        batch = torch.nonzero(space_sizes == size).flatten()
+        atoms = order[starts[spaces[batch]][:, None] + torch.arange(size)]
+        coords = ref_pos[atoms]
+        mask = resolved_mask[atoms][:, :, None]
+        # Centre each conformer on its resolved atoms, rotate it (coords @ R), translate it, and scatter back.
+        centres = (coords * mask).sum(dim=1, keepdim=True) / mask.sum(dim=1, keepdim=True).clamp(min=1e-8)
+        augmented[atoms] = torch.einsum("bmd,bds->bms", coords - centres, rotations[batch]) + shifts[batch]
+    return augmented
+
+
+def _reference_atoms(mol: Any) -> dict[str, Any]:
+    """Atom data of a reference molecule: RDKit index by atom name; element, charge and chirality by index.
+
+    ``index`` maps an atom name to its RDKit atom index, which indexes ``element``, ``charge`` and ``chirality``
+    and the rows of each conformer's positions. ``conf_ids`` are the molecule's conformer ids, in RDKit order.
+    ``positions`` starts empty and is filled by the caller, per conformer id, only for the conformers a residue
+    is assigned.
+    """
+    from bionemo_ir.models.boltz2.const import chirality_type_ids, unk_chirality_type
+
+    unk_chirality = chirality_type_ids[unk_chirality_type]
+    atoms = list(mol.GetAtoms())
+    return {
+        "index": {atom.GetProp("name"): atom.GetIdx() for atom in atoms},
+        "element": [atom.GetAtomicNum() for atom in atoms],
+        "charge": [atom.GetFormalCharge() for atom in atoms],
+        "chirality": [chirality_type_ids.get(str(atom.GetChiralTag()), unk_chirality) for atom in atoms],
+        "conf_ids": [int(conf.GetId()) for conf in mol.GetConformers()],
+        "positions": {},
+    }
 
 
 def _fill_nonpolymer_frames(
@@ -197,8 +275,18 @@ def _compute_collinear_mask(v1: np.ndarray, v2: np.ndarray) -> np.ndarray:
     return (mask_angle & mask_overlap1 & mask_overlap2).astype(np.float32)
 
 
-def _convert_atom_name(name: str) -> tuple[int, int, int, int]:
-    return tuple(encode_atom_name_chars(name, strip=True))
+class AtomNameChars(NamedTuple):
+    """An atom name's four ``ord(character) - 32`` codes, space-padded."""
+
+    char0: int
+    char1: int
+    char2: int
+    char3: int
+
+    @classmethod
+    def from_str(cls, name: str) -> AtomNameChars:
+        """Encode ``name``, stripped of surrounding whitespace."""
+        return cls(*encode_atom_name_chars(name, strip=True))
 
 
 def process_token_features(
@@ -319,9 +407,6 @@ def process_atom_features(
     max_tokens: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build atom-level feature tensors from structure and tokens."""
-    from bionemo_ir.models.boltz2.const import chirality_type_ids, unk_chirality_type
-
-    unk_chirality = chirality_type_ids[unk_chirality_type]
     n_tokens = len(tokens)
     # OSS-aligned: use structure.coords + ensemble offsets (ensemble_ref_idxs)
     ensemble_atom_starts = [int(structure.ensemble[int(e)]["atom_coord_idx"]) for e in ensemble_ref_idxs]
@@ -343,6 +428,10 @@ def process_atom_features(
     atom_idx = 0
     chain_res_ids = {}
     res_index_to_conf_id = {}
+    # Per residue name, the ``_reference_atoms`` of its molecule, read from RDKit at its first token only.
+    res_name_to_reference: dict[str, dict[str, Any]] = {}
+    # Per atom name, its ``AtomNameChars.from_str`` encoding.
+    atom_name_to_chars: dict[str, AtomNameChars] = {}
 
     for token_id, token in enumerate(tokens):
         chain_idx, res_id = token.asym_id, token.res_idx
@@ -353,12 +442,17 @@ def process_atom_features(
         mol = molecules.get(token.res_name)
         if mol is None:
             raise ValueError(f"Missing molecule for residue: {token.res_name}")
-        atom_name_to_ref = {a.GetProp("name"): a for a in mol.GetAtoms()}
-        conf_ids = [int(c.GetId()) for c in mol.GetConformers()]
+        reference = res_name_to_reference.get(token.res_name)
+        if reference is None:
+            reference = res_name_to_reference[token.res_name] = _reference_atoms(mol)
+        conf_ids = reference["conf_ids"]
         if (chain_idx, res_id) not in res_index_to_conf_id:
             res_index_to_conf_id[(chain_idx, res_id)] = int(_python_rng().choice(conf_ids)) if conf_ids else 0
         conf_id = res_index_to_conf_id[(chain_idx, res_id)]
-        conformer = mol.GetConformer(conf_id)
+        # The conformer's positions by RDKit atom index, [n_mol_atoms][3], read from RDKit once per conformer.
+        positions = reference["positions"].get(conf_id)
+        if positions is None:
+            positions = reference["positions"][conf_id] = mol.GetConformer(conf_id).GetPositions().tolist()
 
         start = token.atom_idx
         end = token.atom_idx + token.atom_num
@@ -372,15 +466,20 @@ def process_atom_features(
         atom_bfactor_list.extend(structure.bfactor[start:end].tolist())
         atom_plddt_list.extend(structure.plddt[start:end].tolist())
 
+        ref_index = reference["index"]
         for a in token_atoms:
-            atom_name_list.append(_convert_atom_name(a.name))
-            ref_atom = atom_name_to_ref.get(a.name)
-            if ref_atom is not None:
-                atom_element_list.append(ref_atom.GetAtomicNum())
-                atom_charge_list.append(ref_atom.GetFormalCharge())
-                pos = conformer.GetAtomPosition(ref_atom.GetIdx())
-                atom_conformer_list.append((pos.x, pos.y, pos.z))
-                atom_chirality_list.append(chirality_type_ids.get(str(ref_atom.GetChiralTag()), unk_chirality))
+            name_chars = atom_name_to_chars.get(a.name)
+            if name_chars is None:
+                name_chars = atom_name_to_chars[a.name] = AtomNameChars.from_str(a.name)
+            atom_name_list.append(name_chars)
+            # An atom absent from the reference molecule keeps the structure's element, charge, position and
+            # chirality.
+            ref_idx = ref_index.get(a.name)
+            if ref_idx is not None:
+                atom_element_list.append(reference["element"][ref_idx])
+                atom_charge_list.append(reference["charge"][ref_idx])
+                atom_conformer_list.append(positions[ref_idx])
+                atom_chirality_list.append(reference["chirality"][ref_idx])
             else:
                 atom_element_list.append(a.element)
                 atom_charge_list.append(a.charge)
@@ -485,8 +584,6 @@ def process_atom_features(
         dtype=torch.float32,
     )
     pad_mask = torch.ones(atom_idx, dtype=torch.float32)
-    atom_to_token_t = torch.tensor(atom_to_token, dtype=torch.long)
-    token_to_rep_atom_t = torch.tensor(token_to_rep_atom, dtype=torch.long)
     bfactor = torch.tensor(atom_bfactor_list, dtype=torch.float32)
     plddt = torch.tensor(atom_plddt_list, dtype=torch.float32)
 
@@ -498,19 +595,7 @@ def process_atom_features(
     ref_space_uid_t = torch.from_numpy(ref_space_uid).long()
     coords = torch.from_numpy(coord_data).float()
     # OSS featurizerv2: apply center_random_augmentation per ref_space (deterministic under seed).
-    order = np.argsort(ref_space_uid, kind="stable")
-    boundaries = np.flatnonzero(np.diff(ref_space_uid[order])) + 1
-    for group in np.split(order, boundaries):
-        if group.size and ref_space_uid[group[0]] >= 0:
-            included = torch.from_numpy(group)
-            if resolved_mask[included].any():
-                ref_pos[included] = _center_random_augmentation(
-                    ref_pos[included].unsqueeze(0),
-                    resolved_mask[included].unsqueeze(0),
-                    s_trans=1.0,
-                    augmentation=True,
-                    centering=True,
-                )[0]
+    ref_pos = _augment_reference_conformers(ref_pos, resolved_mask, ref_space_uid_t)
     # Center ground-truth coords by resolved_mask (match OSS featurizerv2).
     # Note: coords values differ from OSS refs when refs are from YAML/sequence-only:
     # OSS schema builds StructureV2.coords from atoms["coords"], which is (0,0,0) in parse_polymer;
@@ -520,18 +605,27 @@ def process_atom_features(
     coords = coords - center[:, None]
     backbone_feat_index_t = torch.from_numpy(backbone_feat_index).long()
 
+    # Pad the atoms to a multiple of the window size, or to max_atoms if given. Computed before the one-hots
+    # since the atom-token maps are built at the padded size. If atom_idx exceeds max_atoms, pad_len_atom is
+    # negative and nothing is padded or truncated.
+    pad_len_atom = ((atom_idx - 1) // atoms_per_window_queries + 1) * atoms_per_window_queries - atom_idx
+    if max_atoms is not None:
+        pad_len_atom = max_atoms - atom_idx
+    n_padded_atoms = atom_idx + max(pad_len_atom, 0)
+
     backbone_feat_index_t = one_hot(
         backbone_feat_index_t,
         num_classes=1 + len(protein_backbone_atom_index) + len(nucleic_backbone_atom_index),
     )
     ref_atom_name_chars = one_hot(ref_atom_name_chars, num_classes=64)
     ref_element = one_hot(ref_element, num_classes=num_elements)
-    atom_to_token_t = one_hot(atom_to_token_t, num_classes=n_tokens)
-    token_to_rep_atom_t = one_hot(token_to_rep_atom_t, num_classes=atom_idx)
+    # The atom-token maps are N_atom x N_token: built at their padded size, as padding would copy them.
+    # atom_to_token is [n_padded_atoms, n_tokens] and token_to_rep_atom [n_tokens, n_padded_atoms]; their padded
+    # atom rows and columns are zero, as pad_dim would leave them.
+    atom_to_token_t = torch.zeros(n_padded_atoms, n_tokens, dtype=torch.long)
+    atom_to_token_t[torch.arange(atom_idx), torch.tensor(atom_to_token, dtype=torch.long)] = 1
+    token_to_rep_atom_t = one_hot(torch.tensor(token_to_rep_atom, dtype=torch.long), num_classes=n_padded_atoms)
 
-    pad_len_atom = ((atom_idx - 1) // atoms_per_window_queries + 1) * atoms_per_window_queries - atom_idx
-    if max_atoms is not None:
-        pad_len_atom = max_atoms - atom_idx
     if pad_len_atom > 0:
         pad_mask = pad_dim(pad_mask, 0, pad_len_atom)
         ref_pos = pad_dim(ref_pos, 0, pad_len_atom)
@@ -543,8 +637,6 @@ def process_atom_features(
         backbone_feat_index_t = pad_dim(backbone_feat_index_t, 0, pad_len_atom)
         ref_space_uid_t = pad_dim(ref_space_uid_t, 0, pad_len_atom)
         coords = pad_dim(coords, 1, pad_len_atom)
-        atom_to_token_t = pad_dim(atom_to_token_t, 0, pad_len_atom)
-        token_to_rep_atom_t = pad_dim(token_to_rep_atom_t, 1, pad_len_atom)
         bfactor = pad_dim(bfactor, 0, pad_len_atom)
         plddt = pad_dim(plddt, 0, pad_len_atom)
         atom_idx += pad_len_atom

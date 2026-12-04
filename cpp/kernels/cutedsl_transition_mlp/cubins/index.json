@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "dce660809593a06469e41ca1a691ec87d9756883404d44554efc5d388fb3cac0",
+  "compile_fingerprint": "8c722ca609885d1fb1a3895cc26cc5ac22f65bb1f8159bbdbf5c6486041b2e03",
   "family": "transition_mlp",
   "format": "bioir-cubin-pack-v2",
   "packs": {

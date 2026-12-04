@@ -22,6 +22,7 @@ their images.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 
 import pytest
 import torch
@@ -31,7 +32,19 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k2 import _config as k2_config
 from bionemo_ir._torch.custom_ops.trimul_kf_k2 import cutedsl as k2_cutedsl
 from tests._torch import skip_if_not_sm100_family, source_module_available
 
-from .test_trimul_kf import _ATOL, _k1_reference, _k2_reference, _problem, library_carries
+from .test_trimul_kf import (
+    _ATOL,
+    _K2_REFERENCE_PLANES,
+    _K2_REFERENCE_ROWS,
+    _REFERENCE_ROWS,
+    _assert_k2_matches_reference,
+    _k1_reference,
+    _k2_reference,
+    _problem,
+    _release_cuda_cache,
+    _skip_without_room_bytes,
+    library_carries,
+)
 
 _T = k2_config.TrimulKFK2Sm100Tile
 _SM100_FAMILY = (100, 103)
@@ -46,10 +59,15 @@ _requires_source = pytest.mark.skipif(
 _PAD = 64
 
 
+@pytest.fixture(autouse=True)
+def _clear_large_cuda_cache():
+    yield
+    _release_cuda_cache()
+
+
 def _k1_planes(B: int, N: int, C: int, D: int, lengths: str, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """K1's fp32 reference ``a``, ``b`` of a ``(C, D)`` problem as dense bf16 ``[B, D, N, N]`` planes."""
-    a, b = _k1_reference(_problem(B, N, C, True, lengths, seed=seed, D=D))
-    return a.to(torch.bfloat16).contiguous(), b.to(torch.bfloat16).contiguous()
+    return _k1_reference(_problem(B, N, C, True, lengths, seed=seed, D=D), dtype=torch.bfloat16)
 
 
 def _masked_planes(B: int, N: int, D: int, lengths: str, seed: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
@@ -62,7 +80,10 @@ def _masked_planes(B: int, N: int, D: int, lengths: str, seed: int = 0) -> tuple
     elif lengths == "random":
         seqlen = torch.randint(0, N + 1, (B, N), device="cuda", generator=generator)
     mask = (torch.arange(N, device="cuda") < seqlen[..., None]).unsqueeze(1)
-    a, b = ((torch.randn(B, D, N, N, device="cuda", generator=generator) * 0.5 * mask).to(torch.bfloat16) for _ in "ab")
+    a, b = (
+        torch.empty(B, D, N, N, device="cuda", dtype=torch.bfloat16).normal_(std=0.5, generator=generator).mul_(mask)
+        for _ in "ab"
+    )
     return a, b
 
 
@@ -75,10 +96,11 @@ def _padded(t: torch.Tensor, pitch: int) -> torch.Tensor:
     return view
 
 
-def _layouts(a: torch.Tensor, b: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Dense planes and planes padded to whole lines."""
+def _layouts(a: torch.Tensor, b: torch.Tensor) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+    """Dense planes and planes padded to whole lines, one layout at a time."""
+    yield a, b
     pitch = -(-a.shape[-1] // _PAD) * _PAD
-    return [(a, b), (_padded(a, pitch), _padded(b, pitch))]
+    yield _padded(a, pitch), _padded(b, pitch)
 
 
 def _op(D: int, outgoing: bool) -> k2.TrimulKFK2Op:
@@ -87,9 +109,9 @@ def _op(D: int, outgoing: bool) -> k2.TrimulKFK2Op:
     return op
 
 
-def _assert_matches(prod: torch.Tensor, reference: torch.Tensor) -> None:
-    assert prod.shape == reference.shape and prod.dtype == torch.bfloat16 and prod.is_contiguous()
-    torch.testing.assert_close(prod.float(), reference, atol=_ATOL, rtol=1e-2)
+def _k2_reference_bytes(N: int) -> int:
+    """Peak fp32 bytes held by one chunk of ``_assert_k2_matches_reference``."""
+    return 4 * _K2_REFERENCE_PLANES * N * (N + 4 * min(N, _K2_REFERENCE_ROWS))
 
 
 # --- selection and configs (no GPU work) ---------------------------------------------------------------------------
@@ -340,10 +362,15 @@ def test_cubin_matches_source_on_this_gpu(N, D, outgoing, monkeypatch):
 
     if not library_carries("trimul_kf_k2", SM_VERSION):
         pytest.skip(f"this build's CUBIN library carries no SM{SM_VERSION} K2 images")
+    pitch = -(-N // _PAD) * _PAD
+    _skip_without_room_bytes(2 * D * (2 * pitch * pitch + 2 * N * N))
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     op = _op(D, outgoing)
     a, b = _masked_planes(1, N, D, "random", seed=N)
-    for aa, bb in _layouts(a, b):
+    for padded in (False, True):
+        if padded:
+            a = _padded(a, pitch)
+            b = _padded(b, pitch)
         products = []
         for force in (False, True):
             if force:
@@ -352,12 +379,13 @@ def test_cubin_matches_source_on_this_gpu(N, D, outgoing, monkeypatch):
                 monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
             cache: dict = {}
             monkeypatch.setattr(k2_cutedsl.TrimulKFK2CuTe, "_compiled_cache", cache)
-            products.append(op(aa, bb).clone())
+            products.append(op(a, b))
             assert all(
                 isinstance(executable, k2_cutedsl.TrimulKFK2Sm100CubinExecutable) == force
                 for executable in cache.values()
             )
         assert torch.equal(products[0], products[1])
+        del products
 
 
 @pytest.mark.parametrize("outgoing", [True, False], ids=["out", "in"])
@@ -371,10 +399,9 @@ def test_tiny_planes_match_reference(N, B, D, outgoing, monkeypatch):
     skip_if_not_sm100_family(sm107=True)
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     a, b = _k1_planes(B, N, D, D, "full" if B == 1 else "random", seed=N)
-    reference = _k2_reference(a, b, outgoing)
     op = _op(D, outgoing)
     for aa, bb in _layouts(a, b):
-        _assert_matches(op(aa, bb), reference)
+        _assert_k2_matches_reference(op(aa, bb), aa, bb, outgoing)
 
 
 # (B, N, C, D, lengths): every K2_B0 tile in its N range (1-SM CTAs alone and in pairs along N), K2_B1 with a static
@@ -420,12 +447,19 @@ def test_shipped_tiles_match_reference(case, monkeypatch):
     skip_if_not_sm100_family(sm107=True)
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     B, N, C, D, lengths = case
+    pitch = -(-N // _PAD) * _PAD
+    k1_peak = 2 * B * N * N * C + 4 * B * D * N * N + 4 * _REFERENCE_ROWS * N * (8 * D + 2 * C)
+    k2_peak = 2 * B * D * (2 * pitch * pitch + N * N) + _k2_reference_bytes(N)
+    _skip_without_room_bytes(max(k1_peak, k2_peak))
     a, b = _k1_planes(B, N, C, D, lengths, seed=N)
-    for outgoing in (True, False):
-        reference = _k2_reference(a, b, outgoing)
-        op = _op(D, outgoing)
-        for aa, bb in _layouts(a, b):
-            _assert_matches(op(aa, bb), reference)
+    for padded in (False, True):
+        if padded:
+            a = _padded(a, pitch)
+            b = _padded(b, pitch)
+        for outgoing in (True, False):
+            prod = _op(D, outgoing)(a, b)
+            _assert_k2_matches_reference(prod, a, b, outgoing)
+            del prod
 
 
 @pytest.mark.parametrize("case", _LARGE_CASES, ids=_case_id)
@@ -434,16 +468,23 @@ def test_large_n_tiles_match_reference(case, monkeypatch):
     skip_if_not_sm100_family(sm107=True)
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     B, N, D, lengths = case
+    pitch = -(-N // _PAD) * _PAD
+    _skip_without_room_bytes(2 * B * D * (2 * pitch * pitch + N * N) + _k2_reference_bytes(N))
     a, b = _masked_planes(B, N, D, lengths, seed=N)
     pair, quad = _T("K2_B1", clc=True), _T("K2_B1", tile_n=224, cluster_n=2, clc=True)
+    ops = {}
     for outgoing in (True, False):
         op = _op(D, outgoing)
         assert op.select(N) == (k2_config.least_padding((pair, quad), N) if outgoing else _T("K2_B2", tail_w=32))
-        reference = _k2_reference(a, b, outgoing)
-        for aa, bb in _layouts(a, b):
-            _assert_matches(op(aa, bb), reference)
-        del reference
-        torch.cuda.empty_cache()
+        ops[outgoing] = op
+    for padded in (False, True):
+        if padded:
+            a = _padded(a, pitch)
+            b = _padded(b, pitch)
+        for outgoing in (True, False):
+            prod = ops[outgoing](a, b)
+            _assert_k2_matches_reference(prod, a, b, outgoing)
+            del prod
 
 
 @pytest.mark.parametrize("outgoing", [True, False], ids=["out", "in"])
@@ -547,7 +588,7 @@ def test_k2_reads_dense_and_padded_planes_and_refuses_others(outgoing, monkeypat
     assert op.accepts(a, b)
     prod = op(a, b)
     assert torch.equal(prod, op(a.contiguous(), b.contiguous()))
-    _assert_matches(prod, _k2_reference(a, b, outgoing))
+    _assert_k2_matches_reference(prod, a, b, outgoing)
     assert not op.accepts(a, b.contiguous())
     odd = torch.empty(2, D, N, N + 4, device="cuda", dtype=torch.bfloat16)[..., :N]
     assert not op.accepts(odd, odd)

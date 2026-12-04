@@ -27,7 +27,19 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _config as k3_config
 from bionemo_ir._torch.custom_ops.trimul_kf_k3.cutedsl import TrimulKFK3CuTe
 from tests._torch import skip_if_not_sm100_family, source_module_available
 
-from .test_trimul_kf import _ATOL, _EPS, _float, _k1_reference, _k2_reference, _k3_reference, _problem, library_carries
+from .test_trimul_kf import (
+    _EPS,
+    _K2_REFERENCE_PLANES,
+    _K2_REFERENCE_ROWS,
+    _REFERENCE_ROWS,
+    _assert_k3_matches_reference,
+    _k1_reference,
+    _k2_reference,
+    _problem,
+    _release_cuda_cache,
+    _skip_without_room_bytes,
+    library_carries,
+)
 
 _VARIANTS = {(32, 32): "K3_B0", (64, 64): "K3_B0", (128, 128): "K3_B0", (256, 256): "K3_B1", (384, 256): "K3_B2"}
 # (variant, largest token count) a width runs below its _VARIANTS entry: K3_B0 with the two-tile x ring
@@ -82,12 +94,29 @@ def _fold(problem: dict) -> k3.TrimulKFOutputFold:
     )
 
 
+@pytest.fixture(autouse=True)
+def _clear_large_cuda_cache():
+    yield
+    _release_cuda_cache()
+
+
 def _k3_problem(B: int, N: int, C: int, D: int, lengths: str, has_bias: bool, seed: int = 0):
     """A K3 problem: the chain problem, its fp32-reference product in bf16 and the output fold."""
     problem = _problem(B, N, C, has_bias, lengths, seed=seed, D=D)
-    a, b = _k1_reference(problem)
-    prod = _k2_reference(a.to(torch.bfloat16), b.to(torch.bfloat16), True).to(torch.bfloat16).contiguous()
+    a, b = _k1_reference(problem, dtype=torch.bfloat16)
+    prod = _k2_reference(a, b, True, dtype=torch.bfloat16)
     return problem, prod, _fold(problem)
+
+
+def _k3_problem_bytes(B: int, N: int, C: int, D: int, outputs: int = 1, reference: bool = True) -> int:
+    """Peak GPU bytes held while building a K3 problem and running/checking K3."""
+    k1_peak = 2 * B * N * N * C + 4 * B * D * N * N + 4 * _REFERENCE_ROWS * N * (8 * D + 2 * C)
+    k2_peak = (
+        2 * B * N * N * C + 6 * B * D * N * N + 4 * _K2_REFERENCE_PLANES * N * (N + 2 * min(N, _K2_REFERENCE_ROWS))
+    )
+    k3_ref = 4 * _REFERENCE_ROWS * N * (4 * C + 2 * D) if reference else 0
+    k3_peak = 2 * B * N * N * C * (1 + outputs) + 2 * B * D * N * N + k3_ref
+    return max(k1_peak, k2_peak, k3_peak)
 
 
 def _op(C: int, D: int, residual: bool) -> k3.TrimulKFK3Op:
@@ -112,10 +141,11 @@ def _skip_unless_sm100_source() -> None:
 def test_k3_matches_reference(case, residual):
     _skip_unless_sm100_source()
     B, N, C, D, lengths, has_bias = case
+    _skip_without_room_bytes(_k3_problem_bytes(B, N, C, D))
     problem, prod, fold = _k3_problem(B, N, C, D, lengths, has_bias)
     out = _run(_op(C, D, residual), prod, problem, fold, residual)
     assert out.shape == problem["x"].shape and out.dtype == torch.bfloat16
-    torch.testing.assert_close(out.float(), _k3_reference(prod, problem, residual), atol=_ATOL, rtol=0)
+    _assert_k3_matches_reference(out, prod, problem, residual)
 
 
 @pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
@@ -125,32 +155,7 @@ def test_k3_tiny_token_counts_match_reference(B, N, C, D, residual):
     _skip_unless_sm100_source()
     problem, prod, fold = _k3_problem(B, N, C, D, "random", True, seed=N)
     out = _run(_op(C, D, residual), prod, problem, fold, residual)
-    torch.testing.assert_close(out.float(), _k3_reference(prod, problem, residual), atol=_ATOL, rtol=0)
-
-
-def _reference_rows(prod, x, out_seqlen, problem, residual: bool, i0: int, i1: int) -> torch.Tensor:
-    """``_k3_reference`` on rows ``i0:i1`` of every batch; K3 is row-local."""
-    N, C, D = x.shape[1], x.shape[-1], prod.shape[1]
-    xr = x[:, i0:i1].float()
-    products = torch.nn.functional.layer_norm(
-        prod[:, :, i0:i1].float().permute(0, 2, 3, 1),
-        (D,),
-        problem["norm_out_weight"].float(),
-        problem["norm_out_bias"].float(),
-        _EPS,
-    )
-    normed = torch.nn.functional.layer_norm(
-        xr, (C,), problem["norm_in_weight"].float(), problem["norm_in_bias"].float(), _EPS
-    )
-    update = torch.nn.functional.linear(
-        products, problem["p_out_weight"].float(), _float(problem["p_out_bias"])
-    ) * torch.sigmoid(
-        torch.nn.functional.linear(normed, problem["g_out_weight"].float(), _float(problem["g_out_bias"]))
-    )
-    if not residual:
-        return update
-    mask = torch.arange(N, device=x.device) < out_seqlen[:, i0:i1, None]
-    return (xr + update) * mask[..., None]
+    _assert_k3_matches_reference(out, prod, problem, residual)
 
 
 @pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
@@ -164,15 +169,12 @@ def test_k3_large_n_masked_repeats_are_bit_identical(N, C, lengths, residual):
     """
     _skip_unless_sm100_source()
     D = 256
-    torch.cuda.empty_cache()
-    needed = N * N * (8 * C + 2 * D) + 16 * 256 * N * (C + D)  # x, two outputs, product, reference rows
-    if torch.cuda.mem_get_info()[0] < needed + needed // 4:
-        pytest.skip(f"needs {needed / 2**30:.1f} GiB of free GPU memory")
+    _skip_without_room_bytes(N * N * (6 * C + 2 * D) + 4 * _REFERENCE_ROWS * N * (4 * C + 2 * D))
     problem = _problem(1, 8, C, True, "full", seed=C, D=D)
     fold = _fold(problem)
     generator = torch.Generator(device="cuda").manual_seed(N + C)
-    x = torch.randn(1, N, N, C, generator=generator, device="cuda").to(torch.bfloat16)
-    prod = (torch.randn(1, D, N, N, generator=generator, device="cuda") * 4).to(torch.bfloat16)
+    x = torch.empty(1, N, N, C, device="cuda", dtype=torch.bfloat16).normal_(generator=generator)
+    prod = torch.empty(1, D, N, N, device="cuda", dtype=torch.bfloat16).normal_(std=4.0, generator=generator)
     if lengths == "tail":
         seqlen = torch.full((1, N), N - 5, dtype=torch.int32, device="cuda")
         seqlen[:, N - 5 :] = 0
@@ -180,11 +182,7 @@ def test_k3_large_n_masked_repeats_are_bit_identical(N, C, lengths, residual):
         seqlen = torch.randint(0, N + 1, (1, N), generator=generator, device="cuda", dtype=torch.int32)
     op = _op(C, D, residual)
     first = op(prod, x, fold, None, _EPS, residual=residual, actual_seqlen=seqlen if residual else None)
-    for i0 in range(0, N, 256):
-        i1 = min(N, i0 + 256)
-        reference = _reference_rows(prod, x, seqlen, problem, residual, i0, i1)
-        torch.testing.assert_close(first[:, i0:i1].float(), reference, atol=_ATOL, rtol=0)
-        del reference
+    _assert_k3_matches_reference(first, prod, {**problem, "x": x, "out_seqlen": seqlen}, residual)
     for _ in range(3):
         again = op(prod, x, fold, None, _EPS, residual=residual, actual_seqlen=seqlen if residual else None)
         assert torch.equal(again, first)
@@ -279,6 +277,7 @@ def test_cubin_matches_source_on_this_gpu(B, N, C, D, residual, monkeypatch):
 
     if not library_carries("trimul_kf_k3", SM_VERSION):
         pytest.skip(f"this build's CUBIN library carries no SM{SM_VERSION} K3 images")
+    _skip_without_room_bytes(_k3_problem_bytes(B, N, C, D, outputs=2, reference=False))
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     problem, prod, fold = _k3_problem(B, N, C, D, "random", True, seed=N)
     op = k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, residual)
@@ -288,7 +287,7 @@ def test_cubin_matches_source_on_this_gpu(B, N, C, D, residual, monkeypatch):
             monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
         cache: dict = {}
         monkeypatch.setattr(TrimulKFK3CuTe, "_compiled_cache", cache)
-        outputs.append(_run(op, prod, problem, fold, residual).clone())
+        outputs.append(_run(op, prod, problem, fold, residual))
         assert (
             all(type(executable).__name__ == "TrimulKFK3Sm100CubinExecutable" for executable in cache.values()) == force
         )

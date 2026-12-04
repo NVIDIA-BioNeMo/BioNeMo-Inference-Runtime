@@ -47,6 +47,7 @@ from bionemo_ir.data.schemas import (
 from bionemo_ir.data.schemas.design import is_annotated_or_atom_array
 from bionemo_ir.experimental.workflows.adapter import DEFAULT_ADAPTER, get_adapter
 from bionemo_ir.experimental.workflows.candidates import Candidate
+from bionemo_ir.experimental.workflows.collectors.registry import CollectorSpec
 from bionemo_ir.experimental.workflows.contracts import (
     DEFAULT_ENGINE_NAME,
     CostModel,
@@ -73,7 +74,7 @@ from bionemo_ir.experimental.workflows.scorers import (
     OracleScorer,
     default_metrics_request,
 )
-from bionemo_ir.experimental.workflows.stage import StageConfigBase, load_plugins
+from bionemo_ir.experimental.workflows.stage import CollectorStageConfig, StageConfigBase, load_plugins
 
 
 class StrictModel(BaseModel):
@@ -108,11 +109,18 @@ class StagesSpec(StrictModel):
     stage_configs: ClassVar[Mapping[str, type[StageConfigBase]]] = {}
     required_stages: ClassVar[tuple[str, ...]] = ()
 
+    collector: bool | CollectorStageConfig = Field(
+        default=True,
+        description="Settings for the collector stage running before adapter prep stages when collectors are configured.",
+    )
+
     @field_validator("*", mode="before")
     @classmethod
     def _coerce_stage_section(cls, value: Any, info: ValidationInfo) -> Any:
         name = info.field_name or ""
         stage_cls = cls.stage_configs.get(name)
+        if stage_cls is None and name == "collector":
+            stage_cls = CollectorStageConfig
         if stage_cls is None:
             return value
         if isinstance(value, Mapping):
@@ -481,10 +489,15 @@ class WorkflowConfig(StrictModel):
     schema_version: Literal[1] = Field(default=1, description="Version of this configuration schema.")
     plugins: tuple[str, ...] = Field(
         default=(),
-        description="Modules to import before this configuration resolves its adapter, program kinds and providers, "
-        "and in the worker of every stage before it builds. A plugin registers what a model or a program needs "
-        "(a factory, an adapter, a program spec) when it is imported. Importing runs its code, so a configuration "
-        "that names plugins is as trusted as a script.",
+        description="Modules to import before this configuration resolves its adapter, collectors, program kinds and "
+        "providers, and in the worker of every stage before it builds. A plugin registers what a model, collector, or "
+        "program needs when it is imported. Importing runs its code, so a configuration that names plugins is as "
+        "trusted as a script.",
+    )
+    collectors: tuple[CollectorSpec, ...] = Field(
+        default=(),
+        description="Ordered data collectors that run before adapter prep stages to populate missing inputs "
+        "(such as MSAs, templates, structures, or custom plugin collectors).",
     )
     adapter: str | None = Field(
         default=None,
@@ -622,6 +635,9 @@ class WorkflowConfig(StrictModel):
             get_adapter(spec.family).validate_engine(spec)
         for name, scorer in self.scorers.items():
             scorer.check(name)
+        for collector in self.collectors:
+            if collector.enabled:
+                collector.check()
         adapter.validate(primary, self.program, self.stages, self.execution, self.scorers)
         _validate_program_scorers(built_program, self.scorers)
         return self

@@ -130,8 +130,8 @@ and workload. Pass the returned config when constructing the model or as
 `ExecutionSpec` configures the executor (`backend`, `batch_size`, Ray
 worker counts). `FoldingEngineSpec` adds the model key, `engine_kwargs`,
 `runtime_args`, and `metadata`, while `FoldingStagesSpec` configures each
-stage (`parser`, `tokenizer`, `feature_generator`, `engine`, `writer`). Those
-five stage configs all inherit `StageConfigBase`.
+stage (`collector`, `parser`, `tokenizer`, `feature_generator`, `engine`,
+`writer`). Those stage configs all inherit `StageConfigBase`.
 
 ```mermaid
 classDiagram
@@ -139,7 +139,7 @@ classDiagram
     WorkflowConfig *-- FoldingStagesSpec
     WorkflowConfig *-- ExecutionSpec
     StageConfigBase <|-- StageConfig
-    FoldingStagesSpec --> StageConfig : five stages
+    FoldingStagesSpec --> StageConfig : five stages plus optional collector
 ```
 
 Each stage field accepts `bool`, `dict`, or a typed `*StageConfig`.
@@ -149,8 +149,12 @@ uses: copy a typed config, wrap a `bool`, or parse a `dict`, then fill
 `None` fields from `ExecutionSpec` (`batch_size`, `concurrency`,
 `runtime_env`, `model_source`).
 
-`build_workflow` always runs all five folding stages. `False` and
-`enabled=False` are rejected.
+`build_workflow` always runs all five folding stages (`False` and
+`enabled=False` are rejected for them). `stages.collector`
+(`CollectorStageConfig`) is optional: it runs before `prep_stages` whenever
+`WorkflowConfig.collectors` has enabled specs and `stages.collector` is not
+`False` or `enabled=False`. Refer to
+[Fill MSAs and Templates with Collectors][collectors].
 
 Stage extras: `init_context` on tokenizer / feature generator (set a default
 `random_seed` on the **feature-generator** stage; a row-level seed overrides
@@ -161,7 +165,8 @@ it), `output_path` / `format` on the writer,
 ```text
 WorkflowConfig
   ├─ FoldingEngineSpec     → model_source, runtime_args, engine_kwargs.config → EngineConfig
-  ├─ FoldingStagesSpec     → five *StageConfig specs
+  ├─ collectors            → ordered CollectorSpec plugins ("msa", "templates", custom)
+  ├─ FoldingStagesSpec     → five *StageConfig specs plus optional collector
   └─ ExecutionSpec         → backend, batch_size, concurrency, Ray settings
 ```
 
@@ -175,5 +180,6 @@ WorkflowConfig
 [api]: api.md
 [architecture]: architecture.md
 [build-workflow]: api.md#build_workflow
+[collectors]: ../advanced/collect-inputs.md
 [cuda-graphs]: api.md#cuda-graphs
 [support-matrix]: support-matrix.md

@@ -14,7 +14,8 @@ at [docs.nvidia.com/bionemo/inference-runtime][site].
 - [`quickstart.md`](quickstart.md) — serial Boltz-2 prediction
 - [`ray.md`](ray.md) — multi-GPU Boltz-2 prediction
 - [`advanced/`](advanced/) — accelerate a custom model, port a model or data
-  pipeline, validate a ported pipeline, and use the RFProteína numerical engine
+  pipeline, validate a ported pipeline, fill MSAs and templates with
+  collectors, and use the RFProteína numerical engine
 - [`dev.md`](dev.md) — build, test, and contribute
 - [`coding.md`](coding.md) — style, naming, and tooling
 - [`contributing.md`](contributing.md),

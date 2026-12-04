@@ -80,6 +80,9 @@ navigation:
           - page: Validate a Ported Pipeline
             path: ../docs/advanced/validate-data-pipeline.md
             slug: validate-data-pipeline
+          - page: Fill MSAs and Templates with Collectors
+            path: ../docs/advanced/collect-inputs.md
+            slug: collect-inputs
       - section: Developer Reference
         skip-slug: true
         collapsed: true

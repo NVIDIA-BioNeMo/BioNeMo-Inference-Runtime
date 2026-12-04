@@ -28,7 +28,15 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k1 import cutedsl as k1_cutedsl
 from bionemo_ir._torch.custom_ops.trimul_kf_k1 import ops as k1_ops
 from tests._torch import skip_if_not_sm100_family, source_module_available
 
-from .test_trimul_kf import _ATOL, _EPS, _k1_reference, _problem, library_carries
+from .test_trimul_kf import (
+    _EPS,
+    _REFERENCE_ROWS,
+    _assert_k1_matches_reference,
+    _problem,
+    _release_cuda_cache,
+    _skip_without_room_bytes,
+    library_carries,
+)
 
 _SOURCE = "bionemo_ir._torch.custom_ops.trimul_kf_k1._source"
 _requires_source = pytest.mark.skipif(not source_module_available(_SOURCE), reason="needs the K1 kernel sources")
@@ -102,6 +110,12 @@ def _op(C: int, D: int, monkeypatch: pytest.MonkeyPatch) -> k1.TrimulKFK1Op:
     return op
 
 
+@pytest.fixture(autouse=True)
+def _clear_large_cuda_cache():
+    yield
+    _release_cuda_cache()
+
+
 # --- kernels against the fp32 reference ---------------------------------------------------------------------------
 
 
@@ -111,17 +125,22 @@ def test_k1_matches_reference(case, monkeypatch):
     statistics for the SM100 K3."""
     B, N, C, D, has_bias, lengths = case
     op = _op(C, D, monkeypatch)
-    problem = _problem(B, N, C, has_bias, lengths, seed=N + C, D=D)
     selection = op.select(N)
+    P = selection.ab_pitch(N)
+    _skip_without_room_bytes(2 * B * N * N * C + 4 * B * D * P * P + 4 * _REFERENCE_ROWS * N * (10 * D + 2 * C))
+    problem = _problem(B, N, C, has_bias, lengths, seed=N + C, D=D)
     a, b, stats = op(problem["x"], problem["seqlen"], _fold(problem), _EPS)
     assert stats is None
     assert a.shape == b.shape == (B, D, N, N) and a.dtype == b.dtype == torch.bfloat16
-    assert a.stride() == b.stride() and a.stride(2) == selection.ab_pitch(N)
-    a_ref, b_ref = _k1_reference(problem)
-    torch.testing.assert_close(a.float(), a_ref, atol=_ATOL, rtol=1e-2)
-    torch.testing.assert_close(b.float(), b_ref, atol=_ATOL, rtol=1e-2)
-    masked = ~(torch.arange(N, device=a.device) < problem["seqlen"].reshape(B, N, 1))
-    assert not a.permute(0, 2, 3, 1)[masked].any() and not b.permute(0, 2, 3, 1)[masked].any()
+    assert a.stride() == b.stride() and a.stride(2) == P
+    _assert_k1_matches_reference(a, b, problem)
+    cols = torch.arange(N, device=a.device)
+    for item in range(B):
+        for start in range(0, N, _REFERENCE_ROWS):
+            rows = slice(start, start + _REFERENCE_ROWS)
+            masked = ~(cols < problem["seqlen"][item, rows, None])
+            assert not a[item, :, rows].permute(1, 2, 0)[masked].any()
+            assert not b[item, :, rows].permute(1, 2, 0)[masked].any()
 
 
 @pytest.mark.parametrize(
@@ -189,6 +208,8 @@ def test_cubin_matches_source_on_this_gpu(B, N, C, D, monkeypatch):
     sm = op.backend._sm_version
     if not library_carries("trimul_kf_k1", sm):
         pytest.skip(f"this build's CUBIN library carries no SM{sm} K1 images")
+    P = op.select(N).ab_pitch(N)
+    _skip_without_room_bytes(2 * B * N * N * C + 8 * B * D * P * P)
     problem = _problem(B, N, C, True, "random", seed=N, D=D)
     fold = _fold(problem)
     outputs = []
@@ -198,7 +219,7 @@ def test_cubin_matches_source_on_this_gpu(B, N, C, D, monkeypatch):
         cache: dict = {}
         monkeypatch.setattr(k1_cutedsl.TrimulKFK1CuTe, "_compiled_cache", cache)
         a, b, _ = op(problem["x"], problem["seqlen"], fold, _EPS)
-        outputs.append((a.clone(), b.clone()))
+        outputs.append((a, b))
         assert all(
             isinstance(executable, k1_cutedsl.TrimulKFK1Sm100CubinExecutable) == force for executable in cache.values()
         )

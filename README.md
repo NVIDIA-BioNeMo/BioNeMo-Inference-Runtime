@@ -161,6 +161,8 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
   API and usage for the RFProteína numerical engine
 - [Port a data pipeline](docs/advanced/port-data-pipeline.md) — run a new model
   family through `build_workflow`
+- [Fill MSAs and templates with collectors](docs/advanced/collect-inputs.md) —
+  fetch MSAs, templates, and custom inputs automatically before preprocessing
 - [Validate a ported pipeline](docs/advanced/validate-data-pipeline.md) —
   feature equivalence and end-to-end accuracy against upstream
 - [Developer guide](docs/dev.md) — build, test, stage weights, contribute

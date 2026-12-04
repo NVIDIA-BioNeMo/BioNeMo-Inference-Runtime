@@ -44,10 +44,12 @@ and the *upstream pipeline* is its code.
 
 ## How the Data Path Works
 
-Every request passes through five stages. All models share the parser and
-the writer. Your pipeline supplies the model-specific parts of the tokenizer,
-feature, and engine stages. The following diagram shows the stages and what
-passes between them:
+Every request passes through five stages. An optional `CollectorStage` can run
+before the parser to fetch missing MSAs, templates, or custom inputs; refer to
+[Fill MSAs and Templates with Collectors][collectors]. All models share the
+parser and the writer. Your pipeline supplies the model-specific parts of the
+tokenizer, feature, and engine stages. The following diagram shows the stages
+and what passes between them:
 
 ```mermaid
 flowchart TB
@@ -102,6 +104,7 @@ pretrained config as `config` and passes `metadata` to context generators,
 feature generators, and collators.
 
 [pipeline]: ../ref/architecture.md#workflow-1-the-end-to-end-folding-pipeline
+[collectors]: collect-inputs.md
 
 ### Two Pipeline Shapes
 

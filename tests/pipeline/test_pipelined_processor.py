@@ -708,3 +708,97 @@ def test_worker_closes_all_stage_udfs_when_one_close_raises() -> None:
         pipelined._serve(stages, requests, results, shared_memory=False, prepared=prepared)
 
     assert closed == ["third", "second", "first"]
+
+
+def test_slice_batch_row_slices_lists_and_ndarrays() -> None:
+    arr_1d = np.array([10, 20, 30], dtype=np.int64)
+    arr_2d = np.arange(6, dtype=np.float32).reshape(3, 2)
+    scalar_arr = np.array(7)
+    batch = {
+        "arr_1d": arr_1d,
+        "arr_2d": arr_2d,
+        "items": ["a", "b", "c"],
+        "scalar_arr": scalar_arr,
+        "meta": "shared",
+    }
+
+    row1 = PipelinedSerialProcessor._slice_batch_row(batch, 1)
+    assert isinstance(row1["arr_1d"], np.ndarray) and row1["arr_1d"].shape == (1,)
+    assert np.array_equal(row1["arr_1d"], np.array([20], dtype=np.int64))
+    assert not np.shares_memory(row1["arr_1d"], arr_1d)
+    assert isinstance(row1["arr_2d"], np.ndarray) and row1["arr_2d"].shape == (1, 2)
+    assert np.array_equal(row1["arr_2d"], np.array([[2.0, 3.0]], dtype=np.float32))
+    assert not np.shares_memory(row1["arr_2d"], arr_2d)
+    assert row1["items"] == ["b"]
+    assert row1["scalar_arr"] is scalar_arr
+    assert row1["meta"] == "shared"
+
+    last = PipelinedSerialProcessor._slice_batch_row(batch, -1)
+    assert np.array_equal(last["arr_1d"], np.array([30], dtype=np.int64))
+    assert last["items"] == ["c"]
+
+    with pytest.raises(IndexError):
+        PipelinedSerialProcessor._slice_batch_row(batch, 3)
+    with pytest.raises(IndexError):
+        PipelinedSerialProcessor._slice_batch_row(batch, -4)
+
+
+class _ArrayBatchCollectorUDF(StatefulStageUDF):
+    async def udf_for_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        values = batch["value"]
+        return {
+            "scores": np.asarray(values, dtype=np.float32) * 10.0,
+            "features": np.stack([np.array([v, v + 1], dtype=np.int64) for v in values], axis=0),
+            "value": list(values),
+        }
+
+
+class _InspectArrayBatchPrologueUDF(StatefulStageUDF):
+    async def udf_for_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        scores = batch["scores"]
+        features = batch["features"]
+        n = len(batch["value"])
+        return {
+            **batch,
+            "scores_is_ndarray": [isinstance(scores, np.ndarray)] * n,
+            "scores_shape": [tuple(scores.shape)] * n,
+            "features_shape": [tuple(features.shape)] * n,
+        }
+
+
+class _ArrayRowDeviceUDF(StatefulStageUDF):
+    pack_output = False
+
+    async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "value": row["value"],
+            "score": float(row["scores"]),
+            "features": list(row["features"]),
+            "scores_is_ndarray": row["scores_is_ndarray"],
+            "scores_shape": row["scores_shape"],
+            "features_shape": row["features_shape"],
+        }
+
+
+@pytest.mark.parametrize("workers", WORKERS)
+def test_batched_collector_stage_emits_single_row_array_slices(workers: str) -> None:
+    stages = [
+        StatefulStage(fn=_ArrayBatchCollectorUDF, batched_input=True, compute_by_rows=False, batch_size=3),
+        StatefulStage(fn=_InspectArrayBatchPrologueUDF, compute_by_rows=False),
+        StatefulStage(fn=_ArrayRowDeviceUDF, map_batches_kwargs={"num_gpus": 1}),
+    ]
+    records = _records(5)
+    config = ProcessorConfig(model_source="test")
+    expected = SerialProcessor(config, stages)(records)
+
+    with PipelinedSerialProcessor(config, stages, workers=workers) as processor:
+        actual = processor(records)
+
+    assert len(actual) == 5
+    for row, exp in zip(actual, expected, strict=True):
+        assert row["scores_is_ndarray"] is True
+        assert row["scores_shape"] == (1,)
+        assert row["features_shape"] == (1, 2)
+        assert row["value"] == exp["value"]
+        assert row["score"] == exp["score"]
+        assert row["features"] == exp["features"]

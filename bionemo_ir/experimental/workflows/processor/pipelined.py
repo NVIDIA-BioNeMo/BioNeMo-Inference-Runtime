@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import multiprocessing
 import os
 import pickle
@@ -24,7 +26,7 @@ import queue
 import threading
 import traceback
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -37,7 +39,7 @@ from bionemo_ir.experimental.workflows.processor.base import (
     _run_async,
     build_stage_udf,
 )
-from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
+from bionemo_ir.experimental.workflows.stage import CollectorStageUDF, StatefulStage, StatefulStageUDF, _close_owned
 from bionemo_ir.logger import logger
 
 StageGroup = list[tuple[str, StatefulStage]]
@@ -185,14 +187,7 @@ def _serve(
             results.put((index, None, traceback.format_exc()))
         else:
             results.put((index, batch, None))
-    errors: list[BaseException] = []
-    for udf in reversed(udfs):
-        try:
-            udf.close()
-        except BaseException as exc:
-            errors.append(exc)
-    if errors:
-        raise errors[0]
+    _close_owned([udf.close for udf in udfs])
 
 
 def _serve_process(stages_blob: bytes, requests: Any, results: Any, prepared: Any, parent_pid: int) -> None:
@@ -343,23 +338,38 @@ class PipelinedSerialProcessor(SerialProcessor):
         self.prefetch = prefetch
         self._prologue: _StageGroupWorker | None = None
         self._epilogue: _StageGroupWorker | None = None
+        self._collector_udfs: list[StatefulStageUDF] | None = None
         if self.workers == "thread":
             self._start_workers()
             for worker in (self._prologue, self._epilogue):
                 if worker is not None:
                     worker.wait_prepared()
 
-    def _stage_groups(self) -> tuple[StageGroup, StageGroup, StageGroup]:
+    def _split_stage_groups(self) -> tuple[StageGroup, StageGroup, StageGroup, StageGroup]:
         items = list(self.stages.items())
         device = [i for i, (_, stage) in enumerate(items) if stage.map_batches_kwargs.get("num_gpus")]
         if not device:
-            return items, [], []
-        return items[: device[0]], items[device[0] : device[-1] + 1], items[device[-1] + 1 :]
+            return [], items, [], []
+        before_device = items[: device[0]]
+        collector_end = 0
+        while collector_end < len(before_device) and before_device[collector_end][1].batched_input:
+            collector_end += 1
+        return (
+            before_device[:collector_end],
+            before_device[collector_end:],
+            items[device[0] : device[-1] + 1],
+            items[device[-1] + 1 :],
+        )
+
+    def _get_or_create_collector_udfs(self, collector_stages: StageGroup) -> list[StatefulStageUDF]:
+        if self._collector_udfs is None:
+            self._collector_udfs = _build_udfs(collector_stages)
+        return self._collector_udfs
 
     def get_stage_udf(self, name: str) -> StatefulStageUDF:
         """Return a live UDF on the calling thread, such as the engine stage."""
         self.get_stage_by_name(name)
-        _, device_stages, _ = self._stage_groups()
+        _, _, device_stages, _ = self._split_stage_groups()
         if device_stages and name not in dict(device_stages):
             raise ValueError(f"Stage {name} executes in a worker; its live UDF is unavailable")
         return super().get_stage_udf(name)
@@ -373,7 +383,7 @@ class PipelinedSerialProcessor(SerialProcessor):
         return _ThreadWorker(stages)
 
     def _start_workers(self) -> None:
-        prologue_stages, device_stages, epilogue_stages = self._stage_groups()
+        _, prologue_stages, device_stages, epilogue_stages = self._split_stage_groups()
         if not device_stages:
             return
         if self._prologue is None:
@@ -384,17 +394,167 @@ class PipelinedSerialProcessor(SerialProcessor):
     def __call__(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Run all stages on the given records, overlapping CPU stages across requests."""
         self._validate_input_keys(key for record in records for key in record)
-        _, device_stages, _ = self._stage_groups()
+        collector_stages, _, device_stages, _ = self._split_stage_groups()
         if not records or not device_stages:
             return super().__call__(records)
         self._start_workers()
-        batches = [self._rows_to_columnar([record]) for record in records]
         try:
-            outputs = self._run_pipeline(batches, device_stages)
+            if collector_stages:
+                outputs = self._run_streaming_collector_pipeline(records, collector_stages, device_stages)
+            else:
+                batches = [self._rows_to_columnar([record]) for record in records]
+                outputs = self._run_pipeline(batches, device_stages)
         except BaseException:
             self.close(abort=True)
             raise
         return [row for batch in outputs for row in self._columnar_to_rows(batch)]
+
+    @staticmethod
+    def _slice_batch_row(batch: dict[str, Any], index: int) -> dict[str, Any]:
+        sliced: dict[str, Any] = {}
+        for key, value in batch.items():
+            if isinstance(value, list):
+                sliced[key] = [value[index]]
+            elif isinstance(value, np.ndarray) and value.ndim > 0:
+                pos = index + value.shape[0] if index < 0 else index
+                if pos < 0 or pos >= value.shape[0]:
+                    raise IndexError(f"index {index} out of range for column {key!r} of length {value.shape[0]}")
+                sliced[key] = value[pos : pos + 1].copy()
+            else:
+                sliced[key] = value
+        return sliced
+
+    def _run_epilogue(self, outputs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._epilogue is None:
+            return outputs
+        # Preserve batch indices for unnamed output filenames.
+        rows = [row for output in outputs for row in self._columnar_to_rows(output)]
+        batch = self._rows_to_columnar(rows)
+        self._epilogue.submit(0, batch)
+        _, batch = self._epilogue.result()
+        return [batch]
+
+    def _run_streaming_collector_pipeline(
+        self,
+        records: list[dict[str, Any]],
+        collector_stages: StageGroup,
+        device_stages: StageGroup,
+    ) -> list[dict[str, Any]]:
+        count = len(records)
+        prologue, epilogue = self._prologue, self._epilogue
+        if epilogue is not None:
+            epilogue.raise_if_failed()
+
+        collector_udfs = self._get_or_create_collector_udfs(collector_stages)
+        window_size = max(1, collector_stages[0][1].batch_size or self.config.batch_size)
+        stream_udf = (
+            collector_udfs[0] if len(collector_udfs) == 1 and isinstance(collector_udfs[0], CollectorStageUDF) else None
+        )
+
+        ready_queue: queue.Queue[tuple[int, dict[str, Any]] | BaseException | None] = queue.Queue()
+        cancel = threading.Event()
+        cond = threading.Condition()
+        in_flight = 0
+
+        def _emit_ready(global_index: int, single_batch: dict[str, Any]) -> None:
+            nonlocal in_flight
+            with cond:
+                in_flight += 1
+            ready_queue.put((global_index, single_batch))
+
+        def _collector_worker() -> None:
+            try:
+                runner_cm = asyncio.Runner() if stream_udf is not None else contextlib.nullcontext()
+                with runner_cm as runner:
+                    for start in range(0, count, window_size):
+                        if start > 0:
+                            with cond:
+                                cond.wait_for(lambda: cancel.is_set() or in_flight < window_size)
+                        if cancel.is_set():
+                            return
+                        window_rows = [dict(row) for row in records[start : start + window_size]]
+                        if stream_udf is not None and runner is not None:
+                            runner.run(
+                                stream_udf.stream_rows(
+                                    window_rows,
+                                    lambda pos, batch, base=start: _emit_ready(base + pos, batch),
+                                )
+                            )
+                        else:
+                            collected = _run_stages(collector_udfs, self._rows_to_columnar(window_rows))
+                            for pos in range(len(window_rows)):
+                                _emit_ready(start + pos, self._slice_batch_row(collected, pos))
+            except BaseException as exc:  # noqa: BLE001 — forward fatal collector error to caller
+                ready_queue.put(exc)
+            finally:
+                ready_queue.put(None)
+
+        collector_thread = threading.Thread(
+            target=_collector_worker,
+            name="bioir-collector",
+            daemon=True,
+        )
+        collector_thread.start()
+
+        outputs: list[dict[str, Any] | None] = [None] * count
+        try:
+            # Model construction on the first call overlaps with the first collector window.
+            udfs = [self._get_or_create_udf(name, stage) for name, stage in device_stages]
+
+            def _run_device(orig_idx: int, batch: dict[str, Any]) -> None:
+                nonlocal in_flight
+                outputs[orig_idx] = _run_stages(udfs, batch)
+                with cond:
+                    in_flight -= 1
+                    cond.notify_all()
+
+            if prologue is None:
+                for _ in range(count):
+                    item = ready_queue.get()
+                    if item is None:
+                        raise RuntimeError("collector exited before producing all requests")
+                    if isinstance(item, BaseException):
+                        raise item
+                    _run_device(*item)
+            else:
+                in_prologue = 0
+                submitted_to_prologue = 0
+                collector_done = False
+
+                def drain_ready(block: bool) -> None:
+                    nonlocal in_prologue, submitted_to_prologue, collector_done
+                    while not collector_done and in_prologue < self.prefetch + 1 and submitted_to_prologue < count:
+                        try:
+                            item = ready_queue.get(block=block and in_prologue == 0)
+                        except queue.Empty:
+                            return
+                        if item is None:
+                            collector_done = True
+                            return
+                        if isinstance(item, BaseException):
+                            raise item
+                        prologue.submit(*item)
+                        in_prologue += 1
+                        submitted_to_prologue += 1
+
+                for _ in range(count):
+                    drain_ready(block=True)
+                    if in_prologue == 0:
+                        raise RuntimeError("collector exited before producing all requests")
+                    got_idx, prepared = prologue.result()
+                    in_prologue -= 1
+                    drain_ready(block=False)
+                    _run_device(got_idx, prepared)
+        finally:
+            cancel.set()
+            with cond:
+                cond.notify_all()
+            collector_thread.join()
+
+        resolved_outputs = [out for out in outputs if out is not None]
+        if len(resolved_outputs) != count:
+            raise RuntimeError(f"expected {count} collected outputs, got {len(resolved_outputs)}")
+        return self._run_epilogue(resolved_outputs)
 
     def _run_pipeline(self, batches: list[dict[str, Any]], device_stages: StageGroup) -> list[dict[str, Any]]:
         count = len(batches)
@@ -414,7 +574,7 @@ class PipelinedSerialProcessor(SerialProcessor):
         # Model construction on the first call overlaps the prologue of the first requests.
         udfs = [self._get_or_create_udf(name, stage) for name, stage in device_stages]
 
-        outputs: list[dict[str, Any] | None] = [None] * count
+        outputs: list[dict[str, Any]] = []
         for index in range(count):
             if prologue is not None:
                 got, batch = prologue.result()
@@ -423,24 +583,25 @@ class PipelinedSerialProcessor(SerialProcessor):
                 feed(index + 1 + self.prefetch)
             else:
                 batch = batches[index]
-            outputs[index] = _run_stages(udfs, batch)
-        if epilogue is not None:
-            # Preserve batch indices for unnamed output filenames.
-            rows = [row for output in outputs for row in self._columnar_to_rows(output)]
-            batch = self._rows_to_columnar(rows)
-            epilogue.submit(0, batch)
-            _, batch = epilogue.result()
-            return [batch]
-        return outputs
+            outputs.append(_run_stages(udfs, batch))
+        return self._run_epilogue(outputs)
 
     def close(self, abort: bool = False) -> None:
-        """Stop the stage workers and close device-stage UDFs; the next call restarts them."""
-        for worker in (self._prologue, self._epilogue):
-            if worker is not None:
-                worker.close(abort)
-        self._prologue = None
-        self._epilogue = None
-        super().close()
+        """Stop the stage workers and close collector and device-stage UDFs; the next call restarts them."""
+        closers: list[Callable[[], None]] = [super().close]
+        if self._epilogue is not None:
+            epilogue = self._epilogue
+            self._epilogue = None
+            closers.append(lambda w=epilogue: w.close(abort))
+        if self._prologue is not None:
+            prologue = self._prologue
+            self._prologue = None
+            closers.append(lambda w=prologue: w.close(abort))
+        collector_udfs = self._collector_udfs
+        self._collector_udfs = None
+        if collector_udfs is not None:
+            closers.extend(udf.close for udf in collector_udfs)
+        _close_owned(closers)
 
     def __enter__(self) -> PipelinedSerialProcessor:
         return self

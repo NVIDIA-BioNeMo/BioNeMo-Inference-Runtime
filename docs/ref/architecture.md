@@ -77,14 +77,16 @@ Workflow 1.
 
 ## Workflow 1: The End-to-End Folding Pipeline
 
-End-to-end inference runs through five stages. Ray maps them onto a distributed
+End-to-end inference runs through five stages, with an optional collector stage
+in front. Ray maps them onto a distributed
 [Ray Data][ray-data] pipeline; the serial executor runs the same stage UDFs
 sequentially in one process. The stages serve every supported model — per-model
 behavior comes from a factory registry, not from branching inside them.
 
 ```mermaid
 flowchart TD
-    IN[InputRequest JSON<br/>FASTA / A3M MSA] --> P[ParserStage]
+    IN[InputRequest JSON<br/>FASTA / A3M MSA] --> C["CollectorStage<br/>(optional)"]
+    C --> P[ParserStage]
     P --> T[TokenizerStage]
     T --> F[FeatureGeneratorStage]
     F --> E[ProgramStage / FoldingEngine]
@@ -92,13 +94,22 @@ flowchart TD
     W --> OUT[PDB / mmCIF<br/>scores JSON]
 ```
 
-| Stage                   | Turns                    | Into                    | Source                       |
-| ----------------------- | ------------------------ | ----------------------- | ---------------------------- |
-| `ParserStage`           | `InputRequest` + files   | parsed records          | `parser_stage.py`            |
-| `TokenizerStage`        | parsed records           | token context           | `tokenizer_stage.py`         |
-| `FeatureGeneratorStage` | token context            | feature dict of tensors | `feature_generator_stage.py` |
-| `ProgramStage`          | feature dict             | `FoldingOutput`         | `stage.py` / `engine.py`     |
-| `WriterStage`           | `FoldingOutput`          | PDB / mmCIF + scores    | `writer_stage.py`            |
+| Stage                       | Turns                                    | Into                     | Source                       |
+| --------------------------- | ---------------------------------------- | ------------------------ | ---------------------------- |
+| `CollectorStage` (optional) | `InputRequest` without MSAs or templates | `InputRequest` with them | `stage.py` / `collectors/`   |
+| `ParserStage`               | `InputRequest` + files                   | parsed records           | `parser_stage.py`            |
+| `TokenizerStage`            | parsed records                           | token context            | `tokenizer_stage.py`         |
+| `FeatureGeneratorStage`     | token context                            | feature dict of tensors  | `feature_generator_stage.py` |
+| `ProgramStage`              | feature dict                             | `FoldingOutput`          | `stage.py` / `engine.py`     |
+| `WriterStage`               | `FoldingOutput`                          | PDB / mmCIF + scores     | `writer_stage.py`            |
+
+**Collector (optional).** Off unless `WorkflowConfig.collectors` is non-empty.
+When enabled, it runs before `prep_stages` and fills missing external inputs
+such as protein MSAs, paired MSAs, templates, or custom plugin data. It
+deduplicates identical fetches across a batch window, streams completed rows
+into downstream CPU/GPU stages on `pipelined`, supports atomic disk caching,
+and never replaces inputs the request already carries. Refer to
+[Fill MSAs and Templates with Collectors][collectors].
 
 **Parser.** Materializes what the request references: FASTA through
 `data/parsers/fasta.py`, A3M MSAs through `data/parsers/a3m.py`.
@@ -613,6 +624,7 @@ rather than failing the batch — a bad request does not take down the run.
 [api]: api.md
 [benchmarks]: benchmark.md
 [coding]: ../coding.md
+[collectors]: ../advanced/collect-inputs.md
 [config]: config.md
 [custom-model]: ../advanced/accelerate-custom-model.md
 [devguide]: ../dev.md

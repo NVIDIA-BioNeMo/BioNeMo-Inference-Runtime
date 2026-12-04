@@ -36,6 +36,7 @@ GITHUB_REPOSITORY = "github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime"
 ASSETS_DIR = Path("assets")
 PAGE_ROUTES = {
     Path("advanced/accelerate-custom-model.md"): "references/accelerate-custom-model",
+    Path("advanced/collect-inputs.md"): "references/collect-inputs",
     Path("advanced/design-with-rfproteina.md"): "references/design-with-rfproteina",
     Path("advanced/port-data-pipeline.md"): "references/port-data-pipeline",
     Path("advanced/port-model.md"): "references/port-model",

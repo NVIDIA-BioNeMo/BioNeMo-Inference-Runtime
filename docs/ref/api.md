@@ -72,7 +72,10 @@ request = InputRequest(
 | `sequence`     | `str`                      | 1-letter protein/NA sequence; CCD code or `_`-joined CCD list (`"ATP"`, `"ATP_FAD"`); or a SMILES string             |
 | `msas`         | `list[MSARecord]`          | Unpaired a3m (path, inline `content`, or both)                                                                       |
 | `paired_msas`  | `list[MSARecord]`          | Paired a3m, same `MSARecord` as `msas`. One file per chain; pairing is by row index (refer to the following)         |
-| `templates`    | `list[Template]` or `None` | Protein-only. `format` is `"cif"` or `"pdb"`. Hits you already have — BioIR does not run HHsearch / HMMsearch        |
+| `templates`    | `list[Template]` or `None` | Protein-only. `format` is `"cif"` or `"pdb"`. Pass hits you have, or enable [data collectors][collectors]            |
+
+A protein polymer without `msas`, `paired_msas`, or `templates` can populate
+them automatically with optional [data collectors][collectors].
 
 [`MSARecord`][msarecord] / [`Template`][template] take either `path` or inline
 `content`, plus `format` (`"a3m"` for MSAs; `"cif"` or `"pdb"` for templates).
@@ -123,8 +126,8 @@ relative to the JSON file; the Python schema wants `list[MSARecord]`.
 ```
 
 Templates are protein-only. `format` is `"cif"` or `"pdb"`. Pass hits you
-already have — BioIR does not run HHsearch / HMMsearch. `chain_id` selects
-which chain of a multi-chain CIF or PDB to use; omit it (or `null`) to
+already have, or let [data collectors][collectors] fetch them. `chain_id`
+selects which chain of a multi-chain CIF or PDB to use; omit it (or `null`) to
 auto-select. Bundled sample:
 [`T1047s1_with_template.json`](../../examples/data/samples/monomers/T1047s1_with_template.json)
 with
@@ -284,10 +287,11 @@ Per-model coverage (monomer / MSA / templates / nucleic acids / ligands):
 ## `build_workflow`
 
 `build_workflow(config)` in `bionemo_ir.experimental.workflows` compiles a
-`WorkflowConfig` into a runnable `Workflow` backed by a five-stage pipeline:
+`WorkflowConfig` into a runnable `Workflow` backed by a five-stage pipeline,
+with an optional [collector stage][collectors] in front:
 
 ```text
-Parser → Tokenizer → Feature generator → ProgramStage (FoldingEngine) → Writer
+[Collector] → Parser → Tokenizer → Feature generator → ProgramStage (FoldingEngine) → Writer
 ```
 
 `execution.backend` selects `"pipelined"` (default, overlapping CPU prep threads
@@ -424,17 +428,18 @@ visible GPUs.
 `WorkflowConfig` splits model, stage, program, and execution settings cleanly.
 Pass only documented fields (`extra="forbid"`).
 
-| Section     | Key fields                                                                                | Role                                                                   |
-| ----------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `engine`    | `model_source` (required `FoldingSupportMatrix` key)                                      | Selects registered folding model, tokenizer, and feature factory       |
-|             | `engine_kwargs` (`{}`), `runtime_args` (`{}`)                                             | Passed to `FoldingEngine` and merged over factory runtime defaults     |
-|             | `compact_confidence` (`True`)                                                             | Model-specific confidence reduction; preserves pipeline scores and maps|
-|             | `all_samples` (`False`)                                                                   | Read out every diffusion sample, best first, not the best one alone    |
-|             | `metadata` (`None`), `metadata_loader` (`None`)                                           | `{ccd_path, mol_dir, …}` dict or loader; auto-loaded when omitted      |
-| `stages`    | `parser`, `tokenizer`, `feature_generator`, `engine`, `writer` (`True`, `dict`, or spec)  | Stage-specific configs and Ray worker placement                        |
-| `execution` | `backend` (`"pipelined"`, `"inline"`, `"ray"`), `prefetch` (`2`), `batch_size` (`1`)      | Executor selection and CPU stage sizing                                |
-|             | `concurrency` (`1`), `max_concurrent_batches` (`8`), `should_continue_on_error` (`False`) | Worker pool sizing and error-reporting policy                          |
-|             | `runtime_env` (`None`), `accelerator_type` (`None`), `max_pending_requests` (`None`)      | Ray runtime env, accelerator label, and per-engine queue bound         |
+| Section      | Key fields                                                                                | Role                                                                              |
+| ------------ | ----------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `engine`     | `model_source` (required `FoldingSupportMatrix` key)                                      | Selects registered folding model, tokenizer, and feature factory                  |
+|              | `engine_kwargs` (`{}`), `runtime_args` (`{}`)                                             | Passed to `FoldingEngine` and merged over factory runtime defaults                |
+|              | `compact_confidence` (`True`)                                                             | Model-specific confidence reduction; preserves pipeline scores and maps           |
+|              | `all_samples` (`False`)                                                                   | Read out every diffusion sample, best first, not the best one alone               |
+|              | `metadata` (`None`), `metadata_loader` (`None`)                                           | `{ccd_path, mol_dir, …}` dict or loader; auto-loaded when omitted                 |
+| `collectors` | `tuple[CollectorSpec, ...]` (`()`)                                                        | Ordered collector specs (`"msa"`, `"templates"`, or plugins; [guide][collectors]) |
+| `stages`     | `collector`, `parser`, `tokenizer`, `feature_generator`, `engine`, `writer`               | Stage-specific configs and Ray worker placement                                   |
+| `execution`  | `backend` (`"pipelined"`, `"inline"`, `"ray"`), `prefetch` (`2`), `batch_size` (`1`)      | Executor selection and CPU stage sizing                                           |
+|              | `concurrency` (`1`), `max_concurrent_batches` (`8`), `should_continue_on_error` (`False`) | Worker pool sizing and error-reporting policy                                     |
+|              | `runtime_env` (`None`), `accelerator_type` (`None`), `max_pending_requests` (`None`)      | Ray runtime env, accelerator label, and per-engine queue bound                    |
 
 `compact_confidence=True` (the pipeline default) copies the resolved model
 config and sets `compact_output=True` on every supported model, keeping the
@@ -492,8 +497,11 @@ share `compute`, `num_cpus`, `memory`, `batch_size`, `drop_keys`. Extra fields:
 - **Engine:** `parallelism_mode=ParallelismMode.REPLICA`, `num_gpus` (default
   `1.0`).
 
-All five stages always run. `enabled=False` or `False` on a folding stage field
-is rejected by `FoldingStagesSpec`.
+All five folding stages always run; `enabled=False` or `False` on those fields
+is rejected by `FoldingStagesSpec`. The optional `collector` stage
+(`CollectorStageConfig`) runs only when `WorkflowConfig.collectors` has enabled
+entries and `stages.collector` is not disabled. Refer to
+[Fill MSAs and Templates with Collectors][collectors].
 
 ### Runtime Args
 
@@ -954,3 +962,4 @@ Fused kernels on supported SKUs:
 [msarecord]: ../../bionemo_ir/data/schemas/basic.py
 [template]: ../../bionemo_ir/data/schemas/basic.py
 [foldingoutput]: ../../bionemo_ir/data/schemas/basic.py
+[collectors]: ../advanced/collect-inputs.md

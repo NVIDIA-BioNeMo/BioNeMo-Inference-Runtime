@@ -84,6 +84,33 @@ The three best samples by `--metric` are written best first as
 model's own order (`T1031_2` is its third), so a file keeps its name when
 `--metric` changes. With `--keep 1` the request keeps one structure, as above.
 
+### Collecting MSAs and templates
+
+Pass `--msa-collector colabfold` to fetch missing protein MSAs from the public
+ColabFold server before parsing, or `--msa-collector msa_nim` to query the
+NVIDIA MSA Search NIM. Add `--template-collector colabfold` to collect PDB
+templates in the same pass; when both collectors use ColabFold, they reuse one
+`/ticket/msa` archive download. Pass `--collector-cache-dir` to cache results
+on disk across reruns, and `--colabfold-url` to point at a self-hosted
+`mmseqs-server`.
+
+Collectors never overwrite inputs that a sample already supplies, so pass
+`--drop-msas` when you want to fetch fresh MSAs for a bundled sample in
+`examples/data/samples`:
+
+```bash
+python examples/programs/fold_samples.py \
+    --model-source boltz-2 \
+    --input examples/data/samples/monomers/T1031.json \
+    --msa-collector colabfold --drop-msas \
+    --collector-cache-dir output/collector_cache \
+    --output-dir output
+```
+
+Refer to
+[Fill MSAs and Templates with Collectors](../../docs/advanced/collect-inputs.md)
+for caching, paired MSAs, date cutoffs for templates, and error policies.
+
 ### Output
 
 Each request writes `<input_id>.cif` and `<input_id>_scores.json` to

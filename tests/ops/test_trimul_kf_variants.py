@@ -32,13 +32,29 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k2 import ops as k2_ops
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _config as k3_config
 from tests._torch import skip_if_not_sm90, source_module_available
 
-from .test_trimul_kf import _ATOL, _EPS, _k1_reference, _k2_reference, _problem, _reference, _widths
+from .test_trimul_kf import (
+    _ATOL,
+    _EPS,
+    _assert_k2_matches_reference,
+    _assert_matches_reference,
+    _k1_reference,
+    _problem,
+    _reference,
+    _release_cuda_cache,
+    _widths,
+)
 
 _K2 = k2_config.TrimulKFK2Tile
 _requires_source = pytest.mark.skipif(
     not all(source_module_available(f"bionemo_ir._torch.custom_ops.trimul_kf_k{op}._source") for op in (1, 2, 3)),
     reason="forces trimul KF kernels that only compile from source",
 )
+
+
+@pytest.fixture(autouse=True)
+def _clear_large_cuda_cache():
+    yield
+    _release_cuda_cache()
 
 
 def _folds(problem: dict) -> tuple[k1.TrimulKFInputFold, k3.TrimulKFOutputFold]:
@@ -318,7 +334,7 @@ def test_chain_matches_reference_at_small_n_and_batches(B, N, C, D, outgoing, le
     skip_if_not_sm90()
     problem = _problem(B, N, C, True, lengths, D=D)
     out = _chain(problem, outgoing)
-    torch.testing.assert_close(out.float(), _reference(problem, outgoing, True), atol=_ATOL, rtol=0)
+    _assert_matches_reference(out, problem, outgoing, True)
 
 
 @pytest.mark.parametrize(
@@ -348,7 +364,7 @@ def test_padded_layout_is_bitwise_the_dense_one(B, N, C, D, outgoing):
         assert torch.equal(dense.stats[:, : N * N], padded.stats[:, : N * N])
     out_dense, out_padded = _chain(problem, outgoing, "dense"), _chain(problem, outgoing, "padded")
     assert torch.equal(out_dense, out_padded)
-    torch.testing.assert_close(out_padded.float(), _reference(problem, outgoing, True), atol=_ATOL, rtol=0)
+    _assert_matches_reference(out_padded, problem, outgoing, True)
 
 
 # (B, N, C, D): K1_2 dense and padded at C = 384 (N * N % 128 == 64 for all three N), K1_0 and K1_1 dense, K1_1
@@ -484,7 +500,7 @@ def test_k2_reads_dense_and_padded_planes(outgoing):
     assert op2.accepts(a, b)
     prod = op2(a, b)
     assert torch.equal(prod, op2(a.contiguous(), b.contiguous()))
-    torch.testing.assert_close(prod.float(), _k2_reference(a, b, outgoing), atol=_ATOL, rtol=1e-2)
+    _assert_k2_matches_reference(prod, a, b, outgoing)
     assert not op2.accepts(a, b.contiguous())  # one pitch for both operands
     odd = torch.empty(2, C, N, N + 4, device="cuda", dtype=torch.bfloat16)[..., :N]
     assert not op2.accepts(odd, odd)  # rows 16-byte aligned
@@ -517,7 +533,7 @@ def test_k2_tiles_off_128_columns_keep_their_store_ring_at_small_n(tile, outgoin
     op2 = k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing)
     reference_tile = _K2("K2_0", 256, 2, 8, False)
     expected = op2.backend.run(a, b, outgoing, reference_tile)
-    torch.testing.assert_close(expected.float(), _k2_reference(a, b, outgoing), atol=_ATOL, rtol=1e-2)
+    _assert_k2_matches_reference(expected, a, b, outgoing)
     for _ in range(3):
         assert torch.equal(op2.backend.run(a, b, outgoing, tile), expected)
 
@@ -545,7 +561,7 @@ def test_k2_dynamic_schedule_matches_the_static_one(tile, outgoing):
     a, b = (torch.randn(B, D, N, N, device="cuda", generator=generator).to(torch.bfloat16) for _ in range(2))
     op2 = k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing)
     expected = op2.backend.run(a, b, outgoing, tile._replace(dynamic=False))
-    torch.testing.assert_close(expected.float(), _k2_reference(a, b, outgoing), atol=_ATOL, rtol=1e-2)
+    _assert_k2_matches_reference(expected, a, b, outgoing)
     counter = torch.zeros(k2_config.COUNTER_WORDS, dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError):
         op2.backend.run(a, b, outgoing, tile)
@@ -687,8 +703,8 @@ def test_shipped_k3_shares_one_launch_across_batches(B, N):
     variant = k3_config.select(90, 384, 256, N).kernel_variant
     assert variant in k3_config.ONE_LAUNCH_VARIANTS
     problem = _problem(B, N, 384, True, "random", D=256)
-    out = _chain(problem, True, k3_variant=variant).float()
-    torch.testing.assert_close(out, _reference(problem, True, True), atol=_ATOL, rtol=0)
+    out = _chain(problem, True, k3_variant=variant)
+    _assert_matches_reference(out, problem, True, True)
 
 
 @pytest.mark.parametrize("layout", ["dense", "padded"])
@@ -721,7 +737,7 @@ def test_shipped_k3_skips_all_masked_slabs_bit_for_bit(B, N, lengths, layout):
     pitched = layout == "padded"
     assert not pitched or variant in k3_config.PITCHED_VARIANTS
     skipped = _chain(problem, True, layout, k3_variant=variant, pitched=pitched)
-    torch.testing.assert_close(skipped.float(), _reference(problem, True, True), atol=_ATOL, rtol=0)
+    _assert_matches_reference(skipped, problem, True, True)
     mask = (torch.arange(N, device="cuda") < out_seqlen.reshape(B, N, 1)).reshape(B, N, N, 1).expand_as(skipped)
     assert bool((skipped[~mask] == 0).all())
     # the same kernel with the skip off, swapped into the backend for one call
@@ -772,7 +788,7 @@ def test_shipped_k3_schedule_switches_write_the_same_bits(B, N, lengths, layout,
     problem["out_seqlen"] = _out_seqlen(B, N, lengths)
     pitched = layout == "padded"
     shipped_out = _chain(problem, True, layout, k3_variant=variant, pitched=pitched)
-    torch.testing.assert_close(shipped_out.float(), _reference(problem, True, True), atol=_ATOL, rtol=0)
+    _assert_matches_reference(shipped_out, problem, True, True)
     flipped = {switch: not getattr(kernel_cls, switch)}
     plain = type(f"{kernel_cls.__name__}_flipped", (kernel_cls,), flipped)
     num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count

@@ -32,16 +32,18 @@ The workflow code has three layers, and each imports only the ones above it:
 - The core, `bionemo_ir.experimental.workflows`, holds the contracts, the engine
   kinds, the consolidated batch providers (`providers`), the scorers and the
   random-number plans. Its `programs` package holds the programs with their
-  selectors and serializable specs, and its `components` module holds the
-  contracts of a model's data pipeline: tokenizer, feature factory,
-  postprocessor and `ModelComponentsFactory`.
+  selectors and serializable specs, its `collectors` package holds the
+  domain-agnostic collector contracts, cache, registry and built-in `"msa"` and
+  `"templates"` collectors, and its `components` module holds the contracts of
+  a model's data pipeline: tokenizer, feature factory, postprocessor and
+  `ModelComponentsFactory`.
 - The runtime runs a program on the inference pipeline, and it knows no domain.
-  It splits cleanly by responsibility: `stage` holds the stage machinery and the
-  `ProgramStage` model slot, `processor` (`base`, `pipelined`, `utils`) holds
-  the executors, `adapter` holds `ProcessorAdapter` and its registry, `config`
-  holds `WorkflowConfig` and `ScorerSpec` (importing `adapter`, never the
-  reverse), and `workflow` holds `build_workflow`, `Workflow` and
-  `WorkflowScorer`.
+  It splits cleanly by responsibility: `stage` holds the stage machinery,
+  `CollectorStage`, and the `ProgramStage` model slot, `processor` (`base`,
+  `pipelined`, `utils`) holds the executors, `adapter` holds `ProcessorAdapter`
+  and its registry, `config` holds `WorkflowConfig`, `ScorerSpec`, and section
+  models (importing `adapter`, never the reverse), and `workflow` holds
+  `build_workflow`, `Workflow` and `WorkflowScorer`.
 - A task package, such as `bionemo_ir.experimental.workflows.tasks.folding`,
   `bionemo_ir.experimental.workflows.tasks.design`, or
   `bionemo_ir.experimental.workflows.tasks.scoring`, supplies one domain: its
@@ -489,18 +491,24 @@ A `WorkflowConfig` is strict (`extra="forbid"`) and holds:
 - `scorers`: named `ScorerSpec` entries (`head`, `engine`, `metrics`, `oracle`,
   `workflow`) built once inside `ProgramStage` on the worker and closed with the
   workflow.
-- `stages`: settings of the `prep` and `post` stages around the model slot,
-  defined by the adapter. Folding has `parser`, `tokenizer`,
-  `feature_generator`, `engine` (slot resources) and `writer` stages in
-  `FoldingStagesSpec`.
+- `collectors`: ordered `CollectorSpec` entries (`"msa"`, `"templates"`, or
+  custom plugins registered with `register_collector_spec`) that populate
+  missing external inputs before `adapter.prep_stages(...)`.
+- `stages`: settings of the stages around the model slot, defined by the
+  adapter. Every `StagesSpec` inherits `collector` (`CollectorStageConfig`:
+  `batch_size=32`, `max_concurrency=8`, `cache_dir`, and Ray resource fields).
+  Folding also has `parser`, `tokenizer`, `feature_generator`, `engine` (slot
+  resources) and `writer` stages in `FoldingStagesSpec`.
 - `execution`: the executor (`pipelined`, `inline`, or `ray`).
 - `plugins`: modules to import before the configuration resolves names, and in
   the worker of every stage before it builds ([Plugins](#plugins)).
 
 `build_workflow` checks the program against every engine's declared capabilities
-before any weights load. The runtime then places one `ProgramStage` model slot
-between `adapter.prep_stages(...)` and `adapter.post_stages(...)`, so exactly
-one model slot holds by construction.
+before any weights load. When enabled collectors are configured and
+`stages.collector` is enabled, the builder prepends one `CollectorStage` before
+`adapter.prep_stages(...)`. The runtime then places one `ProgramStage` model
+slot between `adapter.prep_stages(...)` and `adapter.post_stages(...)`, so
+exactly one model slot holds by construction.
 
 `Workflow.run` returns one `CandidateSet` per request. Its candidate carries the
 output row as payload and the adapter's metrics of that row as metrics; for
@@ -515,6 +523,7 @@ program's own `info["timing"]` wins the name.
 `stage_timing_s` is keyed by the class name of each stage's UDF, not by the
 stage name, and the model slot by its adapter's `timing_key`:
 
+- collector (when enabled): `CollectorStageUDF`
 - folding: `ParserUDF`, `TokenizerUDF`, `FeatureGeneratorUDF`, `FoldingEngine`,
   `WriterUDF`
 - scoring: `ScoringReaderUDF`, `ScoringEngine`, `ScoringWriterUDF`
@@ -597,6 +606,72 @@ the model for any mix of settings.
 
 An override reaches the engine that the request's row reaches. A `Cascade` step
 that runs on the previous step's payload keeps its own `runtime_args`.
+
+## Data collectors
+
+A workflow can fetch external inputs on demand before `prep_stages` run.
+Each entry in `WorkflowConfig.collectors` is a serializable `CollectorSpec`
+that runs in order inside a single `CollectorStage`. When `collectors` is
+empty or `stages.collector` is `False`, `build_workflow` adds no collector
+stage. For step-by-step setup of MSA Search NIM, ColabFold, template cutoffs,
+and error policies, refer to
+[Fill MSAs and Templates with Collectors](../advanced/collect-inputs.md).
+
+```python
+from bionemo_ir.experimental.workflows import WorkflowConfig, build_workflow
+
+config = WorkflowConfig.model_validate(
+    {
+        "engine": {"family": "folding", "model_source": "boltz-2"},
+        "collectors": [
+            {"kind": "msa", "source": "colabfold"},
+            {"kind": "templates", "source": "colabfold", "max_templates": 4},
+        ],
+        "stages": {
+            "collector": {"cache_dir": "/tmp/bioir-cache", "max_concurrency": 8}
+        },
+        "execution": {"backend": "pipelined"},
+    }
+)
+```
+
+Two built-in collectors ship with the runtime:
+
+- `"msa"` (`MsaCollectorSpec`): fills missing unpaired and paired protein MSAs
+  without replacing alignments the caller supplied. Its `source` accepts
+  `"msa_nim"` (default, NVIDIA MSA Search NIM reading `NGC_API_KEY`),
+  `"colabfold"` (MMseqs2 ColabFold API), or any source registered with
+  `register_msa_source`.
+- `"templates"` (`TemplateCollectorSpec`): searches for template PDB chains
+  (default `source="colabfold"` or any source registered with
+  `register_template_source`) and downloads mmCIF files from RCSB (or a custom
+  mirror in `structures`). Set `max_template_date` to drop structures released
+  after a benchmark cutoff.
+
+Every collector runs under the same stage rules across `inline`, `pipelined`,
+and `ray` backends:
+
+- **Deduplication and coalescing**: `CollectorStageUDF` plans all rows in a
+  window together, deduplicates identical `CollectJob(kind, key)` lookups, and
+  coalesces concurrent threads requesting the same job.
+- **Windowed streaming**: on `pipelined`, `PipelinedSerialProcessor` runs
+  `CollectorStage` over windows of `stages.collector.batch_size` (default `32`)
+  and streams each finished row into `prep -> model -> post` immediately,
+  overlapping network waits with GPU execution while preserving request order.
+  On `ray`, `CollectorStage` keeps its own `batch_size` instead of inheriting
+  `execution.batch_size=1`.
+- **Codec-aware caching**: when `stages.collector.cache_dir` is set, results
+  are stored atomically under a SHA-256 key derived from the collector name,
+  `cache_identity()`, and `CollectJob`. Unpaired MSAs store raw text
+  (`TEXT_CODEC`), while structured results use `JSON_CODEC` or `BYTES_CODEC`.
+- **Shared worker store**: `CollectorContext.shared` (`SharedStore`) lets
+  collectors in the same worker share bounded in-memory data. When both
+  `"msa"` and `"templates"` use `"colabfold"`, one `/ticket/msa` download
+  serves both without submitting a second ticket.
+- **Error isolation**: a setup or authentication failure (missing API key or
+  HTTP 401/403/404/405/407) always fails the affected row, bypassing `on_error`
+  fallbacks (`"query_only"` or `"skip"`), and failed or mismatched replies are
+  never cached.
 
 ## Processor adapters
 
@@ -1188,12 +1263,79 @@ tokenizer, features and postprocessor. Under its own name it also needs:
   files its data pipeline reads. Metadata is not inherited, so a name without
   files gets none: register them even when they equal the base model's.
 
+### Writing a collector
+
+Subclass `Collector` and `CollectorSpecBase`, then decorate the spec with
+`register_collector_spec` inside a plugin module named in
+`WorkflowConfig.plugins`:
+
+```python
+from collections.abc import Mapping, Sequence
+from typing import Any, Literal
+
+from bionemo_ir.experimental.workflows import (
+    CollectJob,
+    Collector,
+    CollectorContext,
+    CollectorSpecBase,
+    register_collector_spec,
+)
+
+
+class LigandDbCollector(Collector):
+    name = "ligand_db"
+
+    def __init__(self, endpoint: str) -> None:
+        self.endpoint = endpoint
+
+    def setup(self, context: CollectorContext) -> None:
+        self._shared = context.shared
+
+    def cache_identity(self) -> Mapping[str, Any]:
+        return {"endpoint": self.endpoint}
+
+    def plan(self, record: Any) -> Sequence[CollectJob]:
+        code = record.get("ligand_id") if isinstance(record, Mapping) else None
+        return [CollectJob("smiles", code)] if code else ()
+
+    def fetch(self, job: CollectJob) -> str:
+        return lookup_smiles(self.endpoint, str(job.key))
+
+    def apply(self, record: Any, results: Mapping[CollectJob, Any | Exception]) -> Any:
+        code = record.get("ligand_id")
+        if code:
+            result = results[CollectJob("smiles", code)]
+            if isinstance(result, Exception):
+                raise result
+            record["smiles"] = result
+        return record
+
+
+@register_collector_spec
+class LigandDbSpec(CollectorSpecBase):
+    kind: Literal["ligand_db"] = "ligand_db"
+    endpoint: str
+
+    def build(self) -> Collector:
+        return LigandDbCollector(self.endpoint)
+```
+
+Override `afetch_batch(jobs, *, max_concurrency, limiter=None)` instead of
+`fetch(job)` when a backend supports bulk queries or native async I/O, and
+acquire `limiter` around each concurrent remote operation so overlapping batches
+share the worker concurrency cap. To swap only the search
+server behind BioIR's built-in `"msa"` or `"templates"` collectors without
+rewriting polymer logic, register a `MsaSourceSpecBase` with
+`register_msa_source` or a `TemplateSourceSpecBase` with
+`register_template_source`.
+
 ### Plugins
 
-A plugin is a module that registers what a model or a program needs when it is
-imported: factories, adapters, program specs, task mappers and metrics
-providers. `WorkflowConfig.plugins` lists them. The configuration imports them
-before it resolves its adapter, program kind and providers, so a scorer spec
+A plugin is a module that registers what a model, collector, or program needs
+when it is imported: factories, adapters, collector specs, collector source
+specs, program specs, task mappers and metrics providers.
+`WorkflowConfig.plugins` lists them. The configuration imports them before it
+resolves its adapter, collectors, program kind and providers, so a scorer spec
 built in Python may name a provider a plugin registers, and a stage UDF imports
 them in the process that constructs it, whether that is a Ray worker or a
 pipelined process worker. An entry names a module, not a path: the module must

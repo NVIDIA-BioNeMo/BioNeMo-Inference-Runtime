@@ -181,7 +181,7 @@ def _problem(
     generator = torch.Generator(device="cuda").manual_seed(seed)
 
     def rnd(*shape: int, scale: float = 1.0) -> torch.Tensor:
-        return (torch.randn(*shape, device="cuda", generator=generator) * scale).to(torch.bfloat16)
+        return torch.empty(*shape, device="cuda", dtype=torch.bfloat16).normal_(std=scale, generator=generator)
 
     D = C if D is None else D
     seqlen = torch.full((B, N), N, device="cuda", dtype=torch.int32)
@@ -269,8 +269,11 @@ def _run_chain_stages(
     return a, b, stats, prod, out
 
 
-# Output rows the fp32 reference computes at once: its temporaries stay under 1 GiB at N = 992, C = 384.
+# Output rows K1 and K3's fp32 references compute at once: temporaries stay under 1 GiB at N = 1600, C = 384.
 _REFERENCE_ROWS = 64
+# Planes and output rows K2's fp32 reference computes at once: temporaries stay under 0.6 GiB at N = 3096.
+_K2_REFERENCE_PLANES = 8
+_K2_REFERENCE_ROWS = 512
 
 
 def _k1_reference_rows(problem: dict, item: int, rows: slice) -> torch.Tensor:
@@ -324,30 +327,138 @@ def _float(bias: torch.Tensor | None) -> torch.Tensor | None:
     return None if bias is None else bias.float()
 
 
-def _k1_reference(problem: dict) -> tuple[torch.Tensor, torch.Tensor]:
-    """fp32 channel-major ``a``, ``b`` ``[B, D, N, N]`` of every batch item; see ``_k1_reference_rows``."""
-    B = problem["x"].shape[0]
-    ab = torch.stack([_k1_reference_rows(problem, item, slice(None)) for item in range(B)])
-    D = ab.shape[1] // 2
-    return ab[:, :D], ab[:, D:]
+def _k2_reference_chunk(
+    a: torch.Tensor, b_planes: torch.Tensor, outgoing: bool, item: int, planes: slice, rows: slice
+) -> torch.Tensor:
+    """fp32 product chunk ``[d, R, N]`` from ``a`` and pre-cast fp32 ``b_planes`` ``[d, N, N]``."""
+    if outgoing:
+        return torch.einsum("dik,djk->dij", a[item, planes, rows].float(), b_planes)
+    return torch.einsum("dki,dkj->dij", a[item, planes, :, rows].float(), b_planes)
 
 
-def _k2_reference(a: torch.Tensor, b: torch.Tensor, outgoing: bool) -> torch.Tensor:
-    """fp32 ``prod`` ``[B, D, N, N]``: ``a[i, k] b[j, k]`` summed over ``k`` outgoing, ``a[k, i] b[k, j]`` incoming."""
-    return torch.einsum("bdik,bdjk->bdij" if outgoing else "bdki,bdkj->bdij", a.float(), b.float())
+def _k1_reference(problem: dict, *, dtype: torch.dtype = torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Channel-major ``a``, ``b`` ``[B, D, N, N]`` of every batch item, ``_REFERENCE_ROWS`` rows at a time."""
+    B, N = problem["x"].shape[:2]
+    D = problem["p_in_weight"].shape[0] // 2
+    device = problem["x"].device
+    a = torch.empty(B, D, N, N, device=device, dtype=dtype)
+    b = torch.empty(B, D, N, N, device=device, dtype=dtype)
+    for item in range(B):
+        for start in range(0, N, _REFERENCE_ROWS):
+            rows = slice(start, start + _REFERENCE_ROWS)
+            ab = _k1_reference_rows(problem, item, rows)
+            a[item, :, rows] = ab[:D].to(dtype)
+            b[item, :, rows] = ab[D:].to(dtype)
+    return a, b
+
+
+def _k2_reference(
+    a: torch.Tensor, b: torch.Tensor, outgoing: bool, *, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """``prod`` ``[B, D, N, N]``: ``a[i, k] b[j, k]`` summed over ``k`` outgoing, ``a[k, i] b[k, j]`` incoming."""
+    B, D, N, _ = a.shape
+    out = torch.empty(B, D, N, N, device=a.device, dtype=dtype)
+    for item in range(B):
+        for d0 in range(0, D, _K2_REFERENCE_PLANES):
+            planes = slice(d0, d0 + _K2_REFERENCE_PLANES)
+            b_planes = b[item, planes].float()
+            for r0 in range(0, N, _K2_REFERENCE_ROWS):
+                rows = slice(r0, r0 + _K2_REFERENCE_ROWS)
+                out[item, planes, rows] = _k2_reference_chunk(a, b_planes, outgoing, item, planes, rows).to(dtype)
+    return out
 
 
 def _k3_reference(prod: torch.Tensor, problem: dict, residual: bool) -> torch.Tensor:
-    """fp32 ``[B, N, N, C]`` of every batch item from ``prod`` ``[B, D, N, N]``; see ``_k3_reference_rows``."""
-    return torch.stack(
-        [_k3_reference_rows(p.float(), problem, item, slice(None), residual) for item, p in enumerate(prod)]
-    )
+    """fp32 ``[B, N, N, C]`` of every batch item from ``prod`` ``[B, D, N, N]``, ``_REFERENCE_ROWS`` rows at a time."""
+    B, N, _, C = problem["x"].shape
+    out = torch.empty(B, N, N, C, device=prod.device, dtype=torch.float32)
+    for item in range(B):
+        for start in range(0, N, _REFERENCE_ROWS):
+            rows = slice(start, start + _REFERENCE_ROWS)
+            out[item, rows] = _k3_reference_rows(prod[item, :, rows].float(), problem, item, rows, residual)
+    return out
 
 
 def _reference(problem: dict, outgoing: bool, residual: bool) -> torch.Tensor:
     """The whole fp32 chain for small cases; ``_assert_matches_reference`` bounds memory on large ones."""
     a, b = _k1_reference(problem)
     return _k3_reference(_k2_reference(a, b, outgoing), problem, residual)
+
+
+def _assert_k1_matches_reference(
+    a: torch.Tensor, b: torch.Tensor, problem: dict, *, atol: float = _ATOL, rtol: float = 1e-2
+) -> None:
+    """Compare K1 ``a`` and ``b`` against the fp32 reference, ``_REFERENCE_ROWS`` output rows at a time."""
+    B, D, N, _ = a.shape
+    for item in range(B):
+        for start in range(0, N, _REFERENCE_ROWS):
+            rows = slice(start, start + _REFERENCE_ROWS)
+            ab_ref = _k1_reference_rows(problem, item, rows)
+            for name, got, ref in (("a", a, ab_ref[:D]), ("b", b, ab_ref[D:])):
+                torch.testing.assert_close(
+                    got[item, :, rows].float(),
+                    ref,
+                    atol=atol,
+                    rtol=rtol,
+                    msg=lambda message, n=name, i=item, r=rows: f"{n} batch item {i}, rows {r.start}+: {message}",
+                )
+
+
+def _assert_k2_matches_reference(
+    prod: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    outgoing: bool,
+    *,
+    atol: float = _ATOL,
+    rtol: float = 1e-2,
+    msg: str | None = None,
+) -> None:
+    """Compare K2 ``prod`` against the fp32 reference, ``_K2_REFERENCE_PLANES`` planes and ``_K2_REFERENCE_ROWS`` rows
+    at a time."""
+    assert prod.shape == a.shape and prod.dtype == torch.bfloat16 and prod.is_contiguous()
+    B, D, N, _ = a.shape
+    prefix = "" if msg is None else f"{msg}: "
+    for item in range(B):
+        for d0 in range(0, D, _K2_REFERENCE_PLANES):
+            planes = slice(d0, d0 + _K2_REFERENCE_PLANES)
+            b_planes = b[item, planes].float()
+            for r0 in range(0, N, _K2_REFERENCE_ROWS):
+                rows = slice(r0, r0 + _K2_REFERENCE_ROWS)
+                ref = _k2_reference_chunk(a, b_planes, outgoing, item, planes, rows)
+                torch.testing.assert_close(
+                    prod[item, planes, rows].float(),
+                    ref,
+                    atol=atol,
+                    rtol=rtol,
+                    msg=lambda message, i=item, p=planes, r=rows: (
+                        f"{prefix}batch item {i}, planes {p.start}+, rows {r.start}+: {message}"
+                    ),
+                )
+
+
+def _assert_k3_matches_reference(
+    out: torch.Tensor,
+    prod: torch.Tensor,
+    problem: dict,
+    residual: bool,
+    *,
+    atol: float = _ATOL,
+    rtol: float = 0,
+) -> None:
+    """Compare K3 ``out`` against the fp32 reference, ``_REFERENCE_ROWS`` output rows at a time."""
+    B, N = out.shape[:2]
+    for item in range(B):
+        for start in range(0, N, _REFERENCE_ROWS):
+            rows = slice(start, start + _REFERENCE_ROWS)
+            ref = _k3_reference_rows(prod[item, :, rows].float(), problem, item, rows, residual)
+            torch.testing.assert_close(
+                out[item, rows].float(),
+                ref,
+                atol=atol,
+                rtol=rtol,
+                msg=lambda message, i=item, r=rows: f"batch item {i}, rows {r.start}+: {message}",
+            )
 
 
 def _assert_matches_reference(out: torch.Tensor, problem: dict, outgoing: bool, residual: bool) -> None:
@@ -378,6 +489,26 @@ def _assert_matches_reference(out: torch.Tensor, problem: dict, outgoing: bool, 
             )
 
 
+def _release_cuda_cache() -> None:
+    """Release large cached allocator blocks back to CUDA for sibling xdist workers."""
+    if torch.cuda.is_initialized() and torch.cuda.memory_reserved() > 256 * 2**20:
+        torch.cuda.empty_cache()
+
+
+def _skip_without_room_bytes(footprint: int) -> None:
+    """Skip a case the free GPU memory cannot hold."""
+    torch.cuda.empty_cache()
+    needed = footprint + footprint // 4
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip(f"needs {needed / 2**30:.1f} GiB of free GPU memory")
+
+
+@pytest.fixture(autouse=True)
+def _clear_large_cuda_cache():
+    yield
+    _release_cuda_cache()
+
+
 def _skip_without_room(B: int, N: int, C: int, D: int, outputs: int = 1, reference: bool = True) -> None:
     """Skip a case the free GPU memory cannot hold.
 
@@ -386,14 +517,11 @@ def _skip_without_room(B: int, N: int, C: int, D: int, outputs: int = 1, referen
     one device run out before the kernels are at fault, so size the requirement from the case rather than failing on
     allocation.
     """
-    torch.cuda.empty_cache()
     P = k1_config.ab_pitch(N, k1_config.ab_layout("pad_n_mod_16_8", N))
     chain = B * (4 * D * P * P + 2 * D * N * N)
     fp32 = 8 * D * N * N + 4 * _REFERENCE_ROWS * N * (8 * D + 4 * C) if reference else 0
     footprint = 2 * B * N * N * C * (1 + outputs) + max(chain, fp32)
-    needed = footprint + footprint // 4
-    if torch.cuda.mem_get_info()[0] < needed:
-        pytest.skip(f"needs {needed / 2**30:.1f} GiB of free GPU memory")
+    _skip_without_room_bytes(footprint)
 
 
 @pytest.mark.parametrize("mode", _CUTEDSL_MODES)

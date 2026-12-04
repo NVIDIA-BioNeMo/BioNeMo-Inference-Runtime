@@ -28,7 +28,7 @@ from bionemo_ir.data.columns import (
 )
 from bionemo_ir.data.features.rng import coerce_seed, fresh_request_seed
 from bionemo_ir.data.schemas.provider import ProviderStatus
-from bionemo_ir.experimental.workflows.adapter import EngineBinding, ProcessorAdapter, get_adapter
+from bionemo_ir.experimental.workflows.adapter import EngineBinding, ProcessorAdapter, cpu_stage_defaults, get_adapter
 from bionemo_ir.experimental.workflows.candidates import Candidate, CandidateSet
 from bionemo_ir.experimental.workflows.config import WorkflowConfig
 from bionemo_ir.experimental.workflows.contracts import (
@@ -42,8 +42,17 @@ from bionemo_ir.experimental.workflows.processor import (
     Processor,
     ProcessorConfig,
     SerialProcessor,
+    build_cpu_stage_map_kwargs,
 )
-from bionemo_ir.experimental.workflows.stage import ProgramStage, StatefulStageUDF, unpack_pipeline_row
+from bionemo_ir.experimental.workflows.stage import (
+    CollectorStage,
+    CollectorStageConfig,
+    ProgramStage,
+    StatefulStage,
+    StatefulStageUDF,
+    resolve_stage_config,
+    unpack_pipeline_row,
+)
 
 _RECORD_ID = StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN
 
@@ -117,6 +126,23 @@ def build_workflow(config: WorkflowConfig) -> Workflow:
             ray.init(runtime_env=execution.runtime_env, ignore_reinit_error=True)
 
     primary_spec = config.primary_engine()
+    collector_stages: list[StatefulStage] = []
+    enabled_collectors = tuple(spec for spec in config.collectors if spec.enabled)
+    if enabled_collectors:
+        collector_cfg = resolve_stage_config(
+            config.stages.collector,
+            CollectorStageConfig,
+            cpu_stage_defaults(execution),
+        )
+        if collector_cfg.enabled:
+            collector_map_kwargs = build_cpu_stage_map_kwargs(collector_cfg) if execution.backend == "ray" else {}
+            collector_stages.append(
+                CollectorStage.create(
+                    enabled_collectors,
+                    stage_cfg=collector_cfg,
+                    map_batches_kwargs=collector_map_kwargs,
+                )
+            )
     prep = list(adapter.prep_stages(primary_spec, config.stages, execution))
     post = list(adapter.post_stages(primary_spec, config.stages, execution))
 
@@ -158,7 +184,7 @@ def build_workflow(config: WorkflowConfig) -> Workflow:
             should_continue_on_error=execution.should_continue_on_error,
         )
 
-    stages = [*prep, model_stage, *post]
+    stages = [*collector_stages, *prep, model_stage, *post]
     if config.plugins:  # every stage's worker imports them, not only the model slot's
         for stage in stages:
             stage.fn_constructor_kwargs["plugins"] = tuple(config.plugins)

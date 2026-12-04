@@ -75,12 +75,14 @@ This block creates one prediction request:
 - `Polymer` defines protein chain `A1` and its amino-acid sequence.
 - `MSARecord` provides an inline A3M alignment containing only the query
   sequence. This keeps the example self-contained. Production requests should
-  use a full MSA.
+  use a full MSA. To have BioIR fetch MSAs and templates automatically, refer
+  to [Fill MSAs and Templates with Collectors][collectors].
 
 Refer to [Input Requests][input-requests] for MSAs, templates,
 nucleic acids, ligands, and multiple chains.
 
 [input-requests]: ref/api.md#input-requests
+[collectors]: advanced/collect-inputs.md
 
 ## Understand the Workflow Configuration
 

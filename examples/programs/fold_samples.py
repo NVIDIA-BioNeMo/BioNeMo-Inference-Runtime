@@ -22,12 +22,18 @@ Builds a folding workflow with the experimental ``build_workflow`` and runs one 
 - ``best_of_n``: N forwards per request, each with its own sampling seed, keeping the member with the
   best confidence. It needs a model that takes a sampling seed (Boltz-1, Boltz-2, OpenFold-3,
   Protenix); AlphaFold-2 and OpenFold-2 are deterministic and refuse it.
+
+Optional data collectors populate missing protein MSAs (ColabFold or NVIDIA MSA Search NIM) and
+templates (ColabFold + RCSB) before parsing. Pass ``--drop-msas`` or ``--drop-templates`` to ignore
+pre-bundled files on sample JSONs and fetch them fresh.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +41,19 @@ from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer, Template
 from bionemo_ir.experimental.workflows import (
     BestOfNSpec,
     CandidateSet,
+    ColabFoldMsaSourceSpec,
+    ColabFoldTemplateSourceSpec,
+    CollectorSpecBase,
+    CollectorStageConfig,
     ExecutionSpec,
+    MsaCollectorSpec,
     SinglePassSpec,
+    TemplateCollectorSpec,
     WorkflowConfig,
     build_workflow,
+    msa_source_kinds,
+    stage_seconds,
+    template_source_kinds,
 )
 from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
 from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
@@ -96,8 +111,21 @@ def _templates(value: Any, base_dir: Path) -> list[Template]:
     return records
 
 
-def load_requests(path: Path) -> list[InputRequest]:
-    """Load one sample file in the declarative JSON format of ``examples/data/samples``."""
+def load_requests(
+    path: Path,
+    *,
+    drop_msas: bool = False,
+    drop_templates: bool = False,
+) -> list[InputRequest]:
+    """Load one sample file in the declarative JSON format of ``examples/data/samples``.
+
+    Args:
+        path: Path to a JSON sample file.
+        drop_msas: Omit ``msas`` and ``paired_msas`` from loaded polymers so an MSA collector
+            fetches them fresh.
+        drop_templates: Omit ``templates`` from loaded polymers so a template collector fetches
+            them fresh.
+    """
     raw = json.loads(path.read_text())
     requests = []
     for entry in raw if isinstance(raw, list) else [raw]:
@@ -106,9 +134,9 @@ def load_requests(path: Path) -> list[InputRequest]:
                 polymer_type=polymer.get("polymer_type", "protein"),
                 chain_id=polymer.get("chain_id"),
                 sequence=polymer["sequence"],
-                msas=_msas(polymer.get("msas"), path.parent),
-                paired_msas=_msas(polymer.get("paired_msas"), path.parent),
-                templates=_templates(polymer.get("templates"), path.parent),
+                msas=[] if drop_msas else _msas(polymer.get("msas"), path.parent),
+                paired_msas=[] if drop_msas else _msas(polymer.get("paired_msas"), path.parent),
+                templates=[] if drop_templates else _templates(polymer.get("templates"), path.parent),
             )
             for polymer in entry.get("polymers", [])
         ]
@@ -116,15 +144,78 @@ def load_requests(path: Path) -> list[InputRequest]:
     return requests
 
 
+def _build_collectors(args: argparse.Namespace) -> tuple[CollectorSpecBase, ...]:
+    if args.colabfold_url is not None and args.msa_collector != "colabfold" and args.template_collector != "colabfold":
+        raise SystemExit("--colabfold-url requires --msa-collector colabfold or --template-collector colabfold")
+    if args.max_template_date is not None and args.template_collector == "none":
+        raise SystemExit("--max-template-date requires --template-collector")
+
+    collectors: list[CollectorSpecBase] = []
+    if args.msa_collector != "none":
+        msa_source: str | ColabFoldMsaSourceSpec
+        if args.msa_collector == "colabfold" and args.colabfold_url is not None:
+            msa_source = ColabFoldMsaSourceSpec(url=args.colabfold_url)
+        else:
+            msa_source = args.msa_collector
+        collectors.append(
+            MsaCollectorSpec(
+                source=msa_source,
+                paired=not args.no_paired_msa,
+                on_error=args.msa_on_error,
+            )
+        )
+    if args.template_collector != "none":
+        template_source: str | ColabFoldTemplateSourceSpec
+        if args.template_collector == "colabfold" and args.colabfold_url is not None:
+            template_source = ColabFoldTemplateSourceSpec(url=args.colabfold_url)
+        else:
+            template_source = args.template_collector
+        collectors.append(
+            TemplateCollectorSpec(
+                source=template_source,
+                max_templates=args.max_templates,
+                max_template_date=args.max_template_date,
+            )
+        )
+    return tuple(collectors)
+
+
+def _protein_polymers(request: InputRequest) -> list[Polymer]:
+    return [
+        polymer
+        for polymer in request.get("polymers") or []
+        if (polymer.get("polymer_type") or "protein") == "protein" and polymer.get("sequence")
+    ]
+
+
+def _has_missing_msa(requests: list[InputRequest], *, paired: bool) -> bool:
+    for request in requests:
+        proteins = _protein_polymers(request)
+        if any(not polymer.get("msas") for polymer in proteins):
+            return True
+        if paired and not any(polymer.get("paired_msas") for polymer in proteins):
+            if len({polymer["sequence"] for polymer in proteins}) >= 2:
+                return True
+    return False
+
+
+def _has_missing_templates(requests: list[InputRequest]) -> bool:
+    return any(not polymer.get("templates") for request in requests for polymer in _protein_polymers(request))
+
+
 def _summary(result: CandidateSet) -> str:
     if result.error is not None:
         return f"{result.task_id}: failed: {result.error}"
     if not result.candidates:
         return f"{result.task_id}: no structure was kept"
+    collect_suffix = ""
+    timing = result.info.get("timing")
+    if isinstance(timing, dict) and "CollectorStageUDF" in (timing.get("stage_timing_s") or {}):
+        collect_suffix = f" [collected in {stage_seconds(timing, 'CollectorStageUDF'):.2f}s]"
     lines = []
     for candidate in result.candidates:  # best first; a lone candidate has the request's id
         scores = ", ".join(f"{name} {value:.3f}" for name, value in sorted(candidate.metrics.items()))
-        lines.append(f"{candidate.candidate_id}: {candidate.payload['output_path']} ({scores})")
+        lines.append(f"{candidate.candidate_id}: {candidate.payload['output_path']} ({scores}){collect_suffix}")
     return "\n".join(lines)
 
 
@@ -157,6 +248,69 @@ def main() -> None:
     parser.add_argument("--recycling-steps", type=int, default=3)
     parser.add_argument("--sampling-steps", type=int, default=50)
     parser.add_argument("--diffusion-samples", type=int, default=1)
+    parser.add_argument(
+        "--msa-collector",
+        choices=("none", *msa_source_kinds()),
+        default="none",
+        help="built-in MSA collector source for protein chains missing MSAs (e.g. colabfold, msa_nim)",
+    )
+    parser.add_argument(
+        "--template-collector",
+        choices=("none", *template_source_kinds()),
+        default="none",
+        help="built-in template collector source for protein chains missing templates (shares ColabFold /ticket/msa)",
+    )
+    parser.add_argument(
+        "--colabfold-url",
+        type=str,
+        default=None,
+        help="override the ColabFold MMseqs2 server URL (defaults to https://api.colabfold.com)",
+    )
+    parser.add_argument(
+        "--no-paired-msa",
+        action="store_true",
+        help="disable paired MSA collection for multi-chain protein complexes",
+    )
+    parser.add_argument(
+        "--msa-on-error",
+        choices=("fail", "query_only"),
+        default="fail",
+        help="MSA collector policy on transient search errors",
+    )
+    parser.add_argument(
+        "--max-templates",
+        type=int,
+        default=4,
+        help="maximum templates attached per protein chain when --template-collector is enabled",
+    )
+    parser.add_argument(
+        "--max-template-date",
+        type=datetime.date.fromisoformat,
+        default=None,
+        help="drop collected templates released after this YYYY-MM-DD date",
+    )
+    parser.add_argument(
+        "--collector-cache-dir",
+        type=Path,
+        default=None,
+        help="directory for the collector on-disk cache (disabled when unset)",
+    )
+    parser.add_argument(
+        "--collector-concurrency",
+        type=int,
+        default=8,
+        help="maximum remote collector jobs in flight per worker",
+    )
+    parser.add_argument(
+        "--drop-msas",
+        action="store_true",
+        help="ignore msas and paired_msas in --input JSON files so --msa-collector fetches them fresh",
+    )
+    parser.add_argument(
+        "--drop-templates",
+        action="store_true",
+        help="ignore templates in --input JSON files so --template-collector fetches them fresh",
+    )
     args = parser.parse_args()
 
     # Step 1: describe the workflow. The engine, stage and seed settings match run_demo.py.
@@ -173,12 +327,23 @@ def main() -> None:
         program = SinglePassSpec(metric=args.metric, keep=args.keep)
     else:
         program = SinglePassSpec()
+
+    collectors = _build_collectors(args)
+    collector_stage: bool | CollectorStageConfig = True
+    if collectors:
+        collector_stage = CollectorStageConfig(
+            cache_dir=str(args.collector_cache_dir) if args.collector_cache_dir is not None else None,
+            max_concurrency=args.collector_concurrency,
+        )
+
     config = WorkflowConfig(
         engine=FoldingEngineSpec(
             model_source=args.model_source, runtime_args=runtime_args, all_samples=args.all_samples
         ),
+        collectors=collectors,
         program=program,
         stages=FoldingStagesSpec(
+            collector=collector_stage,
             feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": args.seed}),
             writer=WriterStageConfig(output_path=str(args.output_dir), format="cif"),
         ),
@@ -187,10 +352,30 @@ def main() -> None:
 
     # Step 2: build it once and run every request. build_workflow refuses a program the model cannot
     # serve, such as best_of_n on AlphaFold-2, before any weights load.
-    requests = [request for path in args.input for request in load_requests(path)]
+    requests = [
+        request
+        for path in args.input
+        for request in load_requests(path, drop_msas=args.drop_msas, drop_templates=args.drop_templates)
+    ]
     input_ids = [request.get("input_id") for request in requests]
     if len(set(input_ids)) != len(input_ids):
         raise ValueError("Input files contain duplicate input_id values")
+    if (
+        args.msa_collector != "none"
+        and not args.drop_msas
+        and not _has_missing_msa(requests, paired=not args.no_paired_msa)
+    ):
+        print(
+            f"Note: all input protein chains already provide MSAs; pass --drop-msas to fetch via "
+            f"{args.msa_collector!r}.",
+            file=sys.stderr,
+        )
+    if args.template_collector != "none" and not args.drop_templates and not _has_missing_templates(requests):
+        print(
+            f"Note: all input protein chains already provide templates; pass --drop-templates to fetch via "
+            f"{args.template_collector!r}.",
+            file=sys.stderr,
+        )
     with build_workflow(config) as workflow:
         results = workflow.run(requests)
 

@@ -15,6 +15,7 @@
 
 """Native feature contracts that do not require checkpoint or CCD downloads."""
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -232,8 +233,9 @@ def test_conformer_split_writes_only_loadable_names(
 
 
 class _CodeGlobal:
+    # os.system, not print: Ray replaces builtins.print once it starts in the same process.
     def __reduce__(self) -> tuple:
-        return print, ("unpickled",)
+        return os.system, ("echo unpickled",)
 
 
 def test_conformer_split_refuses_code_globals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,7 +247,7 @@ def test_conformer_split_refuses_code_globals(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setattr(bionemo_ir, "CACHE_DIR", tmp_path / "cache")
     source = tmp_path / "mols.pkl"
     source.write_bytes(pickle.dumps({"ATP": _CodeGlobal()}))
-    with pytest.raises(pickle.UnpicklingError, match="builtins.print"):
+    with pytest.raises(pickle.UnpicklingError, match="system"):
         conformer_dir(source)
     assert not list((tmp_path / "cache").rglob("*.pkl"))
 
@@ -257,7 +259,7 @@ def test_component_directory_refuses_code_globals(tmp_path: Path) -> None:
     from bionemo_ir.models.protenix.components.structure import conformer_dir
 
     (tmp_path / "ATP.pkl").write_bytes(pickle.dumps(_CodeGlobal()))
-    with pytest.raises(pickle.UnpicklingError, match="builtins.print"):
+    with pytest.raises(pickle.UnpicklingError, match="system"):
         load_component_mol(conformer_dir(tmp_path), "ATP")
 
 

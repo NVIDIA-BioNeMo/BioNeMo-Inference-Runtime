@@ -29,8 +29,10 @@ maps results back to rows, and closes owned scorers when torn down.
 
 from __future__ import annotations
 
+import asyncio
 import gc
 import importlib
+import inspect
 import math
 import pickle
 import time
@@ -38,10 +40,13 @@ import traceback
 import weakref
 from abc import ABCMeta
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -52,12 +57,23 @@ from bionemo_ir.data.columns import (
     RESULT_COLUMNS,
     STAGE_TIMING_COLUMN,
 )
+from bionemo_ir.experimental.workflows.collectors.cache import DiskCollectorCache, job_cache_key
+from bionemo_ir.experimental.workflows.collectors.contracts import (
+    CollectJob,
+    Collector,
+    CollectorCache,
+    CollectorContext,
+    ConcurrencyLimiter,
+    SharedStore,
+    SingleFlight,
+)
 from bionemo_ir.experimental.workflows.contracts import DEFAULT_ENGINE_NAME, Engine, Scorer, check_capabilities
 from bionemo_ir.logger import logger
 from bionemo_ir.utils import is_device_fatal
 
 if TYPE_CHECKING:
     from bionemo_ir.experimental.workflows.adapter import ProcessorAdapter
+    from bionemo_ir.experimental.workflows.collectors.registry import CollectorSpecBase
     from bionemo_ir.experimental.workflows.programs.specs import ProgramSpec
 
 with pipeline_extra():
@@ -267,8 +283,7 @@ class StatefulStageUDF(metaclass=_PluginLoading):
             normal_rows = []
             error_row_indices = set()
             for idx, row in enumerate(rows):
-                infer_err = row.get(INFERENCE_ERROR_COLUMN) or {}
-                if infer_err.get("error_msg") is not None:
+                if _row_has_error(row):
                     error_row_indices.add(idx)
                 else:
                     normal_rows.append(row)
@@ -311,10 +326,7 @@ class StatefulStageUDF(metaclass=_PluginLoading):
                         stripped[self.RECORD_ID_IN_BATCH_COLUMN] = _id
                     rows[idx] = stripped
 
-            if self.pack_output:
-                yield self._pack_rows_to_output(rows)
-            else:
-                yield self._flatten_rows_to_output(rows)
+            yield self._format_output_rows(rows)
         else:
             output = await self.udf_for_batch(batch)
             if self.drop_keys:
@@ -326,6 +338,9 @@ class StatefulStageUDF(metaclass=_PluginLoading):
                 output[self.RECORD_ID_IN_BATCH_COLUMN] = _ids
             yield output
 
+    def _format_output_rows(self, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        return self._pack_rows_to_output(rows) if self.pack_output else self._flatten_rows_to_output(rows)
+
     def validate_rows_input(self, inputs: list[dict[str, Any]]):
         """Validate the inputs to make sure the required keys are present.
 
@@ -336,8 +351,7 @@ class StatefulStageUDF(metaclass=_PluginLoading):
             ValueError: If the required keys are not found.
         """
         for inp in inputs:
-            infer_err = inp.get(INFERENCE_ERROR_COLUMN) or {}
-            if infer_err.get("error_msg") is not None:
+            if _row_has_error(inp):
                 continue
             input_keys = set(inp.keys())
 
@@ -374,13 +388,10 @@ class StatefulStageUDF(metaclass=_PluginLoading):
                     for column in self.carried_columns:
                         if column in row and column not in result:
                             result[column] = row[column]
-                result[INFERENCE_ERROR_COLUMN] = {"error_msg": None, "traceback": None}
+                result[INFERENCE_ERROR_COLUMN] = _error_payload()
             except Exception as e:
                 result = self.on_row_error(row, e)
-                result[INFERENCE_ERROR_COLUMN] = {
-                    "error_msg": f"{type(e).__name__}: {str(e)}",
-                    "traceback": traceback.format_exc(),
-                }
+                result[INFERENCE_ERROR_COLUMN] = _error_payload(e, tb=traceback.format_exc())
             result[self.IDX_IN_BATCH_COLUMN] = idx
             yield result
 
@@ -411,6 +422,15 @@ class StatefulStage(BaseModel):
         default_factory=lambda: {"concurrency": 1},
         description="The arguments of .map_batches(). Default {'concurrency': 1}.",
     )
+    batch_size: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional per-stage batch size override; takes precedence over processor batch_size when set.",
+    )
+    batched_input: bool = Field(
+        default=False,
+        description="Whether this stage benefits from windowed/batched inputs (such as cross-row collector dedup).",
+    )
 
     compute_by_rows: bool = Field(
         default=True,
@@ -433,15 +453,16 @@ class StatefulStage(BaseModel):
 
     def get_dataset_map_batches_kwargs(self, batch_size: int) -> dict[str, Any]:
         kwargs = self.map_batches_kwargs.copy()
-        batch_size_in_kwargs = kwargs.get("batch_size", batch_size)
-        if batch_size_in_kwargs != batch_size:
+        effective_batch_size = self.batch_size if self.batch_size is not None else batch_size
+        batch_size_in_kwargs = kwargs.get("batch_size", effective_batch_size)
+        if batch_size_in_kwargs != effective_batch_size:
             logger.warning(
                 "batch_size is set to %d in map_batches_kwargs, but it will be "
-                "overridden by the batch size configured by the processor %d.",
+                "overridden by the effective stage batch size %d.",
                 batch_size_in_kwargs,
-                batch_size,
+                effective_batch_size,
             )
-        kwargs["batch_size"] = batch_size
+        kwargs["batch_size"] = effective_batch_size
 
         kwargs.update({"fn_constructor_kwargs": self.fn_constructor_kwargs.copy()})
         if "compute_by_rows" in kwargs["fn_constructor_kwargs"]:
@@ -695,7 +716,7 @@ class ProgramStageUDF(StatefulStageUDF):
             if torch.cuda.is_initialized():
                 torch.cuda.empty_cache()
             return {
-                INFERENCE_ERROR_COLUMN: {"error_msg": f"{type(error).__name__}: {error}", "traceback": trace},
+                INFERENCE_ERROR_COLUMN: _error_payload(error, tb=trace),
                 self.IDX_IN_BATCH_COLUMN: row[self.IDX_IN_BATCH_COLUMN],
             }
         if result.error is not None:
@@ -712,7 +733,7 @@ class ProgramStageUDF(StatefulStageUDF):
         assert output is not None
         return {
             **output,
-            INFERENCE_ERROR_COLUMN: {"error_msg": None, "traceback": None},
+            INFERENCE_ERROR_COLUMN: _error_payload(),
             self.IDX_IN_BATCH_COLUMN: row[self.IDX_IN_BATCH_COLUMN],
         }
 
@@ -762,4 +783,635 @@ class ProgramStage(StatefulStage):
             map_batches_kwargs=dict(map_batches_kwargs or {}),
             compute_by_rows=compute_by_rows,
             drop_keys=drop_keys,
+        )
+
+
+# The collector stage: runs configured Collector plugins before adapter prep stages.
+
+DEFAULT_COLLECTOR_BATCH_SIZE = 32
+
+
+class CollectorStageConfig(StageConfigBase):
+    """Execution settings for the workflow collector stage.
+
+    Inherits Ray resource fields (``compute``, ``num_cpus``, ``memory``,
+    ``runtime_env``, ``drop_keys``) from :class:`StageConfigBase`. Defaults
+    ``batch_size`` to ``32`` so cross-row deduplication and concurrency remain
+    active even when ``execution.batch_size == 1``.
+    """
+
+    enabled: bool = Field(default=True, description="Whether the collector stage runs when collectors are configured.")
+    batch_size: int | None = Field(
+        default=DEFAULT_COLLECTOR_BATCH_SIZE,
+        description="Rows per collector batch (enables cross-row deduplication and concurrency).",
+    )
+    max_concurrency: int = Field(
+        default=8,
+        ge=1,
+        description="Default maximum remote collector jobs in flight per worker.",
+    )
+    cache_dir: str | None = Field(
+        default=None,
+        description="Directory for the content-addressed disk cache; None disables disk caching.",
+    )
+
+    @field_validator("max_concurrency", mode="before")
+    @classmethod
+    def _reject_bool_max_concurrency(cls, value: Any) -> Any:
+        return _reject_bool_number(value)
+
+    @field_validator("batch_size")
+    @classmethod
+    def _positive_batch_size(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError(f"batch_size must be a positive integer, got {value}")
+        return value
+
+    @field_validator("compute_by_rows")
+    @classmethod
+    def _require_compute_by_rows(cls, value: bool) -> bool:
+        if not value:
+            raise ValueError("stages.collector does not support compute_by_rows=False")
+        return value
+
+
+@dataclass(frozen=True)
+class _BoundCollector:
+    collector: Collector
+    max_concurrency: int
+    limiter: ConcurrencyLimiter
+    use_cache: bool
+    uses_batch_fetch: bool
+
+
+def _accepts_limiter(collector: Collector) -> bool:
+    try:
+        sig = inspect.signature(collector.afetch_batch)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            param.name == "limiter"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for param in sig.parameters.values()
+    )
+
+
+def _copy_dict_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _copy_dict_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_dict_value(v) for v in value]
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "O":
+            return [_copy_dict_value(v) for v in value.tolist()]
+        if value.dtype.kind in ("U", "S"):
+            return value.tolist()
+    return value
+
+
+def _prepare_collector_record(raw: Any) -> Any:
+    """Return a mutable copy for dict records (converting PyArrow arrays) without walking numeric arrays."""
+    if isinstance(raw, dict):
+        return _copy_dict_value(raw)
+    return raw
+
+
+def _error_payload(error: BaseException | None = None, *, tb: str | None = None) -> dict[str, str | None]:
+    if error is None:
+        return {"error_msg": None, "traceback": None}
+    return {
+        "error_msg": f"{type(error).__name__}: {error}",
+        "traceback": "".join(traceback.format_exception(error)) if tb is None else tb,
+    }
+
+
+def _row_has_error(row: Mapping[str, Any]) -> bool:
+    infer_err = row.get(INFERENCE_ERROR_COLUMN) or {}
+    return infer_err.get("error_msg") is not None
+
+
+class CollectorStageUDF(StatefulStageUDF):
+    """Run an ordered sequence of :class:`Collector` plugins over rows.
+
+    Collectors are constructed on the worker from serializable
+    :class:`CollectorSpecBase` specs (after ``_PluginLoading`` imports
+    ``WorkflowConfig.plugins``) or passed directly as live :class:`Collector`
+    instances for local in-process testing.
+
+    Features:
+        - Ordered enrichment: collector ``k + 1`` inspects the record enriched by ``k``.
+        - Cross-row deduplication and in-flight coalescing across rows and threads.
+        - Codec-aware content-addressed caching with shape validation on reads.
+        - Per-row error isolation without aborting healthy rows in the same batch.
+        - Per-row streaming via :meth:`stream_rows` for :class:`PipelinedSerialProcessor`.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        collector_specs: Sequence[CollectorSpecBase] = (),
+        collectors: Sequence[Collector] = (),
+        max_concurrency: int = 8,
+        cache_dir: str | Path | None = None,
+        cache: CollectorCache | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        if not self.compute_by_rows:
+            raise ValueError("CollectorStageUDF requires compute_by_rows=True")
+        if max_concurrency < 1:
+            raise ValueError(f"max_concurrency must be positive, got {max_concurrency}")
+
+        self.max_concurrency = max_concurrency
+        resolved_cache: CollectorCache | None = (
+            cache if cache is not None else (DiskCollectorCache(cache_dir) if cache_dir is not None else None)
+        )
+        if isinstance(resolved_cache, DiskCollectorCache) and not resolved_cache.enabled:
+            resolved_cache = None
+        self._cache: CollectorCache | None = resolved_cache
+        self._shared = SharedStore()
+        self._limiter = ConcurrencyLimiter(max_concurrency)
+        self._context = CollectorContext(shared=self._shared, cache=self._cache, limiter=self._limiter)
+        self._closers: list[Callable[[], None]] = []
+        self._finalizer = weakref.finalize(self, _close_owned, self._closers)
+        self._flight = SingleFlight()
+        self._bound: list[_BoundCollector] = []
+
+        self._closers.append(self._shared.clear)
+        try:
+            for spec in collector_specs:
+                if not spec.enabled:
+                    continue
+                collector = spec.build()
+                self._bind_collector(
+                    collector,
+                    max_concurrency=spec.max_concurrency,
+                    use_cache=spec.cache,
+                )
+            for collector in collectors:
+                self._bind_collector(
+                    collector,
+                    max_concurrency=None,
+                    use_cache=True,
+                )
+            # Cover concurrent blocking fetches simultaneously while leaving headroom for disk cache I/O.
+            non_batch = [entry for entry in self._bound if not entry.uses_batch_fetch]
+            shared_workers = (
+                self.max_concurrency
+                if any(entry.limiter is self._limiter or entry.limiter.parent is self._limiter for entry in non_batch)
+                else 0
+            )
+            override_workers = sum(
+                entry.max_concurrency
+                for entry in non_batch
+                if entry.limiter is not self._limiter and entry.limiter.parent is not self._limiter
+            )
+            max_workers = max(shared_workers + override_workers, 1) + 4
+            self._executor: ThreadPoolExecutor = ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="bioir-collect"
+            )
+            self._closers.append(self._executor.shutdown)
+        except BaseException:
+            self.close()
+            raise
+
+    def _bind_collector(self, collector: Collector, *, max_concurrency: int | None, use_cache: bool) -> None:
+        uses_batch_fetch = type(collector).afetch_batch is not Collector.afetch_batch
+        if uses_batch_fetch and not _accepts_limiter(collector):
+            raise TypeError(
+                f"{type(collector).__name__}.afetch_batch() must accept a 'limiter' keyword argument "
+                "(or **kwargs) to enforce the worker-owned ConcurrencyLimiter across overlapping calls"
+            )
+        if max_concurrency is None or max_concurrency == self.max_concurrency:
+            effective_max = self.max_concurrency
+            limiter = self._limiter
+            context = self._context
+        elif max_concurrency < self.max_concurrency:
+            effective_max = max_concurrency
+            limiter = ConcurrencyLimiter(max_concurrency, parent=self._limiter)
+            context = CollectorContext(shared=self._shared, cache=self._cache, limiter=limiter)
+        else:
+            effective_max = max_concurrency
+            limiter = ConcurrencyLimiter(max_concurrency)
+            context = CollectorContext(shared=self._shared, cache=self._cache, limiter=limiter)
+
+        collector.setup(context)
+        collector._concurrency_limiter = limiter
+
+        def _teardown_collector(c: Collector = collector) -> None:
+            try:
+                c.teardown()
+            finally:
+                c._concurrency_limiter = None
+
+        self._closers.append(_teardown_collector)
+        self._bound.append(
+            _BoundCollector(
+                collector=collector,
+                max_concurrency=effective_max,
+                limiter=limiter,
+                use_cache=use_cache,
+                uses_batch_fetch=uses_batch_fetch,
+            )
+        )
+
+    def close(self) -> None:
+        """Tear down all owned collectors, worker pool, and shared state."""
+        self._finalizer.detach()
+        _close_owned(self._closers)
+
+    async def _in_pool[T](self, fn: Callable[..., T], *args: Any) -> T:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, fn, *args)
+
+    async def _resolve_cache_identity(self, entry: _BoundCollector) -> Mapping[str, Any] | None | Exception:
+        if not entry.use_cache or self._cache is None:
+            return None
+        try:
+            return await self._in_pool(entry.collector.cache_identity)
+        except Exception as exc:  # noqa: BLE001 — e.g. setup/config error inside cache_identity()
+            return exc
+
+    @staticmethod
+    def _cache_get(cache: CollectorCache, entry: _BoundCollector, job: CollectJob, key: str) -> tuple[bool, Any]:
+        try:
+            codec = entry.collector.cache_codec(job)
+            raw = cache.get(key, extension=codec.extension)
+        except Exception as exc:  # noqa: BLE001 — cache read failure counts as a miss
+            logger.warning(
+                "Could not read collector cache entry for %s/%s: %s: %s",
+                entry.collector.name,
+                job.kind,
+                type(exc).__name__,
+                exc,
+            )
+            return False, None
+        if raw is None:
+            return False, None
+        try:
+            decoded = codec.decode(raw)
+            valid = entry.collector.is_valid_cached(job, decoded)
+        except Exception as exc:  # noqa: BLE001 — corrupt cache entry counts as a miss
+            logger.warning(
+                "Ignoring unreadable cached %s/%s result: %s: %s",
+                entry.collector.name,
+                job.kind,
+                type(exc).__name__,
+                exc,
+            )
+            return False, None
+        if not valid:
+            logger.warning("Ignoring cached %s/%s result with unexpected shape", entry.collector.name, job.kind)
+            return False, None
+        return True, decoded
+
+    @staticmethod
+    def _cache_put(cache: CollectorCache, entry: _BoundCollector, job: CollectJob, key: str, value: Any) -> None:
+        try:
+            codec = entry.collector.cache_codec(job)
+            encoded = codec.encode(value)
+            cache.put(key, encoded, extension=codec.extension)
+        except Exception as exc:  # noqa: BLE001 — cache write failure must not fail a good fetch
+            logger.warning(
+                "Could not write collector cache entry for %s/%s: %s: %s",
+                entry.collector.name,
+                job.kind,
+                type(exc).__name__,
+                exc,
+            )
+
+    @classmethod
+    def _check_cache_sync(
+        cls,
+        cache: CollectorCache,
+        entry: _BoundCollector,
+        identity: Mapping[str, Any],
+        job: CollectJob,
+    ) -> tuple[str, bool, Any]:
+        key = job_cache_key(entry.collector.name, identity, job)
+        hit, value = cls._cache_get(cache, entry, job, key)
+        return key, hit, value
+
+    async def _run_single_job(
+        self,
+        c_idx: int,
+        entry: _BoundCollector,
+        job: CollectJob,
+        stats: dict[str, int],
+        identity: Mapping[str, Any] | None,
+    ) -> Any | Exception:
+        cache = self._cache
+        key: str | None = None
+        try:
+            if cache is not None and identity is not None:
+                # Check disk cache before acquiring the remote limiter so cached rows never stall behind slow fetches.
+                key, hit, value = await self._in_pool(self._check_cache_sync, cache, entry, identity, job)
+                if hit:
+                    stats["cache_hits"] += 1
+                    return value
+            async with entry.limiter:
+                coalesced, value = await self._in_pool(
+                    self._flight.do, (c_idx, job), lambda: entry.collector.fetch(job)
+                )
+        except Exception as exc:  # noqa: BLE001 — apply() handles per-request fallback
+            return exc
+        if coalesced:
+            stats["coalesced"] += 1
+        else:
+            stats["fetched"] += 1
+            if cache is not None and key is not None:
+                await self._in_pool(self._cache_put, cache, entry, job, key, value)
+        return value
+
+    async def _run_batch_collector(
+        self,
+        c_idx: int,
+        entry: _BoundCollector,
+        unique_jobs: list[CollectJob],
+        stats: dict[str, int],
+    ) -> dict[CollectJob, Any | Exception]:
+        if not unique_jobs:
+            return {}
+        identity = await self._resolve_cache_identity(entry)
+        if isinstance(identity, Exception):
+            return dict.fromkeys(unique_jobs, identity)
+
+        if not entry.uses_batch_fetch:
+            values = await asyncio.gather(
+                *(self._run_single_job(c_idx, entry, job, stats, identity) for job in unique_jobs)
+            )
+            return dict(zip(unique_jobs, values, strict=True))
+
+        resolved: dict[CollectJob, Any | Exception] = {}
+        missed: list[CollectJob] = []
+        cache_keys: dict[CollectJob, str] = {}
+        cache = self._cache
+
+        if cache is not None and identity is not None:
+            keyed_jobs: list[tuple[CollectJob, str]] = []
+            for job in unique_jobs:
+                try:
+                    key = job_cache_key(entry.collector.name, identity, job)
+                except Exception as exc:  # noqa: BLE001
+                    resolved[job] = exc
+                    continue
+                cache_keys[job] = key
+                keyed_jobs.append((job, key))
+            if keyed_jobs:
+                lookups = await asyncio.gather(
+                    *(self._in_pool(self._cache_get, cache, entry, job, key) for job, key in keyed_jobs)
+                )
+                for (job, _), (hit, value) in zip(keyed_jobs, lookups, strict=True):
+                    if hit:
+                        stats["cache_hits"] += 1
+                        resolved[job] = value
+                    else:
+                        missed.append(job)
+        else:
+            missed = list(unique_jobs)
+
+        if missed:
+            try:
+                fetched = await entry.collector.afetch_batch(
+                    missed, max_concurrency=entry.max_concurrency, limiter=entry.limiter
+                )
+            except Exception as exc:  # noqa: BLE001 — propagate failure to every affected row
+                for job in missed:
+                    resolved[job] = exc
+            else:
+                writes: list[tuple[CollectJob, str, Any]] = []
+                for job in missed:
+                    if job not in fetched:
+                        resolved[job] = RuntimeError(
+                            f"collector {entry.collector.name!r} returned no result for job {job!r}"
+                        )
+                        continue
+                    value = fetched[job]
+                    resolved[job] = value
+                    if not isinstance(value, Exception):
+                        stats["fetched"] += 1
+                        key = cache_keys.get(job)
+                        if cache is not None and key is not None:
+                            writes.append((job, key, value))
+                if cache is not None and writes:
+                    await asyncio.gather(
+                        *(self._in_pool(self._cache_put, cache, entry, job, key, val) for job, key, val in writes)
+                    )
+        return resolved
+
+    @staticmethod
+    def _new_stats() -> dict[str, int]:
+        return {"fetched": 0, "cache_hits": 0, "deduplicated": 0, "coalesced": 0}
+
+    def _log_stats(self, verb: str, count: int, elapsed: float, stats: Mapping[str, int]) -> None:
+        if self._bound:
+            logger.info(
+                "%s %d request(s) in %.2fs: %d fetched, %d cached, %d deduplicated, %d coalesced",
+                verb,
+                count,
+                elapsed,
+                stats["fetched"],
+                stats["cache_hits"],
+                stats["deduplicated"],
+                stats["coalesced"],
+            )
+
+    async def _run_collector_over_rows(
+        self,
+        c_idx: int,
+        indices: Iterable[int],
+        records: dict[int, Any],
+        errors: dict[int, BaseException],
+        stats: dict[str, int],
+    ) -> None:
+        entry = self._bound[c_idx]
+        plans: dict[int, list[CollectJob]] = {}
+        for idx in indices:
+            if idx in errors:
+                continue
+            try:
+                plans[idx] = list(dict.fromkeys(entry.collector.plan(records[idx])))
+            except Exception as exc:  # noqa: BLE001 — isolate bad rows
+                errors[idx] = exc
+        planned = [job for jobs in plans.values() for job in jobs]
+        unique = list(dict.fromkeys(planned))
+        stats["deduplicated"] += len(planned) - len(unique)
+        results = await self._run_batch_collector(c_idx, entry, unique, stats) if unique else {}
+        for idx, jobs in plans.items():
+            try:
+                records[idx] = entry.collector.apply(records[idx], {job: results[job] for job in jobs})
+            except Exception as exc:  # noqa: BLE001 — isolate bad rows
+                errors[idx] = exc
+
+    def _finish_row(
+        self,
+        row: dict[str, Any],
+        record: Any,
+        error: BaseException | None,
+        elapsed: float,
+        *,
+        idx_in_batch: int | None = None,
+    ) -> dict[str, Any]:
+        timing = dict(row.get(STAGE_TIMING_COLUMN) or {})
+        timing[self.__class__.__name__] = elapsed
+        result: dict[str, Any] = {INFERENCE_ERROR_COLUMN: _error_payload(error), STAGE_TIMING_COLUMN: timing}
+        if error is None:
+            result["record"] = record
+        if idx_in_batch is not None:
+            result[self.IDX_IN_BATCH_COLUMN] = idx_in_batch
+        return result
+
+    async def udf_for_rows(self, rows: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
+        """Enrich a batch of rows across all configured collectors in order."""
+        batch_start = time.perf_counter()
+        records: dict[int, Any] = {}
+        errors: dict[int, BaseException] = {}
+        row_starts: dict[int, float] = {}
+        stats = self._new_stats()
+
+        for row in rows:
+            idx = row[self.IDX_IN_BATCH_COLUMN]
+            row_starts[idx] = time.perf_counter()
+            records[idx] = _prepare_collector_record(row["record"])
+
+        indices = list(records)
+        for c_idx in range(len(self._bound)):
+            await self._run_collector_over_rows(c_idx, indices, records, errors, stats)
+
+        self._log_stats("Collected", len(rows), time.perf_counter() - batch_start, stats)
+        for row in rows:
+            idx = row[self.IDX_IN_BATCH_COLUMN]
+            yield self._finish_row(
+                row,
+                records[idx],
+                errors.get(idx),
+                time.perf_counter() - row_starts[idx],
+                idx_in_batch=idx,
+            )
+
+    async def stream_rows(
+        self,
+        rows: list[dict[str, Any]],
+        on_row_ready: Callable[[int, dict[str, Any]], None],
+    ) -> None:
+        """Collect a window of rows concurrently and invoke ``on_row_ready`` as each row finishes.
+
+        Used by :class:`~bionemo_ir.experimental.workflows.processor.pipelined.PipelinedSerialProcessor`
+        so cross-row deduplication and bounded concurrency run across the window while
+        completed rows stream immediately into downstream CPU/GPU stages.
+        """
+        if not rows:
+            return
+
+        window_start = time.perf_counter()
+        stats = self._new_stats()
+        self.validate_rows_input(rows)
+
+        records: dict[int, Any] = {}
+        errors: dict[int, BaseException] = {}
+        row_starts: dict[int, float] = {}
+        active_indices: list[int] = []
+
+        for pos, row in enumerate(rows):
+            row_starts[pos] = time.perf_counter()
+            if _row_has_error(row):
+                on_row_ready(pos, self._format_output_rows([dict(row)]))
+                continue
+            records[pos] = _prepare_collector_record(row["record"])
+            active_indices.append(pos)
+
+        if not active_indices:
+            return
+
+        # Any collector overriding afetch_batch needs the whole active window together.
+        last_bulk = max((i for i, entry in enumerate(self._bound) if entry.uses_batch_fetch), default=-1)
+        for c_idx in range(last_bulk + 1):
+            await self._run_collector_over_rows(c_idx, active_indices, records, errors, stats)
+
+        stream_start_idx = last_bulk + 1
+        identity_tasks: dict[int, asyncio.Task[Mapping[str, Any] | None | Exception]] = {}
+        inflight: dict[tuple[int, CollectJob], asyncio.Task[Any | Exception]] = {}
+
+        async def _run_stream_job(c_idx: int, entry: _BoundCollector, job: CollectJob) -> Any | Exception:
+            id_task = identity_tasks.get(c_idx)
+            if id_task is None:
+                id_task = asyncio.create_task(self._resolve_cache_identity(entry))
+                identity_tasks[c_idx] = id_task
+            identity = await id_task
+            if isinstance(identity, Exception):
+                return identity
+            return await self._run_single_job(c_idx, entry, job, stats, identity)
+
+        def _get_or_spawn(c_idx: int, job: CollectJob) -> asyncio.Task[Any | Exception]:
+            key = (c_idx, job)
+            task = inflight.get(key)
+            if task is not None:
+                stats["deduplicated"] += 1
+                return task
+            task = asyncio.create_task(_run_stream_job(c_idx, self._bound[c_idx], job))
+            inflight[key] = task
+            return task
+
+        async def _drive_row(pos: int) -> None:
+            for c_idx in range(stream_start_idx, len(self._bound)):
+                if pos in errors:
+                    break
+                entry = self._bound[c_idx]
+                try:
+                    jobs = list(dict.fromkeys(entry.collector.plan(records[pos])))
+                except Exception as exc:  # noqa: BLE001 — isolate bad rows
+                    errors[pos] = exc
+                    break
+                if jobs:
+                    values = await asyncio.gather(*(_get_or_spawn(c_idx, job) for job in jobs))
+                    job_results = dict(zip(jobs, values, strict=True))
+                else:
+                    job_results = {}
+                try:
+                    records[pos] = entry.collector.apply(records[pos], job_results)
+                except Exception as exc:  # noqa: BLE001 — isolate bad rows
+                    errors[pos] = exc
+                    break
+            row = rows[pos]
+            record = records.pop(pos, None)
+            update = self._finish_row(row, record, errors.get(pos), time.perf_counter() - row_starts[pos])
+            on_row_ready(pos, self._format_output_rows([{**row, **update}]))
+
+        await asyncio.gather(*(_drive_row(pos) for pos in active_indices))
+        self._log_stats("Stream-collected", len(active_indices), time.perf_counter() - window_start, stats)
+
+
+class CollectorStage(StatefulStage):
+    """Pipeline stage that runs configured :class:`Collector` plugins before ``prep_stages``."""
+
+    fn: type[StatefulStageUDF] = CollectorStageUDF
+    batched_input: bool = True
+
+    def get_required_input_keys(self) -> dict[str, str]:
+        return {"record": "Raw workflow request record to enrich before adapter prep stages."}
+
+    @classmethod
+    def create(
+        cls,
+        collector_specs: Sequence[CollectorSpecBase],
+        *,
+        stage_cfg: CollectorStageConfig,
+        map_batches_kwargs: Mapping[str, Any] | None = None,
+    ) -> CollectorStage:
+        """Construct a :class:`CollectorStage` from validated specs and stage settings."""
+        ctor_kwargs: dict[str, Any] = {
+            "collector_specs": tuple(collector_specs),
+            "max_concurrency": stage_cfg.max_concurrency,
+            "cache_dir": stage_cfg.cache_dir,
+        }
+        return cls(
+            fn_constructor_kwargs=ctor_kwargs,
+            map_batches_kwargs=dict(map_batches_kwargs or {}),
+            batch_size=stage_cfg.batch_size,
+            compute_by_rows=True,
+            drop_keys=stage_cfg.drop_keys,
+            update_row=True,
         )

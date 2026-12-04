@@ -11,7 +11,7 @@ body:
       value: >
         New features and API-breaking changes start here. A maintainer reviews
         and approves the request **before** a pull request is opened — see
-        [contributing.md](https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime/blob/main/docs/contributing.md).
+        [CONTRIBUTING.md](https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime/blob/main/docs/CONTRIBUTING.md).
 
   - type: textarea
     id: motivation

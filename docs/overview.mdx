@@ -84,6 +84,18 @@ for implementation details, and to
 [Accelerate a Custom Model](advanced/accelerate-custom-model.md) for the
 step-by-step swap.
 
+### BioIR, BioNeMo NIMs, and BioNeMo Framework
+
+Choose the BioNeMo component that fits your stage of work:
+
+- **BioIR** — embed accelerated structure-prediction or protein-design PyTorch
+  modules directly in Python code, customize workflows, or swap optimized
+  layers into your own model.
+- **BioNeMo NIMs** — deploy turnkey containerized microservices with stable
+  HTTP/gRPC endpoints when you do not need to modify model internals in Python.
+- **BioNeMo Framework** — pretrain or fine-tune biomolecular foundation models
+  at scale.
+
 ### Choose an Executor
 
 For large batches of independent inputs, use the Ray executor to improve

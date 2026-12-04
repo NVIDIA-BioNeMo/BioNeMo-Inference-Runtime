@@ -16,7 +16,7 @@
 
 # Enforce the Developer Certificate of Origin on every commit a pull request
 # adds: each needs a Signed-off-by trailer carrying the author's own address,
-# which is what `git commit -s` writes. See docs/contributing.md.
+# which is what `git commit -s` writes. See docs/CONTRIBUTING.md.
 #
 # Usage: check-dco.sh <base-sha> <head-sha>
 set -euo pipefail
@@ -83,6 +83,6 @@ Set the identity git records, then sign off the whole branch:
   git rebase --signoff ${merge_base:0:12}
   git push --force-with-lease
 
-New commits pick it up from \`git commit -s\`. See docs/contributing.md.
+New commits pick it up from \`git commit -s\`. See docs/CONTRIBUTING.md.
 EOF
 exit 1

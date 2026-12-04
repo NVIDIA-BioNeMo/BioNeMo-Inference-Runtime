@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Checks on the pull request itself rather than its diff: the title, which
-# becomes the squashed commit subject, and the sign-off docs/contributing.md
+# becomes the squashed commit subject, and the sign-off docs/CONTRIBUTING.md
 # requires on every commit.
 name: Pull request
 

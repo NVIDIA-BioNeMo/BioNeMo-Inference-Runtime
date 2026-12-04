@@ -13,7 +13,7 @@ line. NVIDIA developers: include the JIRA key / NVBug ID.
 
 <!-- What does this PR change and why? Reference issues with "closes #NNNN".
      New features / breaking changes require a maintainer-approved issue first
-     (see docs/contributing.md). -->
+     (see docs/CONTRIBUTING.md). -->
 
 ### Usage
 
@@ -36,8 +36,8 @@ line. NVIDIA developers: include the JIRA key / NVBug ID.
 ## Checklist
 
 - [ ] My commits are signed off (DCO): `git commit -s` (see
-      [contributing.md](../docs/contributing.md))
-- [ ] I have read the [Contributing Guidelines](../docs/contributing.md)
+      [CONTRIBUTING.md](../docs/CONTRIBUTING.md))
+- [ ] I have read the [Contributing Guidelines](../docs/CONTRIBUTING.md)
 - [ ] For a new feature or breaking change, an issue was filed and approved
       first
 - [ ] I added or updated tests, and they pass locally

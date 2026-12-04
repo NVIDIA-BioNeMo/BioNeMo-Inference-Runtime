@@ -94,18 +94,25 @@ Triton needs a C compiler and Python headers on first use. See
 [`docs/install.md`](docs/install.md) for the full requirements. The container
 below is for working on BioIR itself.
 
+> **Version note:** Repository files can be ahead of the latest PyPI release.
+> When using an installed wheel, open
+> [docs.nvidia.com/bionemo/inference-runtime][docs-site] and select your
+> installed version in the version selector.
+
 ### Build from source
 
-Configure [SSH authentication with GitHub][github-ssh], then clone the
-repository and fetch its submodules and LFS objects.
+Clone the repository over HTTPS and fetch its submodules and LFS objects:
 
 ```bash
 git lfs install &&
   GIT_LFS_SKIP_SMUDGE=0 \
     git clone --recurse-submodules \
-    git@github.com:NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git &&
+    https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git &&
   cd BioNeMo-Inference-Runtime
 ```
+
+If you use [SSH authentication with GitHub][github-ssh], clone
+`git@github.com:NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git` instead.
 
 On a host with the required compiler and CUDA headers, uv provisions the pinned
 Python and exact dependency set, builds the editable extension, and runs tools
@@ -151,6 +158,8 @@ BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
 - [Overview](docs/overview.mdx) — what BioIR is and how to start
 - [Installation](docs/install.md) — requirements and release-wheel installation
 - [Quickstart](docs/quickstart.md) — run a serial Boltz-2 prediction
+- [Troubleshooting](docs/troubleshooting.md) — fixes for common install,
+  authentication, OOM, and runtime errors
 - [Ray multi-GPU inference](docs/ray.md) — scale independent requests across
   visible GPUs
 - [Accelerate a custom model](docs/advanced/accelerate-custom-model.md) — swap
@@ -246,7 +255,7 @@ the full gates, environment isolation, result schema, and charting protocol.
 
 ## Contributing
 
-We welcome contributions. See [`contributing.md`](docs/contributing.md) for
+We welcome contributions. See [`CONTRIBUTING.md`](docs/CONTRIBUTING.md) for
 policy and [`docs/dev.md`](docs/dev.md) for the development workflow.
 
 ## Citation

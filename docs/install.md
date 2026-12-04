@@ -327,7 +327,10 @@ repair is required.
 - Review the [model and GPU support matrix][model-gpu-support].
 - Follow the [development workflow][development] to build, test, or contribute
   to BioIR.
+- Resolve common install, weight-download, OOM, or driver errors in
+  [Troubleshooting][troubleshooting].
 
 [build-workflow]: ref/api.md#build_workflow
 [model-gpu-support]: ref/support-matrix.md
 [development]: dev.md
+[troubleshooting]: troubleshooting.md

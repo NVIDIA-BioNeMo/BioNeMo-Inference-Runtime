@@ -14,6 +14,9 @@ navigation:
       - page: Quickstart
         path: ../docs/quickstart.md
         slug: quickstart
+      - page: Troubleshooting
+        path: ../docs/troubleshooting.md
+        slug: troubleshooting
   - section: Documentation
     slug: references
     contents:
@@ -112,7 +115,7 @@ navigation:
     slug: community
     contents:
       - page: Contributing
-        path: ../docs/contributing.md
+        path: ../docs/CONTRIBUTING.md
       - page: Code of Conduct
         path: ../docs/CODE_OF_CONDUCT.md
         slug: code-of-conduct

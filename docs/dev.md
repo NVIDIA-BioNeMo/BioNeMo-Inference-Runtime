@@ -73,16 +73,18 @@ mounted from the host; refer to [Docker Images][docker-images].
 
 ## Clone the Repository
 
-Configure [SSH authentication with GitHub][github-ssh], then clone the
-repository and fetch its Git LFS objects and submodules:
+Clone the repository over HTTPS and fetch its Git LFS objects and submodules:
 
 ```bash
 git lfs install &&
   GIT_LFS_SKIP_SMUDGE=0 \
     git clone --recurse-submodules \
-      git@github.com:NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git &&
+      https://github.com/NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git &&
   cd BioNeMo-Inference-Runtime
 ```
+
+If you use [SSH authentication with GitHub][github-ssh], replace the URL with
+`git@github.com:NVIDIA-BioNeMo/BioNeMo-Inference-Runtime.git`.
 
 That leaves you on the host checkout.
 
@@ -454,7 +456,7 @@ Every other dependency-check failure blocks wheel acceptance. See the
 ## Open a Pull Request
 
 Fork, then sign commits with `git commit -s`; refer to
-[Contributing](contributing.md). Ensure all three pass:
+[Contributing](CONTRIBUTING.md). Ensure all three pass:
 
 - **Style** — `uv run --locked prek run --all-files`
 - **Build** — `uv sync --locked`, then import the extension

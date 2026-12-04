@@ -293,7 +293,11 @@ def _ref_fern_path(repo: Path, ref: str) -> Path:
 
 def _tag_pages(navigation: str, fern_path: Path) -> dict[Path, str]:
     """Allow only known public pages referenced by a release's navigation."""
-    routes = {**PAGE_ROUTES, Path("fern/pages/overview.mdx"): "overview"}
+    routes = {
+        **PAGE_ROUTES,
+        Path("contributing.md"): "community/contributing",
+        Path("fern/pages/overview.mdx"): "overview",
+    }
     selected: dict[Path, str] = {}
     for match in re.finditer(r"^\s*path:\s*(\S+)\s*$", navigation, re.MULTILINE):
         value = match.group(1).strip("'\"")

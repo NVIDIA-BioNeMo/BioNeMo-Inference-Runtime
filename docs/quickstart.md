@@ -221,6 +221,9 @@ The summary contains:
   [`build_workflow`][build-workflow].
 - Check supported models, inputs, and GPUs in the
   [Support Matrix][support-matrix].
+- Resolve common runtime, authentication, or OOM errors in
+  [Troubleshooting][troubleshooting].
 
 [ray-inference]: ray.md
 [support-matrix]: ref/support-matrix.md
+[troubleshooting]: troubleshooting.md

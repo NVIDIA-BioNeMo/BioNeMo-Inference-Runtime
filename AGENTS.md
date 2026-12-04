@@ -17,7 +17,7 @@ This repo is **BioIR** (BioNeMo Inference Runtime).
 - **License headers.** Every source file carries the NVIDIA SPDX Apache-2.0
   header; `insert-license` adds it where missing.
 - **Sign every commit** (`git commit -s`). CI blocks unsigned work; see
-  [`docs/contributing.md`][contributing].
+  [`docs/CONTRIBUTING.md`][contributing].
 
 ## Development and tests
 
@@ -106,5 +106,5 @@ The other task-specific playbooks live in `.agents/skills/`.
 
 [coding]: docs/coding.md
 [commit-message]: https://cbea.ms/git-commit/
-[contributing]: docs/contributing.md
+[contributing]: docs/CONTRIBUTING.md
 [dev]: docs/dev.md

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CUBIN-backed executable adapters for the SM90 and SM100/SM103 TriMul KF K1."""
+"""CUBIN-backed executable adapters for Hopper and Blackwell TriMul KF K1."""
 
 from __future__ import annotations
 
@@ -111,11 +111,10 @@ class TrimulKFK1CubinExecutable(CuTeDSLKernelLibraryExecutable):
         self._launcher.launch(self._config, params)
 
 
-class TrimulKFK1Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
-    """Match the SM100/SM103 CuTeDSL compiled-function call ABI using the C++ launcher.
+class _TrimulKFK1BlackwellCubinExecutable(CuTeDSLKernelLibraryExecutable):
+    """Read separate projection and gate folds; only ``K1_B0`` takes a combined planes buffer."""
 
-    ``K1_B0`` images are tile-specific; the tile picks the image like the source compile's key does.
-    """
+    _variants: tuple[str, ...]
 
     def __init__(
         self,
@@ -129,15 +128,16 @@ class TrimulKFK1Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
         tile: Any = None,
     ) -> None:
         try:
-            kernel_tile = launcher.KernelTile() if tile is None else launcher.KernelTile(**tile._asdict())
+            if target_sm == 120 and (ab_layout != "dense" or tile is not None):
+                raise ValueError("SM120 K1 writes dense planes and takes no tile override")
             config = launcher.make_kernel_config(
                 target_sm,
                 launcher.DType.BFLOAT16,
                 C,
                 D,
-                SM100_VARIANTS.index(kernel_variant),
+                self._variants.index(kernel_variant),
                 padded=ab_layout == "padded",
-                tile=kernel_tile,
+                **({} if tile is None else {"tile": launcher.KernelTile(**tile._asdict())}),
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
@@ -158,8 +158,7 @@ class TrimulKFK1Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
         vec: torch.Tensor,
         *planes_and_scalars: Any,
     ) -> None:
-        """``(x, seqlen, proj, gate, vec, planes, n, nb, eps)`` for ``K1_B0``, ``(..., a, b, n, nb, eps)`` for
-        ``K1_B1``."""
+        """``(..., planes, n, nb, eps)`` for ``K1_B0``; ``(..., a, b, n, nb, eps)`` otherwise."""
         *planes, n, nb, eps = planes_and_scalars
         if len(planes) != (1 if self._kernel_variant == "K1_B0" else 2):
             raise CuTeDSLKernelVariantUnavailable(f"trimul KF K1 CUBIN operands do not match {self._kernel_variant}")
@@ -181,3 +180,15 @@ class TrimulKFK1Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
         params.eps = eps
         params.stream = current_stream_handle(x)
         self._launcher.launch(self._config, params)
+
+
+class TrimulKFK1Sm100CubinExecutable(_TrimulKFK1BlackwellCubinExecutable):
+    """Launch a tcgen05 K1 image, selected by shape, variant, layout and the optional ``K1_B0`` tile."""
+
+    _variants = SM100_VARIANTS
+
+
+class TrimulKFK1Sm120CubinExecutable(_TrimulKFK1BlackwellCubinExecutable):
+    """Launch a dense SM120 K1 image, selected by shape and variant."""
+
+    _variants = ("K1_S0", "K1_S1")

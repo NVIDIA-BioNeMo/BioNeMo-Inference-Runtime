@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tile selection and PyTorch reference for the TriMul KF K2 on SM90 and SM100/SM103/SM107."""
+"""Tile selection and PyTorch reference for the TriMul KF K2 on SM90, SM100/SM103/SM107 and SM120."""
 
 from __future__ import annotations
 
@@ -20,9 +20,12 @@ from dataclasses import dataclass, field
 
 import torch
 from cuda.bindings import driver
+from torch._subclasses.fake_tensor import FakeTensor
+
+from bionemo_ir.utils import get_sm_version
 
 from ._config import COUNTER_WORDS, K2Tile
-from .cutedsl import TrimulKFK2CuTe, ab_layout_ok
+from .cutedsl import TrimulKFK2CuTe, ab_layout_ok, schedule_fits_i32
 
 _SUPPORTED_DTYPE = torch.bfloat16
 #: Token counts must keep every matrix row 16-byte aligned for TMA.
@@ -91,7 +94,7 @@ class TrimulKFK2Op:
 
     def accepts(self, a: torch.Tensor, b: torch.Tensor) -> bool:
         """Whether a call on channel-major ``a`` and ``b`` ``[B, D, N, N]`` can run."""
-        if a.dim() != 4 or a.dtype != _SUPPORTED_DTYPE or not a.is_cuda:
+        if a.dim() != 4 or a.dtype != _SUPPORTED_DTYPE or not a.is_cuda or isinstance(a, FakeTensor):
             return False
         B, D, N, N_k = a.shape
         # b shares a's strides, so a's layout check covers both; only b's base address is left to check
@@ -102,10 +105,14 @@ class TrimulKFK2Op:
             and N % TOKEN_ALIGN == 0
             and b.shape == a.shape
             and b.dtype == _SUPPORTED_DTYPE
-            and b.is_cuda
+            and b.device == a.device
+            and not isinstance(b, FakeTensor)
+            and get_sm_version(a.device) == self.backend._sm_version
             and b.stride() == a.stride()
             and ab_layout_ok(a)
             and b.data_ptr() % 16 == 0
+            # A tile covers at least one element. Only larger problems need their exact scheduler counts.
+            and (a.numel() < 1 << 31 or schedule_fits_i32(N, B * D, self.select(N)))
         )
 
     def __call__(self, a: torch.Tensor, b: torch.Tensor, pitched: bool = False) -> torch.Tensor:
@@ -123,7 +130,7 @@ class TrimulKFK2Op:
             raise ValueError(
                 f"trimul KF K2 needs non-empty bf16 CUDA a and b [B, {self.D}, N, N] with N a multiple of "
                 f"{TOKEN_ALIGN}, dense or K1's padded planes (same strides, unit column stride, row pitch and plane "
-                f"stride multiples of 8 elements)"
+                f"stride multiples of 8 elements), on one device, with N, B * D and tile count fitting int32"
             )
         N = a.shape[2]
         tile = self.select(N)
@@ -134,8 +141,8 @@ class TrimulKFK2Op:
 def get_trimul_kf_k2_op(dtype: torch.dtype | None, hidden_dim: int, outgoing: bool) -> TrimulKFK2Op | None:
     """Return K2 when this build ships it for ``hidden_dim`` and the direction on the current GPU, else ``None``.
 
-    SM90, SM100, SM103 and SM107 run it from source or packaged CUBINs; ``CUTEDSL_FORCE_CUBIN=1`` without an image for
-    every tile the width's configs name leaves them without K2.
+    SM90, SM100, SM103, SM107 and SM120 can run it from source or packaged CUBINs. A source-free build or
+    ``CUTEDSL_FORCE_CUBIN=1`` requires an image for every tile the width's configs name or fall back to.
     """
     if dtype != _SUPPORTED_DTYPE or not torch.cuda.is_available():
         return None

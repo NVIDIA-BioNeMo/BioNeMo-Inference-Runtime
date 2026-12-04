@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-/* SM90 TriMul KF K2 CUBIN configuration, device ABI, and launcher interface. */
+/* TriMul KF K2 CUBIN configuration, device ABIs, and launcher interface. */
 
 #ifndef BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K2_LAUNCHER_H_
 #define BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K2_LAUNCHER_H_
@@ -26,6 +26,7 @@
 
 #include <cuda.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -147,7 +148,7 @@ using SM100TiledMma = bioir::cutedsl::SM100TiledMmaToken;
 /* CuTe's FastDivmodDivisor: the quotient is
  * (umulhi(n, multiplier) + ((n - umulhi(n, multiplier)) >> shift_right_1)) >> shift_right_2.
  */
-struct SM100FastDivmod
+struct FastDivmod
 {
   std::int32_t divisor;
   std::uint32_t multiplier;
@@ -164,8 +165,8 @@ struct SM100Params
   CUtensorMap prod_tma;
   CoordTensorS3 coord;
   std::int32_t n;
-  SM100FastDivmod tiles_m;
-  SM100FastDivmod tiles_n;
+  FastDivmod tiles_m;
+  FastDivmod tiles_n;
   std::int32_t m_clusters;
   std::int32_t n_clusters;
   std::int32_t main_m;
@@ -242,11 +243,54 @@ pack_sm100_kernel_params(SM100Params* params, std::int32_t kernel_variant, void*
 
 static_assert(std::is_standard_layout_v<SM100Params>);
 static_assert(sizeof(SM100TiledMma) == 64 && alignof(SM100TiledMma) == 1);
-static_assert(sizeof(SM100FastDivmod) == 0x0c && alignof(SM100FastDivmod) == 4);
+static_assert(sizeof(FastDivmod) == 0x0c && alignof(FastDivmod) == 4);
+static_assert(
+  offsetof(FastDivmod, multiplier) == 4 && offsetof(FastDivmod, shift_right_1) == 8
+  && offsetof(FastDivmod, shift_right_2) == 9);
 static_assert(sizeof(CoordTensorS3) == 0x0c);
 static_assert(
   sm100_parameter_count(0) == 11U && sm100_parameter_count(1) == 13U
   && sm100_parameter_count(2) == kSM100MaxParameterCount);
+
+/* trimul_kf_k2_sm120_v1, identical for both tiles and both directions. CuTeDSL 4.8 ELF KPARAM_INFO:
+ *   offset      size     argument
+ *   0x000/0x080 128/12   A non-executable TMA load, (n,n,l)
+ *   0x0c0/0x140 128/12   B non-executable TMA load, (n,n,l)
+ *   0x180/0x200 128/12   product non-executable TMA store, (n,n,l)
+ *   0x20c..218    4      l, row tiles, column tiles, k blocks
+ *   0x21c/0x228  12      fast divmod by tiles per plane, then by row tiles
+ *   0x234         4      total tiles
+ * No warp-MMA or static shared-layout token survives lowering. CUDA graph parameter captures
+ * show each atom uses the low 64 bytes, with the same descriptor tags as the SM90 helper.
+ */
+struct SM120Params
+{
+  CUtensorMap a_tma, b_tma, prod_tma;
+  CoordTensorS3 coord;
+  std::int32_t l, tiles_m, tiles_n, k_blocks;
+  FastDivmod div_plane, div_m;
+  std::int32_t total_tiles;
+};
+
+inline std::array<void*, 13> sm120_kernel_params(SM120Params& p)
+{
+  return {
+    &p.a_tma,
+    &p.coord,
+    &p.b_tma,
+    &p.coord,
+    &p.prod_tma,
+    &p.coord,
+    &p.l,
+    &p.tiles_m,
+    &p.tiles_n,
+    &p.k_blocks,
+    &p.div_plane,
+    &p.div_m,
+    &p.total_tiles};
+}
+
+static_assert(std::is_standard_layout_v<SM120Params> && sizeof(SM120Params::l) == 0x04);
 
 } // namespace bioir::cutedsl::trimul_kf_k2::abi
 
@@ -267,6 +311,9 @@ enum class DType : std::uint8_t
  * On SM100 and SM103 (kernel_sm 100) kernel_variant 0, 1 and 2 are K2_B0, K2_B1 and K2_B2, writing a
  * dense product. tile_m is 256 on a CTA pair (cluster_m 2), cluster_n the CTAs or pairs per cluster
  * along N, clc whether K2_B1 schedules by cluster launch control, and tail_w K2_B2's tail width.
+ *
+ * Each SM120 variant runs a single-CTA warp-MMA tile. Its dispatch key includes its complete tile shape,
+ * stage counts, warp shape, blocks per SM and epilogue width, as well as direction.
  */
 struct KernelSpec
 {
@@ -284,6 +331,13 @@ struct KernelSpec
   std::uint32_t cluster_n;
   bool clc;
   std::uint32_t tail_w;
+  std::uint32_t tile_k;
+  std::uint32_t stages;
+  std::uint32_t warp_m;
+  std::uint32_t warp_n;
+  std::uint32_t blocks_per_sm;
+  std::uint32_t epi_n;
+  std::uint32_t epi_stages;
 };
 
 struct KernelConfig
@@ -339,6 +393,21 @@ KernelConfig make_kernel_config(
   std::uint32_t cluster_n = 0,
   bool clc = false,
   std::uint32_t tail_w = 0);
+
+KernelConfig make_sm120_kernel_config(
+  std::int32_t target_sm,
+  DType dtype,
+  bool outgoing,
+  std::int32_t kernel_variant,
+  std::uint32_t tile_m,
+  std::uint32_t tile_n,
+  std::uint32_t tile_k,
+  std::uint32_t stages,
+  std::uint32_t warp_m,
+  std::uint32_t warp_n,
+  std::uint32_t blocks_per_sm,
+  std::uint32_t epi_n,
+  std::uint32_t epi_stages);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

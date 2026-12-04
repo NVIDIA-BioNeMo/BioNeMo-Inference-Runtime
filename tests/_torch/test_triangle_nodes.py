@@ -13,10 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import pytest
 import torch
+import torch.nn.functional as F
 from test_utils.boltz.create_and_load_weights import (
     create_triangle_attention_node_weights,
     create_triangle_multiplication_node_weights,
@@ -24,12 +27,15 @@ from test_utils.boltz.create_and_load_weights import (
     load_triangle_multiplication_node_weights_torch,
 )
 from test_utils.boltz.ref_layers import RefTriangleAttentionNode, RefTriangleMultiplicationNode
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from bionemo_ir._torch.attention_backend import (
     AttentionType,
     auto_select_triangle_attention_backend,
     get_attention_backend,
 )
+from bionemo_ir._torch.custom_ops.dual_gemm_x0_x1 import _invoke_vanilla_dual_gemm_x0_x1
+from bionemo_ir._torch.custom_ops.dual_gemm_x_x import _invoke_vanilla_dual_gemm_x_x
 from bionemo_ir._torch.layers import triangle_nodes
 from bionemo_ir._torch.layers.normalization import replace_with_fused_layernorm
 from bionemo_ir._torch.layers.triangle_nodes import (
@@ -45,7 +51,7 @@ from bionemo_ir._torch.layers.triangle_nodes import (
 )
 from bionemo_ir._torch.utils import ChunkPolicy, recursive_calling_load_weights
 from bionemo_ir.utils import str_dtype_to_torch
-from tests._torch import SM_VERSION, make_left_aligned_pair_mask, skip_if_no_cutedsl
+from tests._torch import SM_VERSION, init_module_weights, make_left_aligned_pair_mask, skip_if_no_cutedsl
 
 
 @dataclass(kw_only=True, frozen=True)
@@ -347,12 +353,12 @@ _KF_NODE = {
     "pad_tokens": True,
 }
 _DIRECTIONS = [TriangleMultiplicationNodeType.OUTGOING, TriangleMultiplicationNodeType.INCOMING]
-_KF_SMS = (90, 100, 103)
+_KF_SMS = (90, 100, 103, 107, 120)
 
 
 def _skip_without_kf_gpu() -> None:
     if SM_VERSION not in _KF_SMS:
-        pytest.skip(f"the TriMul KF chain requires SM90, SM100 or SM103 (current SM{SM_VERSION})")
+        pytest.skip(f"the TriMul KF chain requires SM90, SM100, SM103, SM107 or SM120 (current SM{SM_VERSION})")
 
 
 def _kf_trimul_node(**overrides: object) -> TriangleMultiplicationNode:
@@ -458,6 +464,8 @@ def test_trimul_kf_chain_matches_dual_gemm_path(
         assert actual is not None
         torch.testing.assert_close(node(x, pair_mask, metadata, residual=residual), actual, atol=0, rtol=0)
         expected = node._forward_impl(x, pair_mask, metadata, residual=residual)
+        if residual and node._dual_gemm_x0_x1_residual_op is None:
+            expected = expected * pair_mask.unsqueeze(-1).to(expected.dtype)
 
     assert actual.shape == x.shape and actual.dtype == torch.bfloat16
     assert _relative_l2(actual, expected) < 1e-2
@@ -757,3 +765,271 @@ def test_deferred_kf_folds_leave_a_failed_construction_to_the_forward() -> None:
         actual = node._kf_forward_if_supported(x, pair_mask, metadata, True)
         expected = reference._kf_forward_if_supported(x, pair_mask, metadata, True)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_kf_only_can_fuse_residual_matches_kf_accepts() -> None:
+    """When only the KF chain provides fused masked residuals, ``can_fuse_residual`` rejects pairs KF cannot run."""
+    node = _kf_trimul_node()
+    node._dual_gemm_x0_x1_residual_op = None
+    square = torch.empty(1, 128, 128, 128, device="cuda", dtype=torch.bfloat16)
+    assert node.can_fuse_residual(square)
+    # Rectangular, unaligned, wrong dtype, or non-contiguous pairs must not promise a fused masked residual.
+    assert not node.can_fuse_residual(torch.empty(1, 128, 64, 128, device="cuda", dtype=torch.bfloat16))
+    assert not node.can_fuse_residual(torch.empty(1, 130, 130, 128, device="cuda", dtype=torch.bfloat16))
+    assert not node.can_fuse_residual(torch.empty(1, 128, 128, 128, device="cuda", dtype=torch.float32))
+    assert not node.can_fuse_residual(square.transpose(1, 2))
+
+
+@pytest.mark.parametrize(
+    ("dim", "fault"), [(32, "dtype"), (32, "stride"), (32, "device"), (32, "size"), (128, "dtype")]
+)
+def test_kf_only_residual_fallback_applies_mask(dim: int, fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Invalid output lengths decline the chain before K1 even when the incoming lengths are valid."""
+    torch.manual_seed(59)
+    node = _kf_trimul_node(dim=dim, multiplication_type=TriangleMultiplicationNodeType.INCOMING)
+    node._dual_gemm_x0_x1_residual_op = None
+    x, pair_mask, metadata = _kf_inputs(64, dim)
+    clean = x.clone()
+    x[:, -1, -1] = torch.nan
+    if SM_VERSION == 120:
+        # An invalid contraction row with a valid column can poison *valid* incoming pairs on the fallback.
+        x[:, -1, 0] = torch.nan
+    lengths = metadata.outgoing_actual_seqlen
+    bad_metadata = TriangleMultiplicationMetadata(
+        outgoing_actual_seqlen={
+            "dtype": lengths.long(),
+            "stride": lengths.repeat_interleave(2, dim=-1)[:, ::2],
+            "device": lengths.cpu(),
+            "size": lengths.flatten()[:-1],
+        }[fault],
+        incoming_actual_seqlen=metadata.incoming_actual_seqlen,
+    )
+    monkeypatch.setattr(type(node._kf_ops[0]), "__call__", lambda *_: pytest.fail("started K1 with invalid lengths"))
+    assert node.can_fuse_residual(x)
+    with torch.inference_mode():
+        expected = (clean + node._forward_impl(clean, pair_mask, metadata)).masked_fill_(~pair_mask.unsqueeze(-1), 0)
+        assert node._kf_forward_if_supported(x, pair_mask, bad_metadata, True) is None
+        out = node(x, pair_mask, bad_metadata, residual=True)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+def _torch_trimul(
+    node: TriangleMultiplicationNode, x: torch.Tensor, mask: torch.Tensor, residual: bool
+) -> torch.Tensor:
+    """Independent fp32 contraction: apply the mask before choosing the einsum's direction."""
+
+    def norm(x: torch.Tensor, layer: torch.nn.LayerNorm) -> torch.Tensor:
+        return F.layer_norm(x, layer.normalized_shape, layer.weight.float(), layer.bias.float(), layer.eps)
+
+    def project(x: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
+        return F.linear(x, layer.weight.float(), None if layer.bias is None else layer.bias.float())
+
+    z = norm(x.float(), node.norm_in)
+    ab = project(z, node.p_in) * project(z, node.g_in).sigmoid()
+    a, b = ab.masked_fill(~mask.unsqueeze(-1), 0).chunk(2, dim=-1)
+    outgoing = node.multiplication_type == TriangleMultiplicationNodeType.OUTGOING
+    product = torch.einsum("bikd,bjkd->bijd" if outgoing else "bkid,bkjd->bijd", a, b)
+    update = project(norm(product, node.norm_out), node.p_out) * project(z, node.g_out).sigmoid()
+    return (x + update).masked_fill(~mask.unsqueeze(-1), 0) if residual else update
+
+
+def test_regular_incoming_uses_padded_original_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.manual_seed(60)
+    node = TriangleMultiplicationNode(
+        dim=32, dtype=torch.bfloat16, high_precision=False, multiplication_type=TriangleMultiplicationNodeType.INCOMING
+    ).cuda()
+    init_module_weights(node)
+    n = 19
+    x = torch.randn(1, n, n, 32, device="cuda", dtype=torch.bfloat16)
+    i = torch.arange(n, device="cuda")
+    mask = ((i[:, None] < 11) & (i < 16)).unsqueeze(0)
+    metadata = precompute_trimul_metadata(x, mask.sum(-1, dtype=torch.int32), mask.sum(-2, dtype=torch.int32))
+    assert not torch.equal(metadata.padded_outgoing_actual_seqlen, metadata.padded_incoming_actual_seqlen)
+
+    # Exercise prefix masking even on builds that lack the regular CuTe kernel for this width.
+    def project(
+        z: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        b1: torch.Tensor | None,
+        b2: torch.Tensor | None,
+        mask: torch.Tensor,
+        *,
+        transpose_out: bool,
+        actual_seqlen: torch.Tensor,
+    ) -> torch.Tensor:
+        assert actual_seqlen is metadata.padded_outgoing_actual_seqlen
+        padded_mask = torch.arange(z.shape[2], device=z.device) < actual_seqlen[..., None]
+        return _invoke_vanilla_dual_gemm_x_x(z, w1, w2, b1, b2, padded_mask, transpose_out=transpose_out)
+
+    monkeypatch.setattr(node, "_dual_gemm_x_x_op_transpose", project)
+    node._token_align_backend = True
+    with torch.inference_mode():
+        regular = node(x, mask, metadata)
+        assert _relative_l2(regular, _torch_trimul(node, x, mask, False)) < 1.5e-2
+
+
+@pytest.mark.parametrize("direction", _DIRECTIONS, ids=lambda direction: direction.name.lower())
+@pytest.mark.parametrize("residual", [False, True], ids=["update", "residual"])
+def test_trimul_asymmetric_prefix_and_independent_biases(
+    direction: TriangleMultiplicationNodeType, residual: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch.manual_seed(61)
+    gate = direction == TriangleMultiplicationNodeType.OUTGOING
+    node = _kf_trimul_node(
+        dim=32,
+        multiplication_type=direction,
+        bias_flags={
+            "g_in": gate,
+            "p_in": not gate,
+            "g_out": not gate,
+            "p_out": gate,
+        },
+    )
+    n = 24
+    x = torch.randn(2, n, n, 32, device="cuda", dtype=torch.bfloat16)
+    i = torch.arange(n, device="cuda")
+    width = torch.tensor([20, 15], device="cuda")[:, None] - i // 2
+    mask = (i < width[..., None]) & (i[None, :, None] < 16)
+    rows, columns = mask.sum(-1, dtype=torch.int32), mask.sum(-2, dtype=torch.int32)
+    assert not torch.equal(rows, columns)
+    metadata = precompute_trimul_metadata(x, rows, columns)
+
+    with torch.inference_mode():
+        expected = _torch_trimul(node, x, mask, residual)
+        fused = node._kf_forward_if_supported(x, mask, metadata, residual)
+        assert fused is not None and _relative_l2(fused, expected) < 1.5e-2
+        # Without the original row counts, derive them from the mask; transposed counts cannot substitute.
+        columns_only = TriangleMultiplicationMetadata(incoming_actual_seqlen=columns)
+        torch.testing.assert_close(node(x, mask, columns_only, residual=residual), fused, atol=0, rtol=0)
+
+        # Check which metadata the regular input projection receives even where it ignores prefix counts.
+        project = node._dual_gemm_x_x_op_transpose
+
+        def checked(*args: object, **kwargs: object) -> torch.Tensor:
+            assert kwargs["actual_seqlen"] is rows
+            return project(*args, **kwargs)
+
+        monkeypatch.setattr(node, "_dual_gemm_x_x_op_transpose", checked)
+        regular = node._forward_impl(x, mask, metadata, residual=residual)
+        assert _relative_l2(regular, expected) < 1.5e-2
+
+
+@pytest.mark.parametrize("gate_bias", [False, True], ids=["value-bias", "gate-bias"])
+@pytest.mark.parametrize("gate", ["sigmoid", "silu"])
+def test_vanilla_trimul_projections_apply_independent_biases(gate_bias: bool, gate: str) -> None:
+    torch.manual_seed(65)
+    x, y = torch.randn(2, 3, 4), torch.randn(2, 3, 5)
+    w, v, u = torch.randn(6, 4), torch.randn(6, 4), torch.randn(6, 5)
+    b1, b2 = (torch.randn(6), None) if gate_bias else (None, torch.randn(6))
+    mask = torch.tensor([[1, 0, 1], [0, 1, 1]], dtype=torch.bool)
+    logits = x @ w.T + (b1 if b1 is not None else 0)
+    values = x @ v.T + (b2 if b2 is not None else 0)
+    expected = (logits.sigmoid() if gate == "sigmoid" else F.silu(logits)) * values * mask[..., None]
+    actual = _invoke_vanilla_dual_gemm_x_x(x, w, v, b1, b2, mask, transpose_out=True, gate=gate)
+    torch.testing.assert_close(actual, expected.movedim(-1, 0))
+    values = y @ u.T + (b2 if b2 is not None else 0)
+    torch.testing.assert_close(_invoke_vanilla_dual_gemm_x0_x1(x, y, w, u, b1, b2), logits.sigmoid() * values)
+
+
+@pytest.mark.parametrize("mask_dtype", [torch.bool, torch.float32])
+def test_vanilla_masks_isolate_nan_padding(mask_dtype: torch.dtype) -> None:
+    x = torch.tensor([[1.0], [float("nan")], [2.0]])
+    weight = torch.ones(1, 1)
+    mask = torch.tensor([1.0, 0.0, 0.5]).to(mask_dtype)
+    expected = torch.where(mask[:, None] != 0, x.sigmoid() * x * mask[:, None], 0)
+    torch.testing.assert_close(_invoke_vanilla_dual_gemm_x_x(x, weight, weight, mask=mask), expected)
+    torch.testing.assert_close(_invoke_vanilla_dual_gemm_x0_x1(x, x, weight, weight, mask=mask), expected)
+
+
+@pytest.mark.parametrize("bind", ["move", "input"])
+def test_trimul_reselects_regular_and_fused_ops_on_device_change(bind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    node = TriangleMultiplicationNode(**(_KF_NODE | {"skip_create_weights": True})).cpu()
+    device = torch.cuda.current_device()
+    x = torch.empty(1, 8, 8, 128, dtype=torch.bfloat16, device=device)
+    mask = torch.ones_like(x[..., 0])
+    # Simulate a module bound on a different GPU that is still current on this thread.
+    # Only the selectors use the simulated context; no kernels launch there.
+    current = node._ops_device = device + 1
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+
+    @contextmanager
+    def switch(target: int) -> Iterator[None]:
+        nonlocal current
+        previous, current = current, target
+        try:
+            yield
+        finally:
+            current = previous
+
+    monkeypatch.setattr(torch.cuda, "device", switch)
+    selections = []
+
+    def select(result: object) -> Callable[..., object]:
+        def record(*args: object, **kwargs: object) -> object:
+            selections.append(torch.cuda.current_device())
+            return result
+
+        return record
+
+    # The destination may ship only the regular path. Never reuse projections or folds selected elsewhere.
+    monkeypatch.setattr(triangle_nodes, "get_dual_gemm_x_x_op", select(_invoke_vanilla_dual_gemm_x_x))
+    monkeypatch.setattr(triangle_nodes, "get_dual_gemm_x0_x1_op", select(_invoke_vanilla_dual_gemm_x0_x1))
+    monkeypatch.setattr(triangle_nodes, "get_cute_dual_gemm_x0_x1_residual_op", select(None))
+    monkeypatch.setattr(node, "_get_kf_ops", select(None))
+    if bind == "move":
+        node.to(x.device)
+    else:
+        assert node._kf_forward_if_supported(x, mask, TriangleMultiplicationMetadata(), True) is None
+    assert not node.can_fuse_residual(x)
+    assert current == device + 1
+    assert selections == [device] * 4
+    assert node._dual_gemm_x_x_op_transpose is _invoke_vanilla_dual_gemm_x_x
+    assert node._dual_gemm_x0_x1_op is _invoke_vanilla_dual_gemm_x0_x1
+    assert not node._token_align_backend and not node.kf_available and node._kf_folds is None
+
+
+def test_trimul_placeholders_do_not_launch_or_fold() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    with torch.device("meta"):
+        node = TriangleMultiplicationNode(**_KF_NODE)
+    assert node._kf_folds is None
+    # Planning uses a meta pair of default dtype to probe just the dual GEMM's token alignment.
+    node._dual_gemm_x0_x1_residual_op = lambda *_: pytest.fail("launched on a placeholder")
+    assert node.can_fuse_residual(torch.empty(1, 8, 8, 128, device="meta"))
+    assert not node.can_fuse_residual(torch.empty(1, 7, 7, 128, device="meta"))
+    with FakeTensorMode():
+        node = TriangleMultiplicationNode(**_KF_NODE)
+        x = torch.empty(1, 7, 7, 128, device="cuda", dtype=torch.bfloat16)
+        lengths = torch.empty(1, 7, device="cuda", dtype=torch.int32)
+        metadata = precompute_trimul_metadata(x, lengths, lengths)
+        assert metadata.padded_outgoing_actual_seqlen.shape == (1, 8)
+        assert node._kf_folds is None and not node.can_fuse_residual(x)
+        assert (
+            node._kf_forward_if_supported(x, torch.ones_like(x[..., 0]), TriangleMultiplicationMetadata(), True) is None
+        )
+
+
+def test_trimul_first_fold_in_graph_is_not_an_eager_cache() -> None:
+    torch.manual_seed(67)
+    node = _kf_trimul_node(dim=32)
+    x, mask, metadata = _kf_inputs(64, 32)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.inference_mode():
+        with torch.cuda.stream(stream):
+            expected = node(x, mask, metadata)
+        torch.cuda.current_stream().wait_stream(stream)
+        node._kf_folds = None
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = node(x, mask, metadata)
+        assert node._kf_folds is None
+        torch.testing.assert_close(node(x, mask, metadata), expected, atol=0, rtol=0)
+        graph.replay()
+        torch.testing.assert_close(captured, expected, atol=0, rtol=0)

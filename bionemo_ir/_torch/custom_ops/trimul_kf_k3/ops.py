@@ -12,16 +12,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Variant selection, output weight fold and PyTorch reference for the SM90 and SM100/SM103/SM107 TriMul KF K3."""
+"""Variant selection, output weight fold and PyTorch reference for the SM90, SM100/SM103/SM107 and SM120 TriMul KF K3."""
 
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
+from bionemo_ir.utils import get_sm_version
 
 from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, stats_rows
+from ..trimul_kf_k1.ops import valid_row_lengths
 from ._config import PITCHED_VARIANTS, TrimulKFK3Selection
 from .cutedsl import TrimulKFK3CuTe
 
@@ -63,8 +68,10 @@ def centre_rows_bf16(w: torch.Tensor, passes: int = _CENTRE_PASSES) -> torch.Ten
     by one. The graph runs the same kernels on the same values, so the result is bit-identical. Calls from
     several threads or streams take turns with the graph's buffers.
     """
-    if w.is_cuda and w.is_contiguous() and not torch.cuda.is_current_stream_capturing():
-        return _centre_rows_replayed(w, passes)
+    if w.is_cuda and w.is_contiguous() and not isinstance(w, FakeTensor):
+        with nullcontext() if w.get_device() == torch.cuda.current_device() else torch.cuda.device(w.device):
+            if not torch.cuda.is_current_stream_capturing():
+                return _centre_rows_replayed(w, passes)
     return _centre_rows(w, passes)
 
 
@@ -247,6 +254,21 @@ def fold_output_weights(
     return TrimulKFOutputFold(w_out, w_gate, vec)
 
 
+def _overlaps_product(start: int, end: int, prod: torch.Tensor) -> bool:
+    """Whether the contiguous byte interval ``[start, end)`` intersects any row K3 reads."""
+    base = prod.data_ptr()
+    width = prod.shape[-1] * prod.element_size()
+    pitch = prod.stride(2) * prod.element_size()
+    rows = prod.numel() // prod.shape[-1]
+    if end <= base or start >= base + (rows - 1) * pitch + width:
+        return False
+    if start <= base or pitch == width:
+        return True
+    # An interval starting in a row's padding overlaps only if it reaches into the next row.
+    column = (start - base) % pitch
+    return column < width or end - start > pitch - column
+
+
 @dataclass(frozen=True)
 class TrimulKFK3Op:
     """K3 bound to one ``(C, D)``; see :func:`get_trimul_kf_k3_op`."""
@@ -279,13 +301,30 @@ class TrimulKFK3Op:
             supported = self._pitched[key] = self.backend.supports_pitch(self.C, self.D, variant, residual)
         return supported
 
+    def _launch_size_ok(self, batch: int, n: int) -> bool:
+        rows = n * n
+        if rows > MAX_LAUNCH_ROWS:
+            return False
+        if self.backend._sm_version == 90 or batch * rows <= MAX_LAUNCH_ROWS:
+            return True
+        # SM90 chunks the batch. The single-launch ABIs index lengths and schedule tiles in int32.
+        # A 16-row MMA is a lower bound on rows per work unit, independent of the selected tile.
+        return max(batch * n, batch * (-(-rows // 16))) <= 2**31 - 1
+
     def accepts(self, prod: torch.Tensor, x: torch.Tensor) -> bool:
         """Whether a call on ``prod`` ``[B, D, N, N]`` and ``x`` ``[B, N, N, C]`` can run.
 
         ``prod`` is dense, or pitched as K2 writes it (``pitched``) when the variant for ``N`` can read a pitch
         (:data:`~._config.PITCHED_VARIANTS`).
         """
-        if x.dim() != 4 or x.dtype != _SUPPORTED_DTYPE or not x.is_cuda or not x.is_contiguous():
+        if (
+            x.dim() != 4
+            or x.dtype != _SUPPORTED_DTYPE
+            or not x.is_cuda
+            or not x.is_contiguous()
+            or isinstance(x, FakeTensor)
+            or x.data_ptr() % 16 != 0
+        ):
             return False
         B, N, N_j, C = x.shape
         if not (
@@ -293,9 +332,11 @@ class TrimulKFK3Op:
             and 0 < N == N_j
             and C == self.C
             and N % TOKEN_ALIGN == 0
-            and N * N <= MAX_LAUNCH_ROWS
+            and get_sm_version(x.device) == self.backend._sm_version
+            and self._launch_size_ok(B, N)
             and prod.dtype == _SUPPORTED_DTYPE
-            and prod.is_cuda
+            and prod.device == x.device
+            and not isinstance(prod, FakeTensor)
             and prod.shape == (B, self.D, N, N)
         ):
             return False
@@ -338,7 +379,8 @@ class TrimulKFK3Op:
             residual: Fuse ``(x + update) * mask``.
             actual_seqlen: int32 prefix lengths, one per ``(b, i)`` output row; required exactly
                 with ``residual``.
-            out: Optional bf16 output shaped like ``x``; it must not alias ``x``.
+            out: Optional contiguous bf16 output shaped like ``x``. Its bytes must be disjoint from every
+                operand this variant reads, including the live rows of a pitched product.
         """
         if not self.accepts(prod, x):
             raise ValueError(
@@ -352,24 +394,51 @@ class TrimulKFK3Op:
                 f"trimul KF K3 {selection.kernel_variant} {'reads' if selection.reads_stats else 'takes no'} "
                 "row statistics; pair it with the K1 variant selected for the same token count"
             )
-        if stats is not None and (stats.dtype != torch.float32 or stats.shape != (B, stats_rows(N), 2)):
+        if stats is not None and (
+            stats.dtype != torch.float32
+            or stats.shape != (B, stats_rows(N), 2)
+            or stats.device != x.device
+            or not stats.is_contiguous()
+            or isinstance(stats, FakeTensor)
+            or stats.data_ptr() % 16
+        ):
             raise ValueError("trimul KF K3 needs K1's fp32 row statistics for the same batch and token count")
         if residual != (actual_seqlen is not None):
             raise ValueError("trimul KF K3 masks the fused residual: pass actual_seqlen exactly with residual")
-        if actual_seqlen is not None and (
-            actual_seqlen.dtype != torch.int32 or not actual_seqlen.is_contiguous() or actual_seqlen.numel() != B * N
-        ):
-            raise ValueError("trimul KF K3 needs int32 actual_seqlen [B, N]")
-        if fold.C != self.C or fold.D != self.D:
-            raise ValueError(f"trimul KF K3 needs the C={self.C}, D={self.D} fold")
+        if actual_seqlen is not None and not valid_row_lengths(actual_seqlen, x.device, B * N):
+            raise ValueError("trimul KF K3 needs contiguous int32 actual_seqlen [B, N] on x's device")
+        if fold.C != self.C or fold.D != self.D or fold.device != x.device:
+            raise ValueError(f"trimul KF K3 needs the C={self.C}, D={self.D} fold on x's device")
+        weights = fold.weights(selection)
+        if any(t.data_ptr() % 16 for t in weights):
+            raise ValueError("trimul KF K3 needs 16-byte-aligned folded weights and terms")
         if out is None:
             out = torch.empty_like(x)
-        elif out.shape != x.shape or out.dtype != x.dtype or not out.is_contiguous():
-            raise ValueError("trimul KF K3 output must be a contiguous bf16 tensor shaped like x")
-        elif out.data_ptr() < x.data_ptr() + x.nbytes and x.data_ptr() < out.data_ptr() + out.nbytes:
-            # K3 reads x while it writes out, so the two must not share any bytes.
-            raise ValueError("trimul KF K3 output must not alias x")
-        return self.backend.run(prod, x, *fold.weights(selection), stats, actual_seqlen, float(eps), selection, out)
+        else:
+            if (
+                out.shape != x.shape
+                or out.dtype != x.dtype
+                or out.device != x.device
+                or not out.is_contiguous()
+                or isinstance(out, FakeTensor)
+                or out.data_ptr() % 16
+            ):
+                raise ValueError(
+                    "trimul KF K3 output must be contiguous, 16-byte aligned and match x's shape and device"
+                )
+            start = out.data_ptr()
+            end = start + out.nbytes
+            for name, tensor in zip(
+                ("x", "w_out", "w_gate", "vec", "stats", "actual_seqlen"),
+                (x, *weights, stats, actual_seqlen),
+                strict=True,
+            ):
+                if tensor is not None and (base := tensor.data_ptr()) < end and start < base + tensor.nbytes:
+                    raise ValueError(f"trimul KF K3 output must not alias {name}")
+            if _overlaps_product(start, end, prod):
+                raise ValueError("trimul KF K3 output must not alias prod")
+        with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
+            return self.backend.run(prod, x, *weights, stats, actual_seqlen, float(eps), selection, out)
 
 
 def get_trimul_kf_k3_op(
@@ -377,7 +446,7 @@ def get_trimul_kf_k3_op(
 ) -> TrimulKFK3Op | None:
     """Return K3 when this build ships it for ``(dim, hidden_dim)`` and the residual setting, else ``None``.
 
-    SM90, SM100, SM103 and SM107 run it from source or the packaged CUBINs: under ``CUTEDSL_FORCE_CUBIN=1``,
+    SM90, SM100, SM103, SM107 and SM120 run it from source or the packaged CUBINs: under ``CUTEDSL_FORCE_CUBIN=1``,
     or in a build without kernel sources, it returns ``None`` unless every image the configs name ships.
     """
     if dtype != _SUPPORTED_DTYPE or not torch.cuda.is_available():

@@ -66,3 +66,21 @@ def zero_masked_rows_(output: torch.Tensor, mask: torch.Tensor) -> None:
         max(max_offset, output.numel()) >= 2**31,
         1024,
     )
+
+
+def clear_masked_gemm_rows(output: torch.Tensor, mask: torch.Tensor | None, transpose_out: bool) -> torch.Tensor:
+    """Select +0 for zero-weight rows without changing any nonzero-weight row.
+
+    ``output`` is a fresh contiguous GEMM result; channels come first for a transposed output and last otherwise.
+    A backend that multiplies by the mask has already applied fractional weights, but can leave a masked NaN.
+    """
+    if mask is None:
+        return output
+    if output.requires_grad:
+        rows = output.shape[1:] if transpose_out else output.shape[:-1]
+        return output.masked_fill((mask == 0).reshape(rows).unsqueeze(0 if transpose_out else -1), 0)
+    # In inference, write only invalid positions and avoid allocating a second pair tensor.
+    count = mask.numel()
+    matrix = output.view(output.shape[0], count).T if transpose_out else output.view(count, output.shape[-1])
+    zero_masked_rows_(matrix, mask)
+    return output

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-/* SM90 and SM100/SM103 TriMul KF K1 CUBIN configuration, device ABIs, and launcher interface. */
+/* Hopper and Blackwell TriMul KF K1 CUBIN configuration, device ABIs, and launcher interface. */
 
 #ifndef BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K1_LAUNCHER_H_
 #define BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K1_LAUNCHER_H_
@@ -26,6 +26,7 @@
 
 #include <cuda.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -190,7 +191,8 @@ static_assert(sm90_parameter_count(0) == 17U && sm90_parameter_count(1) == 17U &
  */
 using SM100TiledMma = bioir::cutedsl::SM100TiledMmaToken;
 
-struct SM100Params
+/* Backing storage for both Blackwell banks. Only the slots each packer names reach the Driver. */
+struct BlackwellParams
 {
   SM100TiledMma tiled_mma;
   CUtensorMap x_tma;
@@ -214,6 +216,8 @@ struct SM100Params
   float eps;
 };
 
+using SM100Params = BlackwellParams;
+
 constexpr std::size_t sm100_parameter_count(std::int32_t kernel_variant)
 {
   return kernel_variant == 0 ? 14U : 16U;
@@ -223,7 +227,7 @@ inline constexpr std::size_t kSM100MaxParameterCount = 16;
 
 /* params and kernel_params must stay alive until the launch call returns. */
 inline std::size_t pack_sm100_kernel_params(
-  SM100Params* params, std::int32_t kernel_variant, bool padded, void* kernel_params[kSM100MaxParameterCount])
+  BlackwellParams* params, std::int32_t kernel_variant, bool padded, void* kernel_params[kSM100MaxParameterCount])
 {
   std::size_t count = 0;
   kernel_params[count++] = &params->tiled_mma;
@@ -261,11 +265,44 @@ inline std::size_t pack_sm100_kernel_params(
   return count;
 }
 
-static_assert(std::is_standard_layout_v<SM100Params>);
+static_assert(std::is_standard_layout_v<BlackwellParams>);
 static_assert(sizeof(SM100TiledMma) == 64 && alignof(SM100TiledMma) == 1);
 static_assert(sizeof(CoordTensorS2) == 0x08 && sizeof(CoordTensorS3) == 0x0c);
 static_assert(sizeof(cute_tensor_s1_d0_t) == 0x10 && sizeof(cute_tensor_s0_d0_t) == 0x08);
 static_assert(sm100_parameter_count(0) == 14U && sm100_parameter_count(1) == kSM100MaxParameterCount);
+
+/* SM120 ABI trimul_kf_k1_sm120_v1. K1_S0 and K1_S1 both lower to this 13-slot bank
+ * (CuTe DSL 4.8, EIATTR_KPARAM_INFO offsets and sizes in hex):
+ *
+ *   000:80 x_tma     080:08 x_coord    0c0:80 w_proj_tma    140:80 w_gate_tma
+ *   1c0:80 a_tma     240:08 a_coord    280:80 b_tma         300:08 b_coord
+ *   308:10 seqlen    318:08 vec        320:04 n             324:04 num_tiles    328:04 eps
+ *
+ * All three coordinates are (n * n, nb). Static weight coordinates and the warp MMA have no slot.
+ * The source launch's five non-executable atoms match finalize_sm100_tma_atom: the low 64 bytes
+ * contain the encoded tensor map with byte 8 tagged; the high half is unused. num_tiles counts
+ * each batch's row tiles, even when several CTAs split a tile's column groups.
+ */
+inline auto sm120_kernel_params(BlackwellParams& p)
+{
+  return std::array<void*, 13>{
+    &p.x_tma,
+    &p.x_coord2,
+    &p.w_proj_tma,
+    &p.w_gate_tma,
+    &p.a_tma,
+    &p.ab_coord2,
+    &p.b_tma,
+    &p.ab_coord2,
+    &p.seqlen,
+    &p.vec,
+    &p.n,
+    &p.total,
+    &p.eps};
+}
+
+static_assert(
+  sizeof(BlackwellParams::n) == 4 && sizeof(BlackwellParams::total) == 4 && sizeof(BlackwellParams::eps) == 4);
 
 } // namespace bioir::cutedsl::trimul_kf_k1::abi
 
@@ -298,7 +335,8 @@ inline bool operator==(KernelTile const& left, KernelTile const& right)
 /* Launch fields generated with the corresponding CUBIN. On SM90 (kernel_sm 90) it runs the configs'
  * K1_<kernel_variant>: variants 1 and 2 read the interleaved weight fold, and variant 2 also writes the
  * row statistics. On SM100 and SM103 (kernel_sm 100) kernel_variant 0 is K1_B0, which takes a tile, and 1
- * is K1_B1. padded writes a and b as [N, N] views of [P, P] planes.
+ * is K1_B1. On SM120, variants 0 and 1 are K1_S0 and K1_S1, both dense. padded writes a and b as [N, N]
+ * views of [P, P] planes.
  */
 struct KernelSpec
 {
@@ -310,6 +348,7 @@ struct KernelSpec
   bool padded;
   std::uint32_t num_threads;
   KernelTile tile;
+  std::uint32_t blocks_per_sm;
 };
 
 struct KernelConfig

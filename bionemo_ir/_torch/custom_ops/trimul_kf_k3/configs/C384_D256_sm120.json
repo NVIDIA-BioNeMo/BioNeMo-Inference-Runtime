@@ -1,0 +1,8 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=128": {
+      "kernel_variant": "K3_S1"
+    }
+  }
+}

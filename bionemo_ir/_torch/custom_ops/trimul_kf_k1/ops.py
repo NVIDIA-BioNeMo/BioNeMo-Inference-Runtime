@@ -12,13 +12,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Variant selection, input weight fold and PyTorch reference for the TriMul KF K1 on SM90 and SM100/SM103/SM107."""
+"""Variant selection, input weight fold and PyTorch reference for the TriMul KF K1 on SM90, SM100/SM103/SM107 and SM120."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
+
+from bionemo_ir.utils import get_sm_version
 
 from ._config import TrimulKFK1Selection, ab_pitch
 from .cutedsl import MAX_LAUNCH_ROWS, TrimulKFK1CuTe, TrimulKFK1Output
@@ -30,6 +34,23 @@ TOKEN_ALIGN = 8
 _trimul_kf_k1_instances: dict[int, TrimulKFK1CuTe] = {}
 #: Passes of :func:`_centred_rows_bf16`; one bf16 step of one entry per row each.
 _CENTRE_PASSES = 128
+
+
+def valid_row_lengths(lengths: torch.Tensor, device: torch.device, rows: int, *, check_storage: bool = True) -> bool:
+    """Whether ``lengths`` lays out ``rows`` consecutive int32 prefix lengths on ``device``.
+
+    Shape-only consumers such as token-padding precomputation need no storage pointer.
+    """
+    return (
+        lengths.dtype == torch.int32
+        and lengths.device == device
+        and lengths.is_contiguous()
+        and lengths.numel() == rows
+        and (
+            not check_storage
+            or (not isinstance(lengths, FakeTensor) and not lengths.is_meta and lengths.data_ptr() % 4 == 0)
+        )
+    )
 
 
 @dataclass(frozen=True)
@@ -181,25 +202,38 @@ class TrimulKFK1Op:
         (``fold_input_weights(..., centred=True)``)."""
         return self.backend.centred(self.C, self.D)
 
-    def accepts(self, x: torch.Tensor, actual_seqlen: torch.Tensor) -> bool:
-        """Whether a call on ``x`` ``[B, N, N, C]`` can run."""
-        if x.dim() != 4 or x.dtype != _SUPPORTED_DTYPE or not x.is_cuda or not x.is_contiguous():
+    def _launch_size_ok(self, batch: int, n: int) -> bool:
+        planes = 1 if self.backend.chunks_batches else batch
+        # Only consult the selection near the boundary. A dense layout (always used on SM120)
+        # can still fit even if the hypothetical padded pitch would overflow.
+        return planes * n * ab_pitch(n, "padded") <= MAX_LAUNCH_ROWS or (
+            planes * n * n <= MAX_LAUNCH_ROWS and planes * n * self.select(n).ab_pitch(n) <= MAX_LAUNCH_ROWS
+        )
+
+    def accepts_pair(self, x: torch.Tensor) -> bool:
+        """Whether ``x`` ``[B, N, N, C]`` meets K1's layout, dtype, alignment and launch-size limits."""
+        if (
+            x.dim() != 4
+            or x.dtype != _SUPPORTED_DTYPE
+            or not x.is_cuda
+            or not x.is_contiguous()
+            or isinstance(x, FakeTensor)
+        ):
             return False
         B, N, N_j, C = x.shape
-        P = ab_pitch(N, "padded")
         return (
             B > 0
             and 0 < N == N_j
             and C == self.C
             and N % TOKEN_ALIGN == 0
-            and N * P <= MAX_LAUNCH_ROWS
-            # SM100 launches once for every batch
-            and (self.backend.chunks_batches or B * N * P <= MAX_LAUNCH_ROWS)
-            and actual_seqlen.dtype == torch.int32
-            and actual_seqlen.is_cuda
-            and actual_seqlen.is_contiguous()
-            and actual_seqlen.numel() == B * N
+            and x.data_ptr() % 16 == 0
+            and get_sm_version(x.device) == self.backend._sm_version
+            and self._launch_size_ok(B, N)
         )
+
+    def accepts(self, x: torch.Tensor, actual_seqlen: torch.Tensor) -> bool:
+        """Whether a call on ``x`` ``[B, N, N, C]`` can run."""
+        return self.accepts_pair(x) and valid_row_lengths(actual_seqlen, x.device, x.shape[0] * x.shape[1])
 
     def __call__(
         self, x: torch.Tensor, actual_seqlen: torch.Tensor, fold: TrimulKFInputFold, eps: float
@@ -222,19 +256,23 @@ class TrimulKFK1Op:
                 f"trimul KF K1 needs a non-empty contiguous bf16 CUDA x [B, N, N, {self.C}] with N a multiple of "
                 f"{TOKEN_ALIGN} and int32 actual_seqlen [B, N] beside it"
             )
-        if fold.C != self.C or fold.D != self.D:
-            raise ValueError(f"trimul KF K1 needs the C={self.C}, D={self.D} fold")
+        if fold.C != self.C or fold.D != self.D or fold.device != x.device:
+            raise ValueError(f"trimul KF K1 needs the C={self.C}, D={self.D} fold on x's device")
         selection = self.select(x.shape[1])
         if selection.centred and not fold.centred:
             raise ValueError(f"trimul KF K1 {selection.kernel_variant} needs fold_input_weights(..., centred=True)")
         w_in, w_gate_in = (fold.interleaved, None) if selection.interleaved else (fold.proj, fold.gate)
-        return self.backend.run(x, actual_seqlen, w_in, w_gate_in, fold.vec, float(eps), selection)
+        if any(t.data_ptr() % 16 for t in (w_in, w_gate_in, fold.vec) if t is not None):
+            raise ValueError("trimul KF K1 needs 16-byte-aligned folded weights and terms")
+        # Source compilation as well as launch must see the operand's device.
+        with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
+            return self.backend.run(x, actual_seqlen, w_in, w_gate_in, fold.vec, float(eps), selection)
 
 
 def get_trimul_kf_k1_op(dtype: torch.dtype | None, dim: int, hidden_dim: int) -> TrimulKFK1Op | None:
     """Return K1 when this build ships it for ``(dim, hidden_dim)`` on the current GPU, else ``None``.
 
-    The kernels run in bf16 on SM90, SM100, SM103 and SM107, from source in a private checkout and from
+    The kernels run in bf16 on SM90, SM100, SM103, SM107 and SM120, from source in a private checkout and from
     packaged CUBINs otherwise: a source-free build or ``CUTEDSL_FORCE_CUBIN=1`` without every image the
     shape's configs name gets ``None`` and keeps the caller's regular path.
     """

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Source-or-CUBIN interface for the TriMul KF K2: SM90 from source or packaged CUBINs, SM100/103/107 from source."""
+"""Source-or-CUBIN interface for the TriMul KF K2 on SM90, SM100/SM103/SM107 and SM120."""
 
 from __future__ import annotations
 
@@ -31,16 +31,18 @@ from bionemo_ir._torch.utils.kernel import (
 from bionemo_ir.dsl_kernels.cute_cache import FORCE_CUBIN_ENV, CuteKernelCache
 from bionemo_ir.logger import logger
 
-from ._config import KERNEL_ABIS, K2Tile, TrimulKFK2Sm100Tile, anchors, select, shipped_tiles
-from ._cubin import TrimulKFK2CubinExecutable, TrimulKFK2Sm100CubinExecutable
+from ._config import KERNEL_ABIS, K2Tile, TrimulKFK2Sm100Tile, TrimulKFK2Sm120Tile, anchors, select, shipped_tiles
+from ._cubin import TrimulKFK2CubinExecutable, TrimulKFK2Sm100CubinExecutable, TrimulKFK2Sm120CubinExecutable
 
 __all__ = ["TrimulKFK2CuTe"]
 
-#: Kernel ABIs that ship packaged CUBINs; the others compile from source only.
-_CUBIN_ABIS = frozenset({"sm90", "sm100"})
 #: Disk-cache key tags per kernel ABI. The cache fingerprint covers the kernel sources but not this host code, so
 #: bump a tag when the arguments a tile compiles with change.
-_DISK_KEY_TAGS = {"sm90": "trimul_kf_k2_cute_v2", "sm100": "trimul_kf_k2_cute_sm100_v2"}
+_DISK_KEY_TAGS = {
+    "sm90": "trimul_kf_k2_cute_v2",
+    "sm100": "trimul_kf_k2_cute_sm100_v2",
+    "sm120": "trimul_kf_k2_cute_sm120_v1",
+}
 
 
 class TrimulKFK2CuTe(CuteKernelCache):
@@ -61,7 +63,6 @@ class TrimulKFK2CuTe(CuteKernelCache):
             sm_version = major * 10 + minor
         self._sm_version = sm_version
         self._kernel_abi = KERNEL_ABIS.get(sm_version)
-        self._num_sms: int | None = None
 
     def select(self, D: int, n: int, outgoing: bool = True) -> tuple[int, K2Tile] | None:
         """The anchor a call over ``n`` tokens selects and the tile that runs it in that direction, or ``None`` if
@@ -82,8 +83,6 @@ class TrimulKFK2CuTe(CuteKernelCache):
                 pass
             else:
                 return True
-        if self._kernel_abi not in _CUBIN_ABIS:
-            return False
         try:
             for tile in shipped_tiles(list(entries.values())):
                 self._load_cubin_executable(self._key(outgoing, tile), outgoing, tile)
@@ -97,24 +96,21 @@ class TrimulKFK2CuTe(CuteKernelCache):
     def _load_cubin_executable(
         self, key: tuple, outgoing: bool, tile: K2Tile, source_error: Exception | None = None
     ) -> Any:
-        if self._kernel_abi not in _CUBIN_ABIS:
-            raise RuntimeError(
-                f"No trimul KF K2 CUBIN ships for SM{self._sm_version}; its kernels compile from source, which "
-                f"{FORCE_CUBIN_ENV}=1 forbids or this build lacks"
-            ) from source_error
-        if not isinstance(TrimulKFK2CuTe._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
-            # A source build cached under the key would pass for the CUBIN; only the library proves that one ships.
-            TrimulKFK2CuTe._compiled_cache.pop(key, None)
+        # A cached source build from an older backend is not evidence that this library ships the tile.
+        if not isinstance(self._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
+            self._compiled_cache.pop(key, None)
+        if isinstance(tile, TrimulKFK2Sm120Tile):
+            executable_type = TrimulKFK2Sm120CubinExecutable
+        elif isinstance(tile, TrimulKFK2Sm100Tile):
+            executable_type = TrimulKFK2Sm100CubinExecutable
+        else:
+            executable_type = TrimulKFK2CubinExecutable
         try:
             executable = populate_compiled_cache_from_library(
                 TrimulKFK2CuTe._compiled_cache,
                 key,
                 "trimul_kf_k2",
-                lambda library, launcher: (
-                    TrimulKFK2Sm100CubinExecutable
-                    if isinstance(tile, TrimulKFK2Sm100Tile)
-                    else TrimulKFK2CubinExecutable
-                )(library, launcher, self._sm_version, outgoing, tile),
+                lambda library, launcher: executable_type(library, launcher, self._sm_version, outgoing, tile),
             )
         except CuTeDSLKernelLibraryError as library_error:
             if self.force_cubin():
@@ -128,26 +124,34 @@ class TrimulKFK2CuTe(CuteKernelCache):
 
     def _get_or_compile(self, outgoing: bool, tile: K2Tile) -> Any:
         key = self._key(outgoing, tile)
-        executable = TrimulKFK2CuTe._compiled_cache.get(key)
-        force_cubin = self.force_cubin()
-        if executable is not None and (not force_cubin or isinstance(executable, CuTeDSLKernelLibraryExecutable)):
-            return executable
-        if force_cubin:
-            TrimulKFK2CuTe._compiled_cache.pop(key, None)
+        # The Driver launcher resolves its module in the current context. A source executable holds a device
+        # module and its host wrapper bakes in the active SM count, even for two GPUs with the same compute capability.
+        if self.force_cubin():
+            executable = self._compiled_cache.get(key)
+            if isinstance(executable, CuTeDSLKernelLibraryExecutable):
+                return executable
             return self._load_cubin_executable(key, outgoing, tile)
+        device = torch.cuda.current_device()
+        source_key = ("source", device, *key)
+        executable = self._compiled_cache.get(source_key)
+        if executable is not None:
+            return executable
         try:
             source = load_source_module(__package__)
         except ImportError as source_error:
-            return self._load_cubin_executable(key, outgoing, tile, source_error)
+            executable = self._load_cubin_executable(key, outgoing, tile, source_error)
+            self._compiled_cache[source_key] = executable
+            return executable
 
-        if self._num_sms is None:
-            self._num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-        disk_key = (_DISK_KEY_TAGS[self._kernel_abi], *key, self._kernel_abi)
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
+        disk_key = (_DISK_KEY_TAGS[self._kernel_abi], *key, self._kernel_abi, num_sms)
         executable = self.load_from_cache(disk_key)
         if executable is None:
             logger.info(f"CuTeDSL trimul KF K2: compiling {tile} outgoing={outgoing} for SM{self._sm_version}")
-            if isinstance(tile, TrimulKFK2Sm100Tile):
-                executable = source.compile_trimul_kf_k2_sm100_source(self.compile, outgoing, tile, self._num_sms)
+            if isinstance(tile, TrimulKFK2Sm120Tile):
+                executable = source.compile_trimul_kf_k2_sm120_source(self.compile, outgoing, tile, num_sms)
+            elif isinstance(tile, TrimulKFK2Sm100Tile):
+                executable = source.compile_trimul_kf_k2_sm100_source(self.compile, outgoing, tile, num_sms)
             else:
                 executable = source.compile_trimul_kf_k2_source(
                     self.compile,
@@ -157,11 +161,11 @@ class TrimulKFK2CuTe(CuteKernelCache):
                     tile.cluster_m,
                     tile.defer_kmin,
                     tile.split_epi,
-                    self._num_sms,
+                    num_sms,
                     tile.dynamic,
                 )
             self.save_to_cache(disk_key, executable)
-        TrimulKFK2CuTe._compiled_cache[key] = executable
+        self._compiled_cache[source_key] = executable
         return executable
 
     def run(
@@ -182,30 +186,52 @@ class TrimulKFK2CuTe(CuteKernelCache):
         it; launches that share one must be stream-ordered. A CUBIN library built before the tile's dynamic image
         runs its static image, which ignores the counter.
 
-        An SM100/SM103/SM107 tile writes a dense product only, so it takes neither ``prod_pitch`` nor a counter.
+        An SM100/SM103/SM107 or SM120 tile writes a dense product only, so ``prod_pitch`` must be ``None`` or ``N``
+        and it takes no counter.
         """
         B, D, N, _ = a.shape
         prod_pitch = N if prod_pitch is None else prod_pitch
-        pitch, plane = ab_strides(a)
-        executable = self._get_or_compile(outgoing, tile)
-        buffer = torch.empty((B, D, N, prod_pitch), dtype=a.dtype, device=a.device)
+        dense_only = isinstance(tile, (TrimulKFK2Sm100Tile, TrimulKFK2Sm120Tile))
+        if dense_only and prod_pitch != N:
+            raise ValueError(f"trimul KF K2 tile {tile} writes a dense product; got pitch {prod_pitch} for N={N}")
         l = B * D  # noqa: E741
+        if not schedule_fits_i32(N, l, tile):
+            raise ValueError(f"trimul KF K2 needs N, B * D and its tile count to fit int32; got N={N}, B * D={l}")
+        pitch, plane = ab_strides(a)
         span = (l - 1) * plane + (N - 1) * pitch + N
-        args = [a.as_strided((span,), (1,)), b.as_strided((span,), (1,)), buffer.view(-1), N, l, pitch, plane]
-        if isinstance(tile, TrimulKFK2Sm100Tile):
-            if prod_pitch != N:
-                raise ValueError(f"trimul KF K2 tile {tile} writes a dense product; got pitch {prod_pitch} for N={N}")
-        else:
-            args += [prod_pitch, N * prod_pitch]
-        if tile.dynamic:
-            if counter is None:
-                raise ValueError(f"trimul KF K2 tile {tile} claims its work from a counter; pass one")
-            args.append(counter)
-        # A source-backed launch takes its stream from the current device, not the operands'.
+        if tile.dynamic and counter is None:
+            raise ValueError(f"trimul KF K2 tile {tile} claims its work from a counter; pass one")
+        # Both compile/cache lookup and source stream selection depend on the current device.
         on_device = a.get_device() == torch.cuda.current_device()
         with contextlib.nullcontext() if on_device else torch.cuda.device(a.device):
+            executable = self._get_or_compile(outgoing, tile)
+            buffer = torch.empty((B, D, N, prod_pitch), dtype=a.dtype, device=a.device)
+            args = [a.as_strided((span,), (1,)), b.as_strided((span,), (1,)), buffer.view(-1), N, l, pitch, plane]
+            if not dense_only:
+                args += [prod_pitch, N * prod_pitch]
+            if tile.dynamic:
+                args.append(counter)
             launch_compiled_kernel(executable, *args)
         return buffer[..., :N]
+
+
+def schedule_fits_i32(n: int, planes: int, tile: K2Tile) -> bool:
+    """Whether K2's signed int32 extents and scheduler work count fit before CuTe multiplies them."""
+    limit = (1 << 31) - 1
+    if not (0 < n <= limit and 0 < planes <= limit):
+        return False
+    if planes * n * n <= limit:
+        return True
+    if isinstance(tile, TrimulKFK2Sm120Tile):
+        tm, tn = tile.tile_m, tile.tile_n
+    elif isinstance(tile, TrimulKFK2Sm100Tile):
+        # B2 redistributes the same ceil(n / 256)**2 tiles among its main block and two tail strips.
+        tm, tn = tile.tile_m, tile.tile_n * tile.cluster_n
+    else:
+        # K2_0 counts clusters along M, K2_2 along N; K2_1 counts individual CTAs.
+        tm = 128 * (tile.cluster_m if tile.kernel_variant == "K2_0" else 1)
+        tn = tile.tile_n * (tile.cluster_m if tile.kernel_variant == "K2_2" else 1)
+    return planes * (-(-n // tm)) * (-(-n // tn)) <= limit
 
 
 def ab_strides(t: torch.Tensor) -> tuple[int, int]:

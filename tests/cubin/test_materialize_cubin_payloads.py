@@ -184,6 +184,13 @@ def _sm100_launch(family: str, dtype: str) -> dict[str, object]:
     return result
 
 
+_SM120_TMA = {
+    "trimul_kf_k1": {"x": 3, "w_proj": 2, "w_gate": 2, "a": 3, "b": 3},
+    "trimul_kf_k2": {"a": 3, "b": 3, "prod": 3},
+    "trimul_kf_k3": {"prod": 3, "x": 3, "w_out": 2, "w_gate": 2, "output": 3},
+}
+
+
 def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
     common: dict[str, object] = {
         "dynamic_smem_bytes": 4096,
@@ -390,6 +397,18 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
             "sm90_launch": _sm90_launch(family, dtype) if kernel_sm == 90 else None,
             **({"sm100_launch": _sm100_launch(family, dtype)} if kernel_sm == 100 else {}),
         }
+    if kernel_sm == 120 and family in _SM120_TMA:
+        concrete.update(
+            blocks_per_sm=2,
+            sm100_launch={
+                "block_dims": [concrete["num_threads"], 1, 1],
+                "cluster_dims": [1, 1, 1],
+                "cluster_scheduling_policy": "default",
+                "tma_descriptors": {name: _tma_descriptor(dtype, r) for name, r in _SM120_TMA[family].items()},
+            },
+        )
+        if family == "trimul_kf_k2":
+            concrete.update(tile_k=32, stages=4, warp_m=2, warp_n=2, epi_n=32, epi_stages=2)
     return common | concrete
 
 
@@ -449,8 +468,8 @@ def _write_case(
     indexed_image = indexed_image if indexed_image is not None else image
     image_hash = hashlib.sha256(indexed_image).hexdigest()
     if target_sm is None:
-        target_sm = kernel_sm if kernel_sm in {90, 100} else 80
-    target_arch = f"sm_{target_sm}a" if target_sm in {90, 100, 103} else "sm_80"
+        target_sm = kernel_sm if kernel_sm in {90, 100, 120} else 80
+    target_arch = f"sm_{target_sm}a" if target_sm in {90, 100, 103, 120} else "sm_80"
     dtype = "fp32" if family == "adaln_layernorm_sigmoid" else "bf16" if family in _BF16_ONLY_FAMILIES else "fp16"
     identity_spec = {"family_case": family, "kernel_sm": kernel_sm}
     canonical = {
@@ -776,6 +795,31 @@ def test_sm90_registry_renders_per_operand_tma_ranks(tmp_path: Path, family: str
         "CU_TENSOR_MAP_DATA_TYPE_BFLOAT16" if family in _BF16_ONLY_FAMILIES else "CU_TENSOR_MAP_DATA_TYPE_FLOAT16"
     )
     assert expected_dtype in source
+
+
+@pytest.mark.parametrize("family", sorted(_SM120_TMA))
+def test_sm120_trimul_registry_uses_its_native_abi(tmp_path: Path, family: str) -> None:
+    abi = f"{family}_sm120_v1"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi=abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+    assert f'"{abi}"' in source
+    assert source.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == len(_SM120_TMA[family])
+
+
+def test_sm120_trimul_rejects_cluster_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_metadata = _metadata
+
+    def with_pair(family: str, dtype: str, kernel_sm: int) -> dict:
+        metadata = make_metadata(family, dtype, kernel_sm)
+        metadata["sm100_launch"]["cluster_dims"] = [2, 1, 1]
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_pair)
+    family = "trimul_kf_k2"
+    index = _write_case(tmp_path, family, kernel_sm=120)
+    with pytest.raises(materializer.MaterializationError, match="single-CTA SM120"):
+        materializer.verify_packs([(family, index)])
 
 
 def test_window_attention_sm90_registry_has_no_tma_metadata(tmp_path: Path) -> None:

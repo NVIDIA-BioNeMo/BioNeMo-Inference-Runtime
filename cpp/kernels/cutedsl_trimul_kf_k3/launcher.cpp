@@ -37,6 +37,7 @@ namespace
 constexpr char kSM90LaunchAbi[] = "trimul_kf_k3_sm90_v2";
 constexpr char kSM90ResidentLaunchAbi[] = "trimul_kf_k3_sm90_resident_v1";
 constexpr char kSM100LaunchAbi[] = "trimul_kf_k3_sm100_v1";
+constexpr char kSM120LaunchAbi[] = "trimul_kf_k3_sm120_v1";
 /* Rows one launch addresses: TMA coordinates are int32. */
 constexpr std::int64_t kMaxLaunchRows = std::numeric_limits<std::int32_t>::max() - 128;
 /* x and output are bf16. */
@@ -107,9 +108,12 @@ void validate_image(KernelConfig const& config)
     throw std::invalid_argument("embedded CUBIN variant_id must not be empty");
   if (config.cubin.kernel_symbol == nullptr || config.cubin.kernel_symbol[0] == '\0')
     throw std::invalid_argument("kernel_symbol must not be empty");
-  if (config.cubin.kernel_sm == 100)
+  if (config.cubin.kernel_sm == 100 || config.cubin.kernel_sm == 120)
   {
-    if (config.cubin.launch_abi == nullptr || std::strcmp(config.cubin.launch_abi, kSM100LaunchAbi) != 0)
+    bool const sm120 = config.cubin.kernel_sm == 120;
+    if (
+      config.cubin.launch_abi == nullptr
+      || std::strcmp(config.cubin.launch_abi, sm120 ? kSM120LaunchAbi : kSM100LaunchAbi) != 0)
       throw std::invalid_argument("trimul KF K3 CUBIN has an incompatible launch ABI");
     if (config.embedded_image == nullptr || !config.embedded_image->sm100.enabled)
       throw std::invalid_argument("trimul KF K3 CUBIN is missing its Blackwell launch metadata");
@@ -117,12 +121,26 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument(
         "embedded CUBIN does not support configured device SM" + std::to_string(config.spec.target_sm));
     KernelSpec const& spec = config.spec;
-    std::uint32_t const* const cluster = config.embedded_image->sm100.cluster_dims;
+    auto const& metadata = config.embedded_image->sm100;
+    auto const& cluster = metadata.cluster_dims;
     if (
-      spec.C <= 0 || spec.D <= 0 || spec.num_threads == 0 || spec.kernel_variant < 0 || spec.kernel_variant > 3
-      || spec.reads_stats || spec.pitched || (spec.tile_ctas != 1 && spec.tile_ctas != 2)
-      || spec.tile_m != 128 * spec.tile_ctas || cluster[0] != spec.tile_ctas || cluster[1] != 1 || cluster[2] != 1)
+      spec.C <= 0 || spec.D <= 0 || spec.num_threads == 0 || spec.kernel_variant < 0 || spec.reads_stats || spec.pitched
+      || metadata.block_dims[0] != spec.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1
+      || cluster[1] != 1 || cluster[2] != 1)
       throw std::invalid_argument("trimul KF K3 CUBIN has invalid Blackwell launch geometry");
+    if (sm120)
+    {
+      if (
+        spec.target_sm != 120 || spec.kernel_variant > 1 || spec.tile_m == 0 || spec.tile_m != metadata.x.box_dims[1]
+        || spec.tile_ctas == 0
+        || static_cast<std::uint64_t>(spec.tile_ctas) * metadata.w_out.box_dims[1] != static_cast<std::uint64_t>(spec.C)
+        || spec.blocks_per_sm == 0 || cluster[0] != 1 || config.cubin.non_portable_cluster_size_allowed)
+        throw std::invalid_argument("trimul KF K3 CUBIN has invalid SM120 launch geometry");
+    }
+    else if (
+      spec.kernel_variant > 3 || (spec.tile_ctas != 1 && spec.tile_ctas != 2) || spec.tile_m != 128 * spec.tile_ctas
+      || cluster[0] != spec.tile_ctas)
+      throw std::invalid_argument("trimul KF K3 CUBIN has invalid SM100 launch geometry");
     return;
   }
   if (config.cubin.kernel_sm != 90)
@@ -142,12 +160,12 @@ void validate_image(KernelConfig const& config)
     throw std::invalid_argument("trimul KF K3 CUBIN has invalid launch geometry");
 }
 
-/* K3 reads x while it writes output, so the two operands, of elements values each, must not share any bytes. */
-void reject_output_aliasing_x(LaunchParams const& params, std::int64_t elements)
+/* An output store can race any CTA that still reads this operand. Compare distances so end addresses cannot wrap. */
+void reject_output_alias(FlatTensorView const& output, std::uint64_t address, std::uint64_t bytes, char const* name)
 {
-  std::uint64_t const bytes = static_cast<std::uint64_t>(elements) * kElementBytes;
-  if (params.output.data < params.x.data + bytes && params.x.data < params.output.data + bytes)
-    throw std::invalid_argument("trimul KF K3 output must not alias x");
+  std::uint64_t const output_bytes = static_cast<std::uint64_t>(output.extent) * kElementBytes;
+  if (address <= output.data ? output.data - address < bytes : address - output.data < output_bytes)
+    throw std::invalid_argument(std::string("trimul KF K3 output must not alias ") + name);
 }
 
 /* A flat row-major [rows, cols] operand as a rank-2 TMA source. */
@@ -284,7 +302,7 @@ void launch_sm90(
   validate_flat(params.w_gate_out, C * C, 16, device, "w_gate_out");
   validate_flat(params.vec_out, 4 * C, 16, device, "vec_out");
   validate_flat(params.output, operand_elements, 16, device, "output");
-  reject_output_aliasing_x(params, operand_elements);
+  reject_output_alias(params.output, params.x.data, static_cast<std::uint64_t>(operand_elements) * kElementBytes, "x");
   if (stats_variant)
   {
     validate_flat_tensor(params.stats, "stats", 16);
@@ -416,11 +434,10 @@ void launch_sm90(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(trimul_kf_k3_sm90)");
 }
 
-/* The SM100/SM103 K3 over one dense product: 128-row tiles (K3_B0, K3_B3) or 256-row tiles of CTA pairs
- * (K3_B1, K3_B2), each batch tiled on its own. One launch covers every batch; the kernel reduces its own row
- * statistics.
+/* Both Blackwell ABIs tile each dense batch separately and reduce their own row statistics. SM100
+ * uses tcgen05 with single CTAs or pairs. SM120 uses warp MMA, unit clusters, and an independent bank.
  */
-void launch_sm100(
+void launch_blackwell(
   cubin_kernel_t loaded,
   KernelConfig const& config,
   LaunchParams const& params,
@@ -429,6 +446,7 @@ void launch_sm100(
 {
   std::int32_t const device = cuda_device_for_context(context);
   KernelSpec const& spec = config.spec;
+  bool const sm120 = spec.kernel_sm == 120;
   std::int64_t const C = spec.C;
   std::int64_t const D = spec.D;
   std::int64_t const n = params.n;
@@ -437,10 +455,11 @@ void launch_sm100(
     throw std::invalid_argument("trimul KF K3 needs positive n and nb");
   std::int64_t const nn = checked_mul(n, n, "trimul KF K3 rows");
   std::int64_t const rows = checked_mul(nb, nn, "trimul KF K3 rows");
-  if (rows > kMaxLaunchRows)
-    throw std::invalid_argument("trimul KF K3 addresses at most " + std::to_string(kMaxLaunchRows) + " rows a launch");
-  if (params.prod_pitch != 0 && params.prod_pitch != n)
-    throw std::invalid_argument("SM100 trimul KF K3 reads a dense product: its row pitch must be n");
+  if (nn > kMaxLaunchRows || (!sm120 && rows > kMaxLaunchRows))
+    throw std::invalid_argument("trimul KF K3 row coordinates exceed int32");
+  if ((params.prod_pitch != 0 && params.prod_pitch != n) || (params.prod_plane != 0 && params.prod_plane != nn))
+    throw std::invalid_argument(
+      "Blackwell trimul KF K3 reads a dense product: its row pitch must be n and plane n * n");
   validate_flat(params.prod, checked_mul(rows, D, "trimul KF K3 prod"), 16, device, "prod");
   validate_flat(params.x, checked_mul(rows, C, "trimul KF K3 x"), 16, device, "x");
   validate_flat(params.output, checked_mul(rows, C, "trimul KF K3 output"), 16, device, "output");
@@ -454,15 +473,26 @@ void launch_sm100(
     if (params.seqlen.shape[0] < nb * n)
       throw std::invalid_argument("seqlen needs one length per (b, i) row");
   }
-  reject_output_aliasing_x(params, checked_mul(rows, C, "trimul KF K3 x"));
+  reject_output_alias(params.output, params.x.data, static_cast<std::uint64_t>(params.x.extent) * kElementBytes, "x");
+  reject_output_alias(
+    params.output, params.prod.data, static_cast<std::uint64_t>(params.prod.extent) * kElementBytes, "prod");
+  reject_output_alias(params.output, params.w_out.data, params.w_out.shape[0] * kElementBytes, "w_out");
+  reject_output_alias(params.output, params.w_gate_out.data, params.w_gate_out.shape[0] * kElementBytes, "w_gate_out");
+  reject_output_alias(params.output, params.vec_out.data, params.vec_out.shape[0] * sizeof(float), "vec_out");
+  if (spec.residual)
+    reject_output_alias(
+      params.output, params.seqlen.data, static_cast<std::uint64_t>(nb * n) * sizeof(std::int32_t), "seqlen");
 
   embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
-  abi::SM100Params device_params{};
+  abi::BlackwellParams device_params{};
   auto const encode
     = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
   {
     encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    /* Captured on SM120 for all five widths, including the extra S1 load: each non-executable atom is
+     * the encoded map's low 64 bytes with byte 8 tagged (|= 0x02), just like SM100. Zero the unused half.
+     */
     finalize_sm100_tma_atom(descriptor);
   };
   /* x and the output are (n * n, C, nb) row-major blocks; the product (n * n, D, nb) channel-major. */
@@ -476,13 +506,19 @@ void launch_sm100(
   };
   encode(device_params.prod_tma, metadata.prod, channel_major_source(params.prod, nn, D, nb), "prod");
   encode(device_params.x_tma, metadata.x, rows_source(params.x.data), "x");
+  if (sm120 && spec.kernel_variant == 1)
+    encode(device_params.x_epi_tma, metadata.output, rows_source(params.x.data), "x_epi");
   encode(device_params.w_out_tma, metadata.w_out, matrix_source(params.w_out.data, C, D), "w_out");
   encode(device_params.w_gate_tma, metadata.w_gate, matrix_source(params.w_gate_out.data, C, C), "w_gate_out");
   encode(device_params.output_tma, metadata.output, rows_source(params.output.data), "output");
   device_params.coord = CoordTensorS2{{static_cast<std::int32_t>(nn), static_cast<std::int32_t>(nb)}};
   device_params.vec.data = static_cast<CUdeviceptr>(params.vec_out.data);
   if (spec.residual)
+  {
     device_params.seqlen = make_tensor1_descriptor(params.seqlen);
+    if (sm120)
+      device_params.seqlen.dynamic_shapes[0] = static_cast<std::int32_t>(nb * n);
+  }
   device_params.nn = static_cast<std::int32_t>(nn);
   device_params.n = static_cast<std::int32_t>(n);
   device_params.eps = params.eps;
@@ -495,37 +531,54 @@ void launch_sm100(
   device_params.tiles_per_batch = static_cast<std::int32_t>(tiles_per_batch);
   device_params.num_tiles = static_cast<std::int32_t>(num_tiles);
 
-  void* kernel_params[abi::kSM100MaxParameterCount]{};
-  std::size_t const parameter_count
-    = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, spec.residual, kernel_params);
-  if (parameter_count != abi::sm100_parameter_count(spec.kernel_variant, spec.residual))
-    throw std::logic_error("trimul KF K3 SM100 parameter packer produced the wrong ABI count");
+  void* kernel_params[std::max(abi::kSM100MaxParameterCount, abi::kSM120MaxParameterCount)]{};
+  if (sm120)
+  {
+    auto const count = abi::pack_sm120_kernel_params(&device_params, spec.kernel_variant, spec.residual, kernel_params);
+    if (count != abi::sm120_parameter_count(spec.kernel_variant, spec.residual))
+      throw std::logic_error("trimul KF K3 SM120 parameter packer produced the wrong ABI count");
+  }
+  else
+  {
+    auto const count = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, spec.residual, kernel_params);
+    if (count != abi::sm100_parameter_count(spec.kernel_variant, spec.residual))
+      throw std::logic_error("trimul KF K3 SM100 parameter packer produced the wrong ABI count");
+  }
 
   std::int32_t const multiprocessor_count = cuda_multiprocessor_count_for_context(context);
   if (multiprocessor_count <= 0)
     throw std::invalid_argument("current CUDA device has no active multiprocessors");
-  /* Persistent CTAs, or CTA pairs, stride over the row tiles. K3_B2's pairs instead own contiguous shares
-   * of the (tile, 128-column group) units; with fewer tiles than pairs, the shares are whole tiles or the
-   * most equal parts of each tile that fit. This matches the source kernel's host launch.
-   */
-  std::uint64_t const ctas = spec.tile_ctas;
-  std::uint64_t const max_clusters = static_cast<std::uint64_t>(multiprocessor_count) / ctas;
-  std::uint64_t clusters = std::min<std::uint64_t>(num_tiles, max_clusters);
-  if (spec.kernel_variant == 2)
-  {
-    std::uint64_t const groups = static_cast<std::uint64_t>(spec.C) / 128;
-    clusters = std::min(num_tiles * groups, max_clusters);
-    if (num_tiles < max_clusters)
-    {
-      clusters = num_tiles;
-      for (std::uint64_t parts = 2; parts <= groups; ++parts)
-        if (groups % parts == 0 && parts * num_tiles <= max_clusters)
-          clusters = parts * num_tiles;
-    }
-  }
   cubin_launch_config_t launch_config{};
-  launch_config.grid_x = checked_u32(clusters * ctas, "trimul KF K3 grid.x");
-  launch_config.grid_y = 1;
+  if (sm120)
+  {
+    /* Split short grids along y only when every (row tile, column group) fits in one wave. */
+    std::uint64_t const capacity = static_cast<std::uint64_t>(multiprocessor_count) * spec.blocks_per_sm;
+    launch_config.grid_x = checked_u32(std::min(num_tiles, capacity), "trimul KF K3 grid.x");
+    launch_config.grid_y = num_tiles <= capacity / spec.tile_ctas ? spec.tile_ctas : 1;
+  }
+  else
+  {
+    /* Persistent CTAs or CTA pairs stride over the row tiles. K3_B2 partitions the (tile, column group)
+     * units over pairs, giving each a whole tile or the most equal parts of each tile that fit.
+     */
+    std::uint64_t const ctas = spec.tile_ctas;
+    std::uint64_t const max_clusters = static_cast<std::uint64_t>(multiprocessor_count) / ctas;
+    std::uint64_t clusters = std::min(num_tiles, max_clusters);
+    if (spec.kernel_variant == 2)
+    {
+      std::uint64_t const groups = static_cast<std::uint64_t>(spec.C) / 128;
+      clusters = std::min(num_tiles * groups, max_clusters);
+      if (num_tiles < max_clusters)
+      {
+        clusters = num_tiles;
+        for (std::uint64_t parts = 2; parts <= groups; ++parts)
+          if (groups % parts == 0 && parts * num_tiles <= max_clusters)
+            clusters = parts * num_tiles;
+      }
+    }
+    launch_config.grid_x = checked_u32(clusters * ctas, "trimul KF K3 grid.x");
+    launch_config.grid_y = 1;
+  }
   launch_config.grid_z = 1;
   launch_config.block_x = metadata.block_dims[0];
   launch_config.block_y = metadata.block_dims[1];
@@ -541,7 +594,8 @@ void launch_sm100(
    */
   launch_config.programmatic_stream_serialization = 0;
   check_cuda_driver(
-    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(trimul_kf_k3_sm100)");
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr),
+    sm120 ? "launch_cubin_kernel(trimul_kf_k3_sm120)" : "launch_cubin_kernel(trimul_kf_k3_sm100)");
 }
 
 KernelSpec make_kernel_spec(embedded::CubinImage const& image)
@@ -558,6 +612,7 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.num_threads,
     image.tile_m,
     image.tile_ctas,
+    image.blocks_per_sm,
   };
 }
 
@@ -628,10 +683,10 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       + std::to_string(device_sm));
   }
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (config.cubin.kernel_sm == 100)
-    launch_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
-  else
+  if (config.cubin.kernel_sm == 90)
     launch_sm90(loaded, config, params, context, dynamic_smem_bytes(config));
+  else
+    launch_blackwell(loaded, config, params, context, dynamic_smem_bytes(config));
 }
 
 } // namespace bioir::cutedsl::trimul_kf_k3

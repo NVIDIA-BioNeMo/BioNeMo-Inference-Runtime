@@ -12,11 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Source-or-CUBIN interface for the TriMul KF K3: SM90, SM100, SM103 and SM107 from source or packaged CUBINs."""
+"""Source-or-CUBIN interface for the TriMul KF K3 on SM90, SM100/SM103/SM107 and SM120."""
 
 from __future__ import annotations
 
 import contextlib
+from types import ModuleType
 from typing import Any
 
 import torch
@@ -24,6 +25,7 @@ import torch
 from bionemo_ir._torch.utils.kernel import (
     CuTeDSLKernelLibraryError,
     CuTeDSLKernelLibraryExecutable,
+    CuTeDSLKernelVariantUnavailable,
     launch_compiled_kernel,
     load_source_module,
     populate_compiled_cache_from_library,
@@ -33,15 +35,19 @@ from bionemo_ir.logger import logger
 
 from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, batch_chunks
 from ._config import KERNEL_ABIS, PITCHED_VARIANTS, TrimulKFK3Selection, anchors, select
-from ._cubin import TrimulKFK3CubinExecutable, TrimulKFK3Sm100CubinExecutable
+from ._cubin import TrimulKFK3CubinExecutable, TrimulKFK3Sm100CubinExecutable, TrimulKFK3Sm120CubinExecutable
 
 __all__ = ["TrimulKFK3CuTe"]
 
 #: Kernel ABIs the packaged CUBIN library carries; the others run from source only.
-CUBIN_ABIS = frozenset({"sm90", "sm100"})
+CUBIN_ABIS = frozenset({"sm90", "sm100", "sm120"})
 #: Disk-cache tag per kernel ABI. The compiled kernel's instantiation lives in ``_source``, outside the
 #: cache's source fingerprint, so a change there bumps the tag.
-_DISK_CACHE_TAGS = {"sm90": "trimul_kf_k3_cute_v3", "sm100": "trimul_kf_k3_cute_sm100_v1"}
+_DISK_CACHE_TAGS = {
+    "sm90": "trimul_kf_k3_cute_v3",
+    "sm100": "trimul_kf_k3_cute_sm100_v1",
+    "sm120": "trimul_kf_k3_cute_sm120_v2",
+}
 
 
 def one_launch_chunks(B: int, N: int) -> tuple[tuple[int, int], ...]:
@@ -70,7 +76,6 @@ class TrimulKFK3CuTe(CuteKernelCache):
             major, minor = torch.cuda.get_device_capability()
             sm_version = major * 10 + minor
         self._sm_version = sm_version
-        self._num_sms: int | None = None
 
     def select(self, C: int, D: int, n: int) -> TrimulKFK3Selection | None:
         """The anchor and K3 variant a call over ``n`` tokens runs, or ``None`` when ``(C, D)`` does not ship."""
@@ -98,7 +103,10 @@ class TrimulKFK3CuTe(CuteKernelCache):
         return True
 
     def _key(self, C: int, D: int, kernel_variant: str, residual: bool, pitched: bool = False) -> tuple:
-        key = (self._sm_version, C, D, kernel_variant, residual)
+        # Two devices can have the same SM generation but different persistent grids and CUDA contexts.
+        # A registry-only query on a CPU host must not initialize CUDA.
+        device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
+        key = (self._sm_version, C, D, kernel_variant, residual, device)
         return (*key, "pitched") if pitched else key
 
     def _load_cubin_executable(
@@ -111,7 +119,8 @@ class TrimulKFK3CuTe(CuteKernelCache):
         source_error: Exception | None = None,
         pitched: bool = False,
     ) -> Any:
-        if KERNEL_ABIS[self._sm_version] not in CUBIN_ABIS:
+        kernel_abi = KERNEL_ABIS[self._sm_version]
+        if kernel_abi not in CUBIN_ABIS:
             if self.force_cubin():
                 raise RuntimeError(
                     f"{FORCE_CUBIN_ENV}=1 forces the trimul KF K3 CUBIN path, but SM{self._sm_version} runs it from "
@@ -124,19 +133,19 @@ class TrimulKFK3CuTe(CuteKernelCache):
         if not isinstance(TrimulKFK3CuTe._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
             # A source build cached under the key would pass for the CUBIN; only the library proves that one ships.
             TrimulKFK3CuTe._compiled_cache.pop(key, None)
+
+        def make(library: ModuleType, launcher: Any) -> CuTeDSLKernelLibraryExecutable:
+            if kernel_abi == "sm90":
+                return TrimulKFK3CubinExecutable(
+                    library, launcher, self._sm_version, C, D, kernel_variant, residual, pitched
+                )
+            if pitched:
+                raise CuTeDSLKernelVariantUnavailable(f"trimul KF K3 {kernel_variant} reads a dense product only")
+            cls = TrimulKFK3Sm120CubinExecutable if kernel_abi == "sm120" else TrimulKFK3Sm100CubinExecutable
+            return cls(library, launcher, self._sm_version, C, D, kernel_variant, residual)
+
         try:
-            executable = populate_compiled_cache_from_library(
-                TrimulKFK3CuTe._compiled_cache,
-                key,
-                "trimul_kf_k3",
-                lambda library, launcher: (
-                    TrimulKFK3Sm100CubinExecutable(library, launcher, self._sm_version, C, D, kernel_variant, residual)
-                    if KERNEL_ABIS[self._sm_version] == "sm100"
-                    else TrimulKFK3CubinExecutable(
-                        library, launcher, self._sm_version, C, D, kernel_variant, residual, pitched
-                    )
-                ),
-            )
+            executable = populate_compiled_cache_from_library(TrimulKFK3CuTe._compiled_cache, key, "trimul_kf_k3", make)
         except CuTeDSLKernelLibraryError as library_error:
             if self.force_cubin():
                 raise RuntimeError(
@@ -182,10 +191,9 @@ class TrimulKFK3CuTe(CuteKernelCache):
         except ImportError as source_error:
             return self._load_cubin_executable(key, C, D, kernel_variant, residual, source_error, pitched)
 
-        if self._num_sms is None:
-            self._num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         kernel_abi = KERNEL_ABIS[self._sm_version]
-        disk_key = (_DISK_CACHE_TAGS[kernel_abi], *key, kernel_abi)
+        disk_key = (_DISK_CACHE_TAGS[kernel_abi], self._sm_version, C, D, kernel_variant, residual, pitched, num_sms)
         executable = self.load_from_cache(disk_key)
         if executable is None:
             logger.info(
@@ -193,7 +201,7 @@ class TrimulKFK3CuTe(CuteKernelCache):
                 f"C={C}, D={D}, {'pitched' if pitched else 'dense'} product"
             )
             executable = source.compile_trimul_kf_k3_source(
-                self.compile, kernel_variant, C, D, residual, self._num_sms, pitched
+                self.compile, kernel_variant, C, D, residual, num_sms, pitched
             )
             self.save_to_cache(disk_key, executable)
         TrimulKFK3CuTe._compiled_cache[key] = executable
@@ -222,17 +230,17 @@ class TrimulKFK3CuTe(CuteKernelCache):
         residual = actual_seqlen is not None
         pitch, plane = prod.stride(2), prod.stride(1)
         pitched = pitch != N
-        sm100 = KERNEL_ABIS[self._sm_version] == "sm100"
-        if sm100 and pitched:
+        single_launch = KERNEL_ABIS[self._sm_version] in ("sm100", "sm120")
+        if single_launch and pitched:
             raise ValueError(f"trimul KF K3 {selection.kernel_variant} reads a dense product; got row pitch {pitch}")
-        executable = self._get_or_compile(C, D, selection.kernel_variant, residual, pitched)
         seqlen = None if actual_seqlen is None else actual_seqlen.view(B * N)
         w_out = w_out.view(-1)
         w_gate_out = w_gate_out.view(-1)
-        # A source-backed launch takes its stream from the current device, not the operands'.
+        # Source compilation sizes its persistent grid on the current device; launch selects that device's stream.
         on_device = x.get_device() == torch.cuda.current_device()
         with contextlib.nullcontext() if on_device else torch.cuda.device(x.device):
-            if sm100:
+            executable = self._get_or_compile(C, D, selection.kernel_variant, residual, pitched)
+            if single_launch:
                 # Tiles never straddle batches and every offset past a batch is 64-bit: one launch
                 # covers the whole batch. The kernel reduces its own row statistics.
                 launch_compiled_kernel(

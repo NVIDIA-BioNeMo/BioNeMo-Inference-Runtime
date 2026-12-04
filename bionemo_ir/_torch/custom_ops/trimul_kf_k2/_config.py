@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shipped TriMul KF K2 tiles and their sequence anchors, for SM90 and SM100/SM103/SM107.
+"""Shipped TriMul KF K2 tiles and their sequence anchors, for SM90, SM100/SM103/SM107 and SM120.
 
 One ``configs/D{D}_sm{sm}.json`` bundle per hidden width ``D`` declares the ``kernel_abi`` and maps
 ``S=<anchor>`` keys to the contraction tile tuned for that token count::
@@ -63,10 +63,26 @@ from typing import Any, NamedTuple
 from bionemo_ir._torch.utils.kernel import get_config_file_name, load_kernel_configs
 
 CONFIGS_DIR = Path(__file__).with_name("configs")
-KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100"}
+KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
 KERNEL_VARIANTS = ("K2_0", "K2_1", "K2_2")
 #: The ``sm100`` ABI's kernels: ``K2_B0`` sized to small planes, ``K2_B1`` on CTA pairs, ``K2_B2`` with tail tiles.
 SM100_KERNEL_VARIANTS = ("K2_B0", "K2_B1", "K2_B2")
+#: The ``sm120`` ABI's kernel variants.
+SM120_KERNEL_VARIANTS = ("K2_S0", "K2_S1")
+_SM120_KEYS = frozenset(
+    {
+        "kernel_variant",
+        "tile_m",
+        "tile_n",
+        "tile_k",
+        "stages",
+        "warp_m",
+        "warp_n",
+        "blocks_per_sm",
+        "epi_n",
+        "epi_stages",
+    }
+)
 #: Contraction k-block, fixed by every variant.
 TILE_K = 64
 #: Words of a dynamic tile's work counter (one used; the rest keep it on its own 16-byte line).
@@ -145,7 +161,110 @@ class TrimulKFK2Sm100Tile(NamedTuple):
         return -(-n // span) * span
 
 
-K2Tile = TrimulKFK2Tile | TrimulKFK2Sm100Tile
+class TrimulKFK2Sm120Tile(NamedTuple):
+    """Every axis that changes an SM120 K2 image's machine code, besides the direction."""
+
+    kernel_variant: str
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    stages: int
+    warp_m: int
+    warp_n: int
+    blocks_per_sm: int
+    epi_n: int
+    epi_stages: int
+
+    @property
+    def dynamic(self) -> bool:
+        """SM120 tiles never use the SM90 work counter."""
+        return False
+
+    def padded(self, n: int) -> int:
+        """Columns a call over ``n`` tokens computes, padding included."""
+        return -(-n // self.tile_n) * self.tile_n
+
+
+K2Tile = TrimulKFK2Tile | TrimulKFK2Sm100Tile | TrimulKFK2Sm120Tile
+
+
+_SM120_MAX_SMEM_BYTES = 99 * 1024
+_SM120_MAX_THREADS = 1024
+_SM120_SMEM_ALIGN = 1024
+
+
+def sm120_tile_smem_bytes(tile: TrimulKFK2Sm120Tile) -> int:
+    """Per-CTA dynamic shared memory in bytes for an SM120 K2 tile (matches ``SharedStorage`` layout)."""
+    members = (
+        (16 * tile.stages, 8),
+        (2 * tile.tile_m * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
+        (2 * tile.tile_n * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
+        (2 * tile.tile_m * tile.epi_n * tile.epi_stages, _SM120_SMEM_ALIGN),
+    )
+    offset, struct_align = 0, 1
+    for size, align in members:
+        offset = -(-offset // align) * align + size
+        struct_align = max(struct_align, align)
+    return -(-offset // struct_align) * struct_align
+
+
+def sm120_tile_threads(tile: TrimulKFK2Sm120Tile) -> int:
+    """Total threads per CTA for an SM120 K2 tile, including the producer warp for ``K2_S1``."""
+    extra_warps = 1 if tile.kernel_variant == "K2_S1" else 0
+    return (tile.warp_m * tile.warp_n + extra_warps) * 32
+
+
+def _parse_sm120_int(entry: dict[str, Any], key: str, source: str) -> int:
+    """Validate an integer tile field before constructing a :class:`TrimulKFK2Sm120Tile`."""
+    value = entry[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{source}: {key} must be an integer, got {value!r}")
+    return value
+
+
+def _parse_sm120_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm120Tile:
+    """Validate one ``sm120`` config entry."""
+    variant = entry.get("kernel_variant")
+    if variant not in SM120_KERNEL_VARIANTS:
+        raise ValueError(f"{source}: unknown SM120 K2 variant {variant!r}; expected one of {SM120_KERNEL_VARIANTS}")
+    if set(entry) != _SM120_KEYS:
+        raise ValueError(f"{source}: {variant} takes exactly {sorted(_SM120_KEYS)}")
+    tile = TrimulKFK2Sm120Tile(
+        variant,
+        tile_m=_parse_sm120_int(entry, "tile_m", source),
+        tile_n=_parse_sm120_int(entry, "tile_n", source),
+        tile_k=_parse_sm120_int(entry, "tile_k", source),
+        stages=_parse_sm120_int(entry, "stages", source),
+        warp_m=_parse_sm120_int(entry, "warp_m", source),
+        warp_n=_parse_sm120_int(entry, "warp_n", source),
+        blocks_per_sm=_parse_sm120_int(entry, "blocks_per_sm", source),
+        epi_n=_parse_sm120_int(entry, "epi_n", source),
+        epi_stages=_parse_sm120_int(entry, "epi_stages", source),
+    )
+    supported = (
+        tile.tile_m in (64, 128)
+        and tile.tile_n in (64, 128)
+        and tile.tile_k in (32, 64)
+        and tile.stages >= 2
+        and tile.warp_m >= 1
+        and tile.warp_n >= 1
+        and tile.tile_m % (tile.warp_m * 16) == 0
+        and tile.tile_n % (tile.warp_n * 16) == 0
+        and tile.epi_n > 0
+        and tile.tile_n % tile.epi_n == 0
+        and tile.epi_n % (tile.warp_n * 16) == 0
+        and tile.blocks_per_sm in (1, 2)
+        and tile.epi_stages in (1, 2)
+    )
+    if not supported:
+        raise ValueError(f"{source}: unsupported {variant} tile {tile}")
+    threads = sm120_tile_threads(tile)
+    if threads > _SM120_MAX_THREADS:
+        raise ValueError(f"{source}: {variant} tile {tile} needs {threads} threads (> {_SM120_MAX_THREADS})")
+    smem_bytes = sm120_tile_smem_bytes(tile)
+    if smem_bytes > _SM120_MAX_SMEM_BYTES:
+        raise ValueError(f"{source}: {variant} tile {tile} needs {smem_bytes} B SMEM (> {_SM120_MAX_SMEM_BYTES} B)")
+    return tile
 
 
 def _parse_sm100_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm100Tile:
@@ -188,6 +307,8 @@ def parse_tile(entry: Any, source: str, kernel_abi: str = "sm90") -> K2Tile:
         raise ValueError(f"{source}: expected an object")
     if kernel_abi == "sm100":
         return _parse_sm100_tile(entry, source)
+    if kernel_abi == "sm120":
+        return _parse_sm120_tile(entry, source)
     variant = entry.get("kernel_variant")
     if variant in ("K2_0", "K2_2"):
         if not _K2_0_KEYS <= set(entry) <= _K2_0_KEYS | _K2_0_OPTIONAL:
@@ -265,6 +386,8 @@ def parse_configs(
 
 def fallback(tile: K2Tile) -> K2Tile | None:
     """The tile run instead of ``tile`` when its clusters cannot be filled, or ``None``."""
+    if isinstance(tile, TrimulKFK2Sm120Tile):
+        return None
     if isinstance(tile, TrimulKFK2Sm100Tile):
         # K2_B1's pairs of pairs run past N by design (padded() counts them); K2_B0's paired CTAs run alone.
         return tile._replace(cluster_n=1) if tile.kernel_variant == "K2_B0" and tile.cluster_n > 1 else None
@@ -278,7 +401,9 @@ def shipped_tiles(tiles: Iterable[K2Tile | tuple[K2Tile, ...]]) -> tuple[K2Tile,
     shipped = {
         tile
         for entry in tiles
-        for tile in ((entry,) if isinstance(entry, (TrimulKFK2Tile, TrimulKFK2Sm100Tile)) else entry)
+        for tile in (
+            (entry,) if isinstance(entry, (TrimulKFK2Tile, TrimulKFK2Sm100Tile, TrimulKFK2Sm120Tile)) else entry
+        )
     }
     shipped.update([alternate for tile in shipped if (alternate := fallback(tile)) is not None])
     return tuple(sorted(shipped))
@@ -296,6 +421,8 @@ def runtime_tile(tile: K2Tile, n: int) -> K2Tile:
     Raises:
         ValueError: The tile defers its stores past more k-blocks than ``n`` has.
     """
+    if isinstance(tile, TrimulKFK2Sm120Tile):
+        return tile
     if isinstance(tile, TrimulKFK2Sm100Tile):
         alternate = fallback(tile)
         return alternate if alternate is not None and -(-n // tile.tile_n) % tile.cluster_n else tile

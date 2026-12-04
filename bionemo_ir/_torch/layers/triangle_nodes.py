@@ -14,14 +14,15 @@
 # limitations under the License.
 
 import threading
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 from bionemo_ir._torch.layers.linear import Linear, WeightMode, WeightsLoadingConfig
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, TRIANGLE_ATTENTION, ChunkPolicy
@@ -31,9 +32,15 @@ from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
 from ..attention_backend import AttentionMetadata
 from ..attention_backend.utils import precompute_pair_masks, triangle_bias_pad_multiple
-from ..custom_ops.dual_gemm_x0_x1 import get_cute_dual_gemm_x0_x1_residual_op, get_dual_gemm_x0_x1_op
-from ..custom_ops.dual_gemm_x_x import get_cute_dual_gemm_x_x_op, get_dual_gemm_x_x_op
+from ..custom_ops.dual_gemm_x0_x1 import (
+    _invoke_vanilla_dual_gemm_x0_x1,
+    get_cute_dual_gemm_x0_x1_residual_op,
+    get_dual_gemm_x0_x1_op,
+)
+from ..custom_ops.dual_gemm_x_x import _invoke_cute_dual_gemm_x_x, _invoke_vanilla_dual_gemm_x_x, get_dual_gemm_x_x_op
+from ..custom_ops.dual_gemm_x_x.ops import _invoke_cute_dual_gemm_x_x_masked
 from ..custom_ops.trimul_kf_k1 import TrimulKFInputFold, TrimulKFK1Op, fold_input_weights, get_trimul_kf_k1_op
+from ..custom_ops.trimul_kf_k1.ops import valid_row_lengths
 from ..custom_ops.trimul_kf_k2 import TrimulKFK2Op, get_trimul_kf_k2_op
 from ..custom_ops.trimul_kf_k3 import TrimulKFK3Op, TrimulKFOutputFold, fold_output_weights, get_trimul_kf_k3_op
 from .attention import TriangleAttention
@@ -60,7 +67,11 @@ class TriangleMultiplicationNodeType(IntEnum):
 
 @dataclass(frozen=True)
 class TriangleMultiplicationMetadata:
-    """Token alignment and row lengths shared by a TriMul stack."""
+    """Token alignment and prefix lengths shared by a TriMul stack.
+
+    ``outgoing_actual_seqlen`` counts valid columns along each original pair row. Both directions project
+    those rows before the contraction. ``incoming_actual_seqlen`` describes the transposed mask instead.
+    """
 
     token_pad_multiple: int = -1
     outgoing_actual_seqlen: torch.Tensor | None = None
@@ -96,13 +107,17 @@ def precompute_trimul_metadata(
     )
     if can_pad:
         token_pad = _GEMM_TOKEN_ALIGN
-        if outgoing_actual_seqlen is not None:
+        if outgoing_actual_seqlen is not None and valid_row_lengths(
+            outgoing_actual_seqlen, x.device, x.shape[0] * x.shape[1], check_storage=False
+        ):
             padded_outgoing = _pad_actual_seqlen(
                 outgoing_actual_seqlen,
                 x.shape[1],
                 _round_up(x.shape[1], token_pad),
             )
-        if incoming_actual_seqlen is not None:
+        if incoming_actual_seqlen is not None and valid_row_lengths(
+            incoming_actual_seqlen, x.device, x.shape[0] * x.shape[2], check_storage=False
+        ):
             padded_incoming = _pad_actual_seqlen(
                 incoming_actual_seqlen,
                 x.shape[2],
@@ -344,7 +359,7 @@ class TriangleMultiplicationNode(nn.Module):
         """Triangle multiplication node.
 
         Supported BF16 shapes may dispatch to the TriMul KF chain on SM90,
-        SM100, SM103 and SM107 when the model pads tokens. A node on the chain folds
+        SM100, SM103, SM107 and SM120 when the model pads tokens. A node on the chain folds
         its weights for it once they exist: here, on :meth:`set_token_padding`,
         and on :meth:`post_load_weights`, which ``load_state_dict`` also runs.
 
@@ -415,42 +430,76 @@ class TriangleMultiplicationNode(nn.Module):
             skip_create_weights=skip_create_weights,
         )
 
-        # Select a fused output gate only when the native widths are tuned.
-        self._dual_gemm_x0_x1_op = get_dual_gemm_x0_x1_op(
-            self.high_precision_dtype,
-            transpose_out=False,
-            N=self.dim,
-            K0=self.dim,
-            K1=self.hidden_dim,
+        self._ops_device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        self._select_dual_gemms(self._ops_device)
+        self._kf_ops: tuple[TrimulKFK1Op, TrimulKFK2Op, TrimulKFK3Op] | None = None
+        self._kf_folds: tuple[TrimulKFInputFold, TrimulKFOutputFold] | None = None
+        self.set_token_padding(pad_tokens)
+        self.register_load_state_dict_post_hook(_refold_after_load_state_dict)
+
+    def _select_dual_gemms(self, device: int | None) -> None:
+        """Select the regular projections under ``device``'s context, or vanilla without CUDA."""
+        paired_output_bias = self.g_out.has_bias == self.p_out.has_bias
+        output = (
+            get_dual_gemm_x0_x1_op(self.high_precision_dtype, N=self.dim, K0=self.dim, K1=self.hidden_dim)
+            if device is not None
+            else _invoke_vanilla_dual_gemm_x0_x1
         )
-        self._dual_gemm_x0_x1_residual_op = (
+        residual = (
             get_cute_dual_gemm_x0_x1_residual_op(
                 self.high_precision_dtype,
                 N=self.dim,
                 K0=self.dim,
                 K1=self.hidden_dim,
             )
-            if self.pair_mask_left_aligned
+            if device is not None and paired_output_bias and self.pair_mask_left_aligned
             else None
         )
         # Route interior-zero masks around CuTe's prefix-mask kernel.
-        self._dual_gemm_x_x_op_transpose = get_dual_gemm_x_x_op(
-            self.dtype,
-            transpose_out=True,
-            N=2 * self.hidden_dim,
-            K=self.dim,
-            pair_mask_left_aligned=self.pair_mask_left_aligned,
+        project = (
+            get_dual_gemm_x_x_op(
+                self.dtype,
+                transpose_out=True,
+                N=2 * self.hidden_dim,
+                K=self.dim,
+                pair_mask_left_aligned=self.pair_mask_left_aligned,
+            )
+            if device is not None
+            else _invoke_vanilla_dual_gemm_x_x
         )
+        # CuTe has one bias flag for both projections. cuEquivariance and vanilla take the biases independently.
+        if self.g_in.has_bias != self.p_in.has_bias and project in (
+            _invoke_cute_dual_gemm_x_x,
+            _invoke_cute_dual_gemm_x_x_masked,
+        ):
+            project = _invoke_vanilla_dual_gemm_x_x
+        self._dual_gemm_x0_x1_op = output
+        self._dual_gemm_x0_x1_residual_op = residual
+        self._dual_gemm_x_x_op_transpose = project
         # Only the CuTe backend takes the token extent from ``actual_seqlen``.
         # The others read it off ``mask``, which stays unpadded, so a padded
         # operand would not line up.
-        self._token_align_backend = self.pair_mask_left_aligned and (
-            get_cute_dual_gemm_x_x_op(self.dtype, N=2 * self.hidden_dim, K=self.dim, gate="sigmoid") is not None
-        )
-        self._kf_ops: tuple[TrimulKFK1Op, TrimulKFK2Op, TrimulKFK3Op] | None = None
-        self._kf_folds: tuple[TrimulKFInputFold, TrimulKFOutputFold] | None = None
-        self.set_token_padding(pad_tokens)
-        self.register_load_state_dict_post_hook(_refold_after_load_state_dict)
+        self._token_align_backend = project is _invoke_cute_dual_gemm_x_x
+
+    def _bind_device_ops(self, device: int | None) -> None:
+        """Reselect both paths on a move; a new K1 can require a different input fold."""
+        if device != self._ops_device:
+            with torch.cuda.device(device) if device is not None else nullcontext():
+                kf_ops = self._get_kf_ops() if self.pad_tokens and device is not None else None
+                self._select_dual_gemms(device)
+                self._ops_device = device
+                self._kf_ops = kf_ops
+                self._kf_folds = None
+
+    def _apply(self, fn: Callable, recurse: bool = True) -> nn.Module:
+        result = super()._apply(fn, recurse=recurse)
+        if recurse:
+            weight = self.norm_in.weight
+            device = weight.get_device() if weight.is_cuda and not isinstance(weight, FakeTensor) else None
+            if device != self._ops_device:
+                self._bind_device_ops(device)
+                self._prepare_kf_weights()
+        return result
 
     @property
     def kf_available(self) -> bool:
@@ -469,7 +518,8 @@ class TriangleMultiplicationNode(nn.Module):
         three for this node, which then folds its weights for them.
         """
         self.pad_tokens = enabled
-        self._kf_ops = self._get_kf_ops() if enabled else None
+        with torch.cuda.device(self._ops_device) if self._ops_device is not None else nullcontext():
+            self._kf_ops = self._get_kf_ops() if enabled and self._ops_device is not None else None
         self._prepare_kf_weights()
 
     def _get_kf_ops(self) -> tuple[TrimulKFK1Op, TrimulKFK2Op, TrimulKFK3Op] | None:
@@ -505,6 +555,12 @@ class TriangleMultiplicationNode(nn.Module):
         """
         projections = (self.p_in, self.g_in, self.p_out, self.g_out)
         if self._kf_ops is None or not all(layer._weights_created for layer in projections):
+            self._kf_folds = None
+            return
+        if any(
+            layer.weight.is_meta or isinstance(layer.weight, FakeTensor)
+            for layer in (*projections, self.norm_in, self.norm_out)
+        ):
             self._kf_folds = None
             return
         if device is None:
@@ -555,25 +611,32 @@ class TriangleMultiplicationNode(nn.Module):
         """Run the KF chain K1 -> K2 -> K3, or return ``None`` for the regular path.
 
         A call takes it when its token axes are 8-aligned, as model-level
-        padding guarantees. The row lengths are those the dual GEMMs use: the
-        node direction's lengths for K1 and the outgoing ones for the output,
-        or the mask's row counts for both when the metadata has none.
+        padding guarantees. Both K1 and the residual epilogue read original
+        (b, i) rows. Only K2 changes the contraction direction.
         """
+        if not x.is_cuda or isinstance(x, FakeTensor):
+            return None
+        self._bind_device_ops(x.get_device())
         if self._kf_ops is None:
             return None
         k1, k2, k3 = self._kf_ops
-        outgoing = self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING
-        out_seqlen = trimul_metadata.outgoing_actual_seqlen
-        k1_seqlen = out_seqlen if outgoing else trimul_metadata.incoming_actual_seqlen
-        if k1_seqlen is None or out_seqlen is None:
-            k1_seqlen = out_seqlen = (mask > 0).sum(-1, dtype=torch.int32)
-        if not k1.accepts(x, k1_seqlen):
+        seqlen = trimul_metadata.outgoing_actual_seqlen
+        if seqlen is None:
+            seqlen = (mask > 0).sum(-1, dtype=torch.int32)
+        if not k1.accepts(x, seqlen):
             return None
-        # the node folded its weights when they were built or loaded: refold only on another device
-        if self._kf_folds is None or self._kf_folds[0].device != x.device:
-            self._prepare_kf_weights(x.device)
-        fold_in, fold_out = self._kf_folds
-        a, b, stats = k1(x, k1_seqlen, fold_in, self.eps)
+        folds = self._kf_folds
+        if folds is None or folds[0].device != x.device:
+            with torch.cuda.device(x.device):
+                self._prepare_kf_weights(x.device)
+                folds = self._kf_folds
+                if folds is None:
+                    return None
+                if torch.cuda.is_current_stream_capturing():
+                    # Replay fills these tensors. Do not hand them to an eager caller before then.
+                    self._kf_folds = None
+        fold_in, fold_out = folds
+        a, b, stats = k1(x, seqlen, fold_in, self.eps)
         # Where K1 pads its planes, K2 writes the product at their pitch for a K3 that reads it.
         return k3(
             k2(a, b, pitched=k3.reads_pitch(x.shape[1], residual)),
@@ -582,7 +645,7 @@ class TriangleMultiplicationNode(nn.Module):
             stats,
             self.eps,
             residual=residual,
-            actual_seqlen=out_seqlen if residual else None,
+            actual_seqlen=seqlen if residual else None,
         )
 
     def _einsum_compute(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -607,11 +670,28 @@ class TriangleMultiplicationNode(nn.Module):
 
     def can_fuse_residual(self, x: torch.Tensor) -> bool:
         """Whether the residual matches the output gate's aligned layout."""
-        return (
+        if x.ndim != 4:
+            return False
+        if x.is_meta or isinstance(x, FakeTensor):
+            # Shape-only callers probe the configured dual GEMM before allocating actual pair storage.
+            return self._dual_gemm_x0_x1_residual_op is not None and all(
+                n % _GEMM_TOKEN_ALIGN == 0 for n in x.shape[1:3]
+            )
+        if not x.is_cuda:
+            return False
+        self._bind_device_ops(x.get_device())
+        if (
             self._dual_gemm_x0_x1_residual_op is not None
+            and x.dtype == self.high_precision_dtype
+            and x.shape[0] > 0
+            and 0 < x.shape[1] == x.shape[2]
             and x.shape[1] % _GEMM_TOKEN_ALIGN == 0
-            and x.shape[2] % _GEMM_TOKEN_ALIGN == 0
-        )
+            and x.shape[3] == self.dim
+            and x.is_contiguous()
+            and x.data_ptr() % 16 == 0
+        ):
+            return True
+        return self._kf_ops is not None and self._kf_ops[0].accepts_pair(x)
 
     def _output_gate(
         self,
@@ -663,22 +743,33 @@ class TriangleMultiplicationNode(nn.Module):
         x = self._ensure_dtype(x)
         tokens_i, tokens_j = x.shape[1], x.shape[2]
         outgoing = trimul_metadata.outgoing_actual_seqlen
-        incoming = trimul_metadata.incoming_actual_seqlen
         padded_outgoing = trimul_metadata.padded_outgoing_actual_seqlen
-        padded_incoming = trimul_metadata.padded_incoming_actual_seqlen
-        selected = outgoing if self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING else incoming
-        padded_selected = (
-            padded_outgoing if self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING else padded_incoming
-        )
+        check_storage = not x.is_meta and not isinstance(x, FakeTensor)
+        if outgoing is not None and not valid_row_lengths(
+            outgoing, x.device, x.shape[0] * tokens_i, check_storage=check_storage
+        ):
+            # The prefix metadata was unusable. Trust the original mask, not a cast or a reshape of those counts.
+            # Without a residual epilogue, the regular projections already take the mask directly.
+            outgoing = (
+                (mask > 0).sum(-1, dtype=torch.int32)
+                if residual and self._dual_gemm_x0_x1_residual_op is not None
+                else None
+            )
+            padded_outgoing = None
         use_token_pad = (
             self.align_contraction_tokens
             and self._token_align_backend
             and trimul_metadata.token_pad_multiple > 0
-            and padded_selected is not None
+            and padded_outgoing is not None
+            and valid_row_lengths(
+                padded_outgoing,
+                x.device,
+                x.shape[0] * _round_up(tokens_i, trimul_metadata.token_pad_multiple),
+                check_storage=check_storage,
+            )
         )
         token_pad = trimul_metadata.token_pad_multiple if use_token_pad else -1
-        actual_seqlen = padded_selected if use_token_pad else selected
-        output_actual_seqlen = padded_outgoing if use_token_pad else outgoing
+        actual_seqlen = padded_outgoing if use_token_pad else outgoing
         x = layer_norm_transpose(
             x,
             self.norm_in.weight,
@@ -714,11 +805,16 @@ class TriangleMultiplicationNode(nn.Module):
         )
 
         # Output gating
-        fuse_residual = residual and self.can_fuse_residual(residual_pair) and output_actual_seqlen is not None
+        fuse_residual = (
+            residual
+            and self._dual_gemm_x0_x1_residual_op is not None
+            and self.can_fuse_residual(residual_pair)
+            and actual_seqlen is not None
+        )
         out = self._output_gate(
             x_in.to(self.high_precision_dtype),
             x.to(self.high_precision_dtype),
-            actual_seqlen=output_actual_seqlen if fuse_residual else None,
+            actual_seqlen=actual_seqlen if fuse_residual else None,
             residual=residual_pair if fuse_residual else None,
         )
         if token_pad > 0:
@@ -727,6 +823,8 @@ class TriangleMultiplicationNode(nn.Module):
             out = out[:, :tokens_i, :tokens_j]
         if residual and not fuse_residual:
             out = residual_pair + out
+            if self._dual_gemm_x0_x1_residual_op is None and self.can_fuse_residual(residual_pair):
+                out.masked_fill_(~mask.bool().unsqueeze(-1), 0)
         return out
 
     def forward(
@@ -744,15 +842,12 @@ class TriangleMultiplicationNode(nn.Module):
             trimul_metadata: precomputed token padding and row lengths.
             residual: fuse ``x + update`` and the output mask when supported.
         """
-        kf_output = self._kf_forward_if_supported(x, mask, trimul_metadata, residual)
-        if kf_output is not None:
-            return kf_output
-        return self._forward_impl(
-            x,
-            mask,
-            trimul_metadata=trimul_metadata,
-            residual=residual,
-        )
+        switch_device = x.is_cuda and not isinstance(x, FakeTensor) and x.get_device() != torch.cuda.current_device()
+        with torch.cuda.device(x.device) if switch_device else nullcontext():
+            kf_output = self._kf_forward_if_supported(x, mask, trimul_metadata, residual)
+            if kf_output is not None:
+                return kf_output
+            return self._forward_impl(x, mask, trimul_metadata=trimul_metadata, residual=residual)
 
 
 def set_trimul_token_padding(module: nn.Module, enabled: bool) -> None:

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CUBIN-backed executable adapters for the SM90 and SM100/SM103 TriMul KF K3."""
+"""CUBIN-backed executable adapters for the Hopper and Blackwell TriMul KF K3."""
 
 from __future__ import annotations
 
@@ -29,10 +29,10 @@ from bionemo_ir._torch.utils.kernel import (
     tensor_s1_d0,
 )
 
-from ._config import STATS_VARIANTS
+from ._config import KERNEL_VARIANTS, STATS_VARIANTS
 
 #: The SM100/SM103 variants in the launcher's numbering.
-SM100_VARIANTS = ("K3_B0", "K3_B1", "K3_B2", "K3_B3")
+SM100_VARIANTS = KERNEL_VARIANTS["sm100"]
 
 
 class TrimulKFK3CubinExecutable(CuTeDSLKernelLibraryExecutable):
@@ -110,9 +110,10 @@ class TrimulKFK3CubinExecutable(CuTeDSLKernelLibraryExecutable):
         self._launcher.launch(self._config, params)
 
 
-class TrimulKFK3Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
-    """Match the SM100/SM103 CuTeDSL compiled-function call ABI, ``(prod, x, w_out, w_gate, vec, seqlen, out, n, nb,
-    eps)``, using the C++ launcher. The image reads a dense product and reduces its own row statistics."""
+class _TrimulKFK3DenseCubinExecutable(CuTeDSLKernelLibraryExecutable):
+    """Dense Blackwell source-call contract. The C++ launcher packs the image's distinct device ABI."""
+
+    _variants: tuple[str, ...]
 
     def __init__(
         self,
@@ -126,7 +127,7 @@ class TrimulKFK3Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
     ) -> None:
         try:
             config = launcher.make_kernel_config(
-                target_sm, launcher.DType.BFLOAT16, C, D, SM100_VARIANTS.index(kernel_variant), residual, False
+                target_sm, launcher.DType.BFLOAT16, C, D, self._variants.index(kernel_variant), residual, False
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
@@ -162,7 +163,7 @@ class TrimulKFK3Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
         if seqlen is not None:
             params.seqlen = tensor_s1_d0(library, seqlen)
         params.output = tensor_flat(library, output)
-        params.rows = nb * n * n
+        # Both dense ABIs derive the row count from n and nb. The SM90 rows field is only int32.
         params.n = n
         params.nb = nb
         params.eps = eps
@@ -170,3 +171,15 @@ class TrimulKFK3Sm100CubinExecutable(CuTeDSLKernelLibraryExecutable):
         params.prod_plane = n * n
         params.stream = current_stream_handle(x)
         self._launcher.launch(self._config, params)
+
+
+class TrimulKFK3Sm100CubinExecutable(_TrimulKFK3DenseCubinExecutable):
+    """SM100/SM103/SM107 dense K3 image."""
+
+    _variants = SM100_VARIANTS
+
+
+class TrimulKFK3Sm120CubinExecutable(_TrimulKFK3DenseCubinExecutable):
+    """SM120 dense K3 image."""
+
+    _variants = KERNEL_VARIANTS["sm120"]

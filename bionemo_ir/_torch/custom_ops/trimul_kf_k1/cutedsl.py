@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Source-or-CUBIN interface for the TriMul KF K1: SM90, SM100, SM103 and SM107 from source or packaged CUBINs."""
+"""Source-or-CUBIN interface for TriMul KF K1 on SM90, SM100/SM103/SM107 and SM120."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from bionemo_ir.logger import logger
 from ._config import (
     CENTRED_VARIANTS,
     KERNEL_ABIS,
+    PADDED_VARIANTS,
     TrimulKFK1Selection,
     TrimulKFK1Tile,
     anchors,
@@ -42,7 +43,7 @@ from ._config import (
     select,
     tiles,
 )
-from ._cubin import TrimulKFK1CubinExecutable, TrimulKFK1Sm100CubinExecutable
+from ._cubin import TrimulKFK1CubinExecutable, TrimulKFK1Sm100CubinExecutable, TrimulKFK1Sm120CubinExecutable
 
 __all__ = ["TrimulKFK1CuTe", "TrimulKFK1Output"]
 
@@ -50,8 +51,8 @@ __all__ = ["TrimulKFK1CuTe", "TrimulKFK1Output"]
 TILE_ROWS = 128
 #: Most rows, and positions per a/b plane, one launch addresses: TMA coordinates are int32.
 MAX_LAUNCH_ROWS = 2**31 - 1 - TILE_ROWS
-#: Kernel ABIs the packaged CUBIN library carries; the others run from source only.
-CUBIN_ABIS = frozenset({"sm90", "sm100"})
+#: Kernel ABIs the packaged launcher understands; a pre-refresh library may still lack individual images.
+CUBIN_ABIS = frozenset({"sm90", "sm100", "sm120"})
 #: Bumped when the compile contract of a source kernel changes outside the hashed kernel sources.
 _DISK_CACHE_VERSION = "trimul_kf_k1_cute_v1"
 
@@ -112,7 +113,6 @@ class TrimulKFK1CuTe(CuteKernelCache):
             major, minor = torch.cuda.get_device_capability()
             sm_version = major * 10 + minor
         self._sm_version = sm_version
-        self._num_sms: int | None = None
 
     @property
     def kernel_abi(self) -> str | None:
@@ -121,7 +121,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
 
     @property
     def chunks_batches(self) -> bool:
-        """Whether :meth:`run` spreads a call's batches over launches (SM90); SM100 launches once for every batch."""
+        """Whether :meth:`run` spreads a call's batches over launches (SM90); SM100 and SM120 launch once for every batch."""
         return self.kernel_abi == "sm90"
 
     def select(self, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
@@ -156,7 +156,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
         if not self._has_cubins():
             return False
         try:
-            if self.kernel_abi == "sm90":
+            if self.kernel_abi in {"sm90", "sm120"}:
                 for kernel_variant in sorted(set(entries.values())):
                     self._load_cubin_executable(self._key(C, D, kernel_variant), C, D, kernel_variant)
                 return True
@@ -180,8 +180,17 @@ class TrimulKFK1CuTe(CuteKernelCache):
 
     def supports(self, C: int, D: int, kernel_variant: str, ab_layout: str, tile: TrimulKFK1Tile | None = None) -> bool:
         """Whether this build writes ``ab_layout`` with ``kernel_variant`` (and, for ``K1_B0``, ``tile``)."""
+        if self.kernel_abi == "sm120":
+            return (
+                ab_layout == "dense"
+                and tile is None
+                and kernel_variant in (anchors(self._sm_version, C, D) or {}).values()
+                and self.ships(C, D)
+            )
         if ab_layout == "dense":
             return True
+        if kernel_variant not in PADDED_VARIANTS:
+            return False
         if not self.force_cubin():
             try:
                 load_source_module(__package__)
@@ -208,16 +217,18 @@ class TrimulKFK1CuTe(CuteKernelCache):
         ab_layout: str = "dense",
         tile: TrimulKFK1Tile | None = None,
     ) -> Any:
+        if not self._has_cubins():
+            mode = f"{FORCE_CUBIN_ENV}=1: " if self.force_cubin() else ""
+            raise RuntimeError(f"{mode}No trimul KF K1 CUBIN ABI for SM{self._sm_version}") from source_error
         if self.kernel_abi == "sm90":
 
             def make(library: Any, launcher: Any) -> Any:
                 return TrimulKFK1CubinExecutable(library, launcher, self._sm_version, C, D, kernel_variant, ab_layout)
         else:
+            adapter = TrimulKFK1Sm120CubinExecutable if self.kernel_abi == "sm120" else TrimulKFK1Sm100CubinExecutable
 
             def make(library: Any, launcher: Any) -> Any:
-                return TrimulKFK1Sm100CubinExecutable(
-                    library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, tile
-                )
+                return adapter(library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, tile)
 
         if not isinstance(TrimulKFK1CuTe._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
             # A source build cached under the key would pass for the CUBIN; only the library proves that one ships.
@@ -243,22 +254,24 @@ class TrimulKFK1CuTe(CuteKernelCache):
     ) -> Any:
         key = self._key(C, D, kernel_variant, ab_layout, tile)
         executable = TrimulKFK1CuTe._compiled_cache.get(key)
-        force_cubin = self.force_cubin()
-        if executable is not None and (not force_cubin or isinstance(executable, CuTeDSLKernelLibraryExecutable)):
+        if isinstance(executable, CuTeDSLKernelLibraryExecutable):
             return executable
-        if force_cubin:
-            TrimulKFK1CuTe._compiled_cache.pop(key, None)
+        if self.force_cubin():
             return self._load_cubin_executable(key, C, D, kernel_variant, ab_layout=ab_layout, tile=tile)
         try:
             source = load_source_module(__package__)
         except ImportError as source_error:
             return self._load_cubin_executable(key, C, D, kernel_variant, source_error, ab_layout, tile)
-
-        if self._num_sms is None:
-            self._num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        # A source wrapper is compiled on the operand's device, with that device's SM count baked into its grid.
+        device = torch.cuda.current_device()
+        source_key = (*key, "source", device)
+        executable = TrimulKFK1CuTe._compiled_cache.get(source_key)
+        if executable is not None:
+            return executable
+        num_sms = torch.cuda.get_device_properties(device).multi_processor_count
         # The key carries the ABI and every compile-time axis (an SM100 tile included); the kernel
         # sources are hashed into the cache directory, the host-side compile contract is the version.
-        disk_key = (_DISK_CACHE_VERSION, *key, self.kernel_abi)
+        disk_key = (_DISK_CACHE_VERSION, *key, self.kernel_abi, num_sms)
         executable = self.load_from_cache(disk_key)
         if executable is None:
             logger.info(
@@ -266,10 +279,10 @@ class TrimulKFK1CuTe(CuteKernelCache):
                 f"C={C}, D={D}{'' if tile is None else f', {tile}'}"
             )
             executable = source.compile_trimul_kf_k1_source(
-                self.compile, kernel_variant, C, D, self._num_sms, ab_layout, tile
+                self.compile, kernel_variant, C, D, num_sms, ab_layout, tile
             )
             self.save_to_cache(disk_key, executable)
-        TrimulKFK1CuTe._compiled_cache[key] = executable
+        TrimulKFK1CuTe._compiled_cache[source_key] = executable
         return executable
 
     def run(
@@ -285,7 +298,6 @@ class TrimulKFK1CuTe(CuteKernelCache):
         """Run ``selection``'s variant on ``x`` ``[B, N, N, C]``; the caller has validated the operands."""
         B, N, _, C = x.shape
         D = vec_in.shape[0] // 8
-        executable = self._get_or_compile(C, D, selection.kernel_variant, selection.ab_layout, selection.tile)
         P = selection.ab_pitch(N)
         planes = torch.empty((2, B, D, P, P), dtype=x.dtype, device=x.device)
         a, b = planes[..., :N, :N].unbind(0)
@@ -295,21 +307,21 @@ class TrimulKFK1CuTe(CuteKernelCache):
         seqlen = actual_seqlen.view(B * N)
         w_in = w_in.view(-1)
         w_gate_in = None if w_gate_in is None else w_gate_in.view(-1)
-        # Images built before K1 tiled each batch on its own tile the launch's rows flat.
-        flat_tiles = isinstance(executable, TrimulKFK1CubinExecutable) and executable.flat_tiles
-        # A source-backed launch takes its stream from the current device, not the operands'.
+        # The source compiler and launch wrapper both consult the current device.
         on_device = x.get_device() == torch.cuda.current_device()
-        if not self.chunks_batches:
-            # One launch for every batch: the tcgen05 kernels tile each batch on its own, and the
-            # op accepts no more than MAX_LAUNCH_ROWS positions in all, so int32 tile counts hold.
-            # K1_B0 addresses both plane sets from one buffer, K1_B1 takes a and b apart.
-            plane_args = (
-                (planes.view(-1),) if selection.kernel_variant == "K1_B0" else (planes[0].view(-1), planes[1].view(-1))
-            )
-            with contextlib.nullcontext() if on_device else torch.cuda.device(x.device):
-                launch_compiled_kernel(executable, x.view(-1), seqlen, w_in, w_gate_in, vec_in, *plane_args, N, B, eps)
-            return TrimulKFK1Output(a, b, stats)
         with contextlib.nullcontext() if on_device else torch.cuda.device(x.device):
+            executable = self._get_or_compile(C, D, selection.kernel_variant, selection.ab_layout, selection.tile)
+            if not self.chunks_batches:
+                # Blackwell tiles each batch independently. Only K1_B0 addresses both plane sets from one buffer.
+                plane_args = (
+                    (planes.view(-1),)
+                    if selection.kernel_variant == "K1_B0"
+                    else (planes[0].view(-1), planes[1].view(-1))
+                )
+                launch_compiled_kernel(executable, x.view(-1), seqlen, w_in, w_gate_in, vec_in, *plane_args, N, B, eps)
+                return TrimulKFK1Output(a, b, stats)
+            # Images built before K1 tiled each batch on its own tile the launch's rows flat.
+            flat_tiles = isinstance(executable, TrimulKFK1CubinExecutable) and executable.flat_tiles
             for b0, b1 in (batch_chunks if flat_tiles else launch_chunks)(B, N, P):
                 nb = b1 - b0
                 launch_compiled_kernel(

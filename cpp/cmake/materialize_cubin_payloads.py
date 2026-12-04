@@ -202,7 +202,7 @@ class _Sm90Spec:
 
 @dataclass(frozen=True)
 class _Sm100Spec:
-    """Native-SM100 launch record for Blackwell TMA kernels.
+    """Blackwell TMA geometry. The record describes tensor maps, not the device parameter ABI.
 
     ``clusters`` adds the cluster shape and scheduling policy a clustered launch
     (for example 2-SM ``tcgen05`` UMMA) needs; ``rank`` is the TMA rank.
@@ -221,6 +221,8 @@ class _Sm100Spec:
     optional: tuple[tuple[str, int | tuple[int, ...]], ...] = ()
     kernels: tuple[tuple[tuple[int, int, int], tuple[int, ...]], ...] = ()
     fp16_operands: tuple[tuple[str, str], ...] = ()
+    # The exact (operand, rank) pairs when a single-CTA SM120 ABI uses the same geometry record.
+    sm120: tuple[tuple[str, int], ...] = ()
 
     @property
     def declared_operands(self) -> tuple[str, ...]:
@@ -574,6 +576,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("split", _COUNT, "std::uint32_t split;", suffix="U", default=0),
             _Field("store_warps", _COUNT, "std::uint32_t store_warps;", suffix="U", default=0),
             _Field("epi_groups", _COUNT, "std::uint32_t epi_groups;", suffix="U", default=0),
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -602,6 +605,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             clusters=True,
             ranks=((3, 4), 2, 2),
             optional=(("planes", 4), ("a", (3, 4)), ("b", (3, 4))),
+            sm120=(("x", 3), ("w_proj", 2), ("w_gate", 2), ("a", 3), ("b", 3)),
         ),
     ),
     "trimul_kf_k2": _FamilySpec(
@@ -624,6 +628,14 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("cluster_n", _COUNT, "std::uint32_t cluster_n;", suffix="U", default=0),
             _Field("clc", _BOOL, "bool clc;", default=False),
             _Field("tail_w", _COUNT, "std::uint32_t tail_w;", suffix="U", default=0),
+            # Only SM120 dispatches on these axes; they are zero in older records.
+            _Field("tile_k", _COUNT, "std::uint32_t tile_k;", suffix="U", default=0),
+            _Field("stages", _COUNT, "std::uint32_t stages;", suffix="U", default=0),
+            _Field("warp_m", _COUNT, "std::uint32_t warp_m;", suffix="U", default=0),
+            _Field("warp_n", _COUNT, "std::uint32_t warp_n;", suffix="U", default=0),
+            _Field("blocks_per_sm", _COUNT, "std::uint32_t blocks_per_sm;", suffix="U", default=0),
+            _Field("epi_n", _COUNT, "std::uint32_t epi_n;", suffix="U", default=0),
+            _Field("epi_stages", _COUNT, "std::uint32_t epi_stages;", suffix="U", default=0),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -637,6 +649,14 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "cluster_n",
             "clc",
             "tail_w",
+            "tile_m",
+            "tile_k",
+            "stages",
+            "warp_m",
+            "warp_n",
+            "blocks_per_sm",
+            "epi_n",
+            "epi_stages",
         ),
         sm90=_Sm90Spec("enabled", ("a", "b", "prod"), rank=3),
         # K2_B2 also loads its narrow tails of b (b_tail) and of a (a_tail), b in a's place (b_as_a), and stores
@@ -647,6 +667,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             rank=3,
             clusters=True,
             optional=(("b_tail", 3), ("a_tail", 3), ("b_as_a", 3), ("prod_t", 3)),
+            sm120=(("a", 3), ("b", 3), ("prod", 3)),
         ),
     ),
     "trimul_kf_k3": _FamilySpec(
@@ -672,6 +693,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             ),
             # Every image published before the pitched product read a dense one.
             _Field("pitched", _BOOL, "bool pitched;", default=False),
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
         ),
         runtime_key=("is_bfloat16", "C", "D", "kernel_variant", "residual", "pitched"),
         # A weights-resident image stores its output from registers and records no output map. A pitched image
@@ -680,7 +702,13 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "enabled", ("prod", "x", "w_out", "w_gate"), ranks=((3, 4), (2, 3), 2, 2), optional=(("output", (2, 3)),)
         ),
         # The SM100 images read a dense (N * N, D, B) product and (N * N, C, B) x, and store the output the same way.
-        sm100=_Sm100Spec("enabled", ("prod", "x", "w_out", "w_gate", "output"), clusters=True, ranks=(3, 3, 2, 2, 3)),
+        sm100=_Sm100Spec(
+            "enabled",
+            ("prod", "x", "w_out", "w_gate", "output"),
+            clusters=True,
+            ranks=(3, 3, 2, 2, 3),
+            sm120=(("prod", 3), ("x", 3), ("w_out", 2), ("w_gate", 2), ("output", 3)),
+        ),
     ),
     # The SM90 image loads with cp.async, not TMA, so neither ABI records tensor maps.
     "window_attention": _FamilySpec(
@@ -1012,12 +1040,12 @@ def _validate_sm90_launch(spec: _Sm90Spec, value: object, where: str, dtype: str
 def _validate_sm100_launch(
     spec: _Sm100Spec, value: object, where: str, dtype: str, kernel_sm: int, launch_abi: str
 ) -> None:
-    if kernel_sm != 100:
+    if kernel_sm != 100 and not (spec.sm120 and kernel_sm == 120):
         if value is not None:
             _fail(f"{where} must be null for a non-SM100 kernel ABI")
         return
     if value is None:
-        _fail(f"{where} is required for an SM100 kernel ABI")
+        _fail(f"{where} is required for an SM{kernel_sm} kernel ABI")
     launch = _as_object(value, where)
     expected_keys = {"block_dims", "tma_descriptors"}
     if spec.clusters:
@@ -1031,9 +1059,16 @@ def _validate_sm100_launch(
     cluster = (1, 1, 1)
     if spec.clusters:
         cluster = tuple(_integer_array(launch["cluster_dims"], f"{where}.cluster_dims", length=3, minimum=1))
+        if kernel_sm == 120 and cluster != (1, 1, 1):
+            _fail(f"{where}.cluster_dims must be [1, 1, 1] for a single-CTA SM120 kernel")
         if _string(launch["cluster_scheduling_policy"], f"{where}.cluster_scheduling_policy") not in _CLUSTER_POLICY:
             _fail(f"{where}.cluster_scheduling_policy is unsupported")
     descriptors = _as_object(launch["tma_descriptors"], f"{where}.tma_descriptors")
+    if kernel_sm == 120:
+        _exact_keys(descriptors, {name for name, _ in spec.sm120}, f"{where}.tma_descriptors")
+        for name, rank in spec.sm120:
+            _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank)
+        return
     recorded_optional = set(descriptors) & {name for name, _ in spec.optional}
     _exact_keys(descriptors, set(spec.operands) | recorded_optional, f"{where}.tma_descriptors")
     ranks = spec.ranks or (spec.rank,) * len(spec.operands)

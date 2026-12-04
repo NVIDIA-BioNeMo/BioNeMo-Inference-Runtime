@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shipped TriMul KF K3 variants and their sequence anchors on SM90 and SM100/SM103/SM107.
+"""Shipped TriMul KF K3 variants and their sequence anchors on SM90, SM100/SM103/SM107 and SM120.
 
 One ``configs/C{C}_D{D}_sm{SM}.json`` bundle per output width ``C``, hidden width ``D`` and SM
 declares the ``kernel_abi`` and maps ``S=<anchor>`` keys to the K3 variant tuned for that token
@@ -54,11 +54,12 @@ from typing import Any, NamedTuple
 from bionemo_ir._torch.utils.kernel import get_config_file_name, load_kernel_configs
 
 CONFIGS_DIR = Path(__file__).with_name("configs")
-KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100"}
+KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
 #: The K3 variants of each kernel ABI.
 KERNEL_VARIANTS = {
     "sm90": ("K3_0", "K3_1", "K3_2", "K3_3", "K3_4"),
     "sm100": ("K3_B0", "K3_B1", "K3_B2", "K3_B3"),
+    "sm120": ("K3_S0", "K3_S1"),
 }
 #: Variants reading the input-LayerNorm row statistics K1 handed off.
 STATS_VARIANTS = frozenset({"K3_1", "K3_3", "K3_4"})
@@ -76,6 +77,11 @@ SM100_VARIANT_SHAPES = {
     "K3_B1": frozenset({(256, 256)}),
     "K3_B2": frozenset({(384, 256)}),
     "K3_B3": frozenset({(128, 128)}),
+}
+#: The ``(C, D)`` pairs each SM120 variant is built and validated for.
+SM120_VARIANT_SHAPES = {
+    "K3_S0": frozenset({(32, 32), (64, 64), (128, 128)}),
+    "K3_S1": frozenset({(256, 256), (384, 256)}),
 }
 _FILE_RE = re.compile(r"^C(?P<C>\d+)_D(?P<D>\d+)_sm(?P<sm>\d+)\.json$")
 _KEY_RE = re.compile(r"^S=(?P<bucket>[1-9]\d*)$")
@@ -135,6 +141,8 @@ def supports(kernel_variant: str, C: int, D: int) -> bool:
         return C % 128 == 0 and D % 64 == 0 and C >= 384 and D >= 256 and C + D <= 640
     if kernel_variant in SM100_VARIANT_SHAPES:
         return (C, D) in SM100_VARIANT_SHAPES[kernel_variant]
+    if kernel_variant in SM120_VARIANT_SHAPES:
+        return (C, D) in SM120_VARIANT_SHAPES[kernel_variant]
     return kernel_variant in KERNEL_VARIANTS["sm90"]
 
 
@@ -192,9 +200,9 @@ def _bundle_entries(sm: int, C: int, D: int, parse: Any = parse_configs) -> dict
     if bundle.kernel_variant is not None:
         raise ValueError(f"{bundle.source_path}: name the K3 variant per anchor, not per bundle")
     entries = parse_configs(bundle.configs, bundle.source_path, kernel_abi)
-    if kernel_abi == "sm100":
+    if kernel_abi in ("sm100", "sm120"):
         for variant in set(entries.values()):
-            if (C, D) not in SM100_VARIANT_SHAPES[variant]:
+            if not supports(variant, C, D):
                 raise ValueError(f"{bundle.source_path}: {variant} does not run C={C}, D={D}")
     return entries if parse is parse_configs else parse(bundle.configs, bundle.source_path, kernel_abi)
 

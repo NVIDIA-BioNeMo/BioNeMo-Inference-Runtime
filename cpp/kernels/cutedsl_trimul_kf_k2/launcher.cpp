@@ -39,6 +39,7 @@ namespace
 
 constexpr char kSM90LaunchAbi[] = "trimul_kf_k2_sm90_v1";
 constexpr char kSM100LaunchAbi[] = "trimul_kf_k2_sm100_v1";
+constexpr char kSM120LaunchAbi[] = "trimul_kf_k2_sm120_v1";
 /* Rows of a CTA pair's tile, and the column block K2_B2's tails complete. */
 constexpr std::uint64_t kPairTile = 256;
 /* Contraction k-block of every variant. */
@@ -95,6 +96,13 @@ std::int64_t matrices_span(
   return checked_add(checked_add(checked_mul(l - 1, plane, name), checked_mul(n - 1, pitch, name), name), cols, name);
 }
 
+std::int32_t checked_i32(std::uint64_t value, char const* name)
+{
+  if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+    throw std::invalid_argument(std::string(name) + " does not fit int32");
+  return static_cast<std::int32_t>(value);
+}
+
 void validate_image(KernelConfig const& config)
 {
   if (config.cubin.data == nullptr || config.cubin.size == 0)
@@ -110,6 +118,28 @@ void validate_image(KernelConfig const& config)
       "embedded CUBIN does not support configured device SM" + std::to_string(config.spec.target_sm));
   KernelSpec const& spec = config.spec;
   char const* const abi = config.cubin.launch_abi;
+  if (config.cubin.kernel_sm == 120 && abi != nullptr && std::strcmp(abi, kSM120LaunchAbi) == 0)
+  {
+    auto const& metadata = config.embedded_image->sm100;
+    if (!metadata.enabled)
+      throw std::invalid_argument("trimul KF K2 CUBIN is missing its SM120 launch metadata");
+    if (
+      spec.target_sm != 120 || (spec.kernel_variant != 0 && spec.kernel_variant != 1)
+      || (spec.tile_m != 64 && spec.tile_m != 128) || (spec.tile_n != 64 && spec.tile_n != 128)
+      || (spec.tile_k != 32 && spec.tile_k != 64) || spec.warp_m == 0 || spec.warp_m > 8 || spec.warp_n == 0
+      || spec.warp_n > 8 || spec.tile_m % (16 * spec.warp_m) != 0 || spec.epi_n == 0 || spec.tile_n % spec.epi_n != 0
+      || spec.epi_n % (16 * spec.warp_n) != 0 || spec.stages < 2 || (spec.epi_stages != 1 && spec.epi_stages != 2)
+      || (spec.blocks_per_sm != 1 && spec.blocks_per_sm != 2) || spec.num_threads > 1024
+      || spec.num_threads != 32 * (spec.warp_m * spec.warp_n + static_cast<std::uint32_t>(spec.kernel_variant))
+      || spec.cluster_m != 1 || spec.cluster_n != 1 || spec.dynamic || spec.clc || spec.tail_w != 0
+      || spec.defer_kmin != 0 || spec.split_epi)
+      throw std::invalid_argument("trimul KF K2 CUBIN has an invalid SM120 tile");
+    if (
+      metadata.block_dims[0] != spec.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1
+      || metadata.cluster_dims[0] != 1 || metadata.cluster_dims[1] != 1 || metadata.cluster_dims[2] != 1)
+      throw std::invalid_argument("trimul KF K2 CUBIN records inconsistent SM120 launch dimensions");
+    return;
+  }
   if (config.cubin.kernel_sm == 100 && abi != nullptr && std::strcmp(abi, kSM100LaunchAbi) == 0)
   {
     embedded::SM100LaunchInfo const& sm100 = config.embedded_image->sm100;
@@ -284,7 +314,7 @@ void launch_sm90(
   device_params.b_coord = coord;
   device_params.prod_coord = CoordTensorS3{
     {static_cast<std::int32_t>(n),
-     static_cast<std::int32_t>(checked_u32(static_cast<std::uint64_t>(prod_pitch), "trimul KF K2 product pitch")),
+     checked_i32(static_cast<std::uint64_t>(prod_pitch), "trimul KF K2 product pitch"),
      static_cast<std::int32_t>(l)}};
 
   std::int32_t const multiprocessor_count = cuda_multiprocessor_count_for_context(context);
@@ -312,9 +342,9 @@ void launch_sm90(
     std::uint64_t const m_clusters = ceil_div(m_tiles, pairs_columns ? 1 : cluster_m);
     std::uint64_t const n_clusters = ceil_div(n_tiles, pairs_columns ? cluster_m : 1);
     std::uint64_t const work_units = m_clusters * n_clusters * static_cast<std::uint64_t>(l);
-    device_params.schedule[0] = static_cast<std::int32_t>(checked_u32(m_clusters, "trimul KF K2 row clusters"));
-    device_params.schedule[1] = static_cast<std::int32_t>(checked_u32(n_clusters, "trimul KF K2 column clusters"));
-    device_params.schedule[2] = static_cast<std::int32_t>(checked_u32(work_units, "trimul KF K2 work units"));
+    device_params.schedule[0] = checked_i32(m_clusters, "trimul KF K2 row clusters");
+    device_params.schedule[1] = checked_i32(n_clusters, "trimul KF K2 column clusters");
+    device_params.schedule[2] = checked_i32(work_units, "trimul KF K2 work units");
     std::uint64_t clusters = 0;
     if (spec.dynamic)
     {
@@ -340,8 +370,8 @@ void launch_sm90(
      */
     std::uint64_t const num_tiles = m_tiles * n_tiles * static_cast<std::uint64_t>(l);
     std::uint64_t const grid = std::min(num_tiles, sms) / cluster_n * cluster_n;
-    device_params.schedule[0] = static_cast<std::int32_t>(checked_u32(m_tiles, "trimul KF K2 row tiles"));
-    device_params.schedule[1] = static_cast<std::int32_t>(checked_u32(num_tiles, "trimul KF K2 tile count"));
+    device_params.schedule[0] = checked_i32(m_tiles, "trimul KF K2 row tiles");
+    device_params.schedule[1] = checked_i32(num_tiles, "trimul KF K2 tile count");
     launch_config.grid_x = checked_u32(grid / cluster_n, "trimul KF K2 grid.x");
     launch_config.grid_y = cluster_n;
     launch_config.grid_z = 1;
@@ -359,7 +389,7 @@ void launch_sm90(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(trimul_kf_k2_sm90)");
 }
 
-abi::SM100FastDivmod make_sm100_fast_divmod(std::uint64_t divisor_u64)
+abi::FastDivmod make_fast_divmod(std::uint64_t divisor_u64)
 {
   if (divisor_u64 == 0 || divisor_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
     throw std::invalid_argument("trimul KF K2 tile-count divisor must be a positive int32");
@@ -375,7 +405,7 @@ abi::SM100FastDivmod make_sm100_fast_divmod(std::uint64_t divisor_u64)
   if (multiplier > std::numeric_limits<std::uint32_t>::max())
     throw std::overflow_error("trimul KF K2 fast-divmod multiplier overflow");
   std::uint8_t const shift_right_1 = static_cast<std::uint8_t>(std::min(log2, 1U));
-  return abi::SM100FastDivmod{
+  return abi::FastDivmod{
     static_cast<std::int32_t>(value),
     static_cast<std::uint32_t>(multiplier),
     shift_right_1,
@@ -383,11 +413,29 @@ abi::SM100FastDivmod make_sm100_fast_divmod(std::uint64_t divisor_u64)
   };
 }
 
-std::int32_t checked_i32(std::uint64_t value, char const* name)
+/* SM100 and SM120 take the same operand views: two pitched planes and a dense product. */
+std::int64_t validate_dense_product(LaunchParams const& params, CUcontext context)
 {
-  if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
-    throw std::invalid_argument(std::string(name) + " does not fit int32");
-  return static_cast<std::int32_t>(value);
+  std::int32_t const device = cuda_device_for_context(context);
+  std::int64_t const n = params.n;
+  std::int64_t const l = params.l;
+  std::int64_t const pitch = params.ab_pitch;
+  std::int64_t const plane = params.ab_plane;
+  if (n <= 0 || l <= 0)
+    throw std::invalid_argument("trimul KF K2 needs positive n and l");
+  if (n % 8 != 0)
+    throw std::invalid_argument("trimul KF K2 needs n a multiple of 8");
+  validate_strides(n, pitch, plane, "a/b");
+  std::int64_t const nn = checked_mul(n, n, "trimul KF K2 product plane");
+  if (params.prod_pitch != 0 && params.prod_pitch != n)
+    throw std::invalid_argument("trimul KF K2 writes a dense product: its row pitch must be n");
+  if (params.prod_plane != 0 && params.prod_plane != nn)
+    throw std::invalid_argument("trimul KF K2 writes a dense product: its plane stride must be n * n");
+  std::int64_t const ab_span = matrices_span(n, n, l, pitch, plane, "trimul KF K2 a/b span");
+  validate_span(params.a, ab_span, device, "a");
+  validate_span(params.b, ab_span, device, "b");
+  validate_span(params.prod, checked_mul(l, nn, "trimul KF K2 prod span"), device, "prod");
+  return nn;
 }
 
 /* The SM100/SM103 K2 on CTA tiles (K2_B0) or CTA-pair tiles (K2_B1, K2_B2), writing a dense product. Each
@@ -402,26 +450,12 @@ void launch_sm100(
   CUcontext context,
   std::uint32_t smem_bytes)
 {
-  std::int32_t const device = cuda_device_for_context(context);
   KernelSpec const& spec = config.spec;
+  std::int64_t const nn = validate_dense_product(params, context);
   std::int64_t const n = params.n;
   std::int64_t const l = params.l;
   std::int64_t const pitch = params.ab_pitch;
   std::int64_t const plane = params.ab_plane;
-  if (n <= 0 || l <= 0)
-    throw std::invalid_argument("trimul KF K2 needs positive n and l");
-  if (n % 8 != 0)
-    throw std::invalid_argument("SM100 trimul KF K2 needs n a multiple of 8");
-  validate_strides(n, pitch, plane, "a/b");
-  std::int64_t const nn = checked_mul(n, n, "trimul KF K2 product plane");
-  if (params.prod_pitch != 0 && params.prod_pitch != n)
-    throw std::invalid_argument("SM100 trimul KF K2 writes a dense product: its row pitch must be n");
-  if (params.prod_plane != 0 && params.prod_plane != nn)
-    throw std::invalid_argument("SM100 trimul KF K2 writes a dense product: its plane stride must be n * n");
-  std::int64_t const ab_span = matrices_span(n, n, l, pitch, plane, "trimul KF K2 a/b span");
-  validate_span(params.a, ab_span, device, "a");
-  validate_span(params.b, ab_span, device, "b");
-  validate_span(params.prod, checked_mul(l, nn, "trimul KF K2 prod span"), device, "prod");
 
   embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
@@ -465,8 +499,8 @@ void launch_sm100(
     std::uint64_t const tiles_m = ceil_div(un, spec.tile_m);
     std::uint64_t const tiles_n = ceil_div(un, static_cast<std::uint64_t>(spec.tile_n) * spec.cluster_n);
     std::uint64_t const work_units = tiles_m * tiles_n * ul;
-    device_params.tiles_m = make_sm100_fast_divmod(tiles_m);
-    device_params.tiles_n = make_sm100_fast_divmod(tiles_n);
+    device_params.tiles_m = make_fast_divmod(tiles_m);
+    device_params.tiles_n = make_fast_divmod(tiles_n);
     device_params.work_units = checked_i32(work_units, "trimul KF K2 work units");
     clusters = static_clusters(work_units);
   }
@@ -538,23 +572,69 @@ void launch_sm100(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(trimul_kf_k2_sm100)");
 }
 
+void launch_sm120(cubin_kernel_t loaded, KernelConfig const& config, LaunchParams const& params, CUcontext context)
+{
+  KernelSpec const& spec = config.spec;
+  auto const& metadata = config.embedded_image->sm100;
+  std::int64_t const nn = validate_dense_product(params, context);
+  std::int32_t const n = params.n;
+  std::int32_t const l = params.l;
+
+  abi::SM120Params p{};
+  auto const encode
+    = [](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  {
+    encode_tma_descriptor(descriptor, info, tma_data_type(true), source, name);
+    /* CuTeDSL 4.8 lowers two non_exec_tiled_tma_load<sm_90> atoms and a non_exec_tiled_tma_store.
+     * Captured low 64 bytes: byte 8 is tagged for all three, byte 10 for spans >= 65536 elements,
+     * including pitched inputs whose ordinary encoded descriptor does not already carry that bit.
+     */
+    finalize_sm90_tma_atom(descriptor, sm90_tma_operation_tag(source));
+  };
+  encode(p.a_tma, metadata.a, matrices_source(params.a, n, l, params.ab_pitch, params.ab_plane, !spec.outgoing), "a");
+  encode(p.b_tma, metadata.b, matrices_source(params.b, n, l, params.ab_pitch, params.ab_plane, !spec.outgoing), "b");
+  encode(p.prod_tma, metadata.prod, matrices_source(params.prod, n, l, n, nn, false), "prod");
+  p.coord = CoordTensorS3{{n, n, l}};
+  p.l = l;
+  auto const un = static_cast<std::uint64_t>(n);
+  std::uint64_t const tm = ceil_div(un, spec.tile_m);
+  std::uint64_t const tn = ceil_div(un, spec.tile_n);
+  p.tiles_m = checked_i32(tm, "trimul KF K2 row tiles");
+  p.tiles_n = checked_i32(tn, "trimul KF K2 column tiles");
+  p.k_blocks = checked_i32(ceil_div(un, spec.tile_k), "trimul KF K2 k blocks");
+  p.div_plane = make_fast_divmod(tm * tn);
+  p.div_m = make_fast_divmod(tm);
+  std::uint64_t const tiles = tm * tn * static_cast<std::uint64_t>(l);
+  p.total_tiles = checked_i32(tiles, "trimul KF K2 tile count");
+  auto kernel_params = abi::sm120_kernel_params(p);
+
+  std::int32_t const sms = cuda_multiprocessor_count_for_context(context);
+  if (sms <= 0)
+    throw std::invalid_argument("current CUDA device has no active multiprocessors");
+  cubin_launch_config_t launch_config{};
+  launch_config.grid_x
+    = checked_u32(std::min(tiles, static_cast<std::uint64_t>(sms) * spec.blocks_per_sm), "trimul KF K2 grid.x");
+  launch_config.grid_y = launch_config.grid_z = 1;
+  launch_config.block_x = spec.num_threads;
+  launch_config.block_y = launch_config.block_z = 1;
+  launch_config.cluster_x = launch_config.cluster_y = launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = dynamic_smem_bytes(config);
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+  /* As in the source wrapper: no programmatic dependent launch, including on CUDA-graph replay. */
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params.data(), nullptr),
+    "launch_cubin_kernel(trimul_kf_k2_sm120)");
+}
+
 KernelSpec make_kernel_spec(embedded::CubinImage const& image)
 {
   return KernelSpec{
-    image.cubin.target_sm,
-    image.cubin.kernel_sm,
-    image.outgoing,
-    image.kernel_variant,
-    image.tile_m,
-    image.tile_n,
-    image.cluster_m,
-    image.defer_kmin,
-    image.split_epi,
-    image.num_threads,
-    image.dynamic,
-    image.cluster_n,
-    image.clc,
-    image.tail_w,
+    image.cubin.target_sm, image.cubin.kernel_sm, image.outgoing,   image.kernel_variant, image.tile_m,
+    image.tile_n,          image.cluster_m,       image.defer_kmin, image.split_epi,      image.num_threads,
+    image.dynamic,         image.cluster_n,       image.clc,        image.tail_w,         image.tile_k,
+    image.stages,          image.warp_m,          image.warp_n,     image.blocks_per_sm,  image.epi_n,
+    image.epi_stages,
   };
 }
 
@@ -578,10 +658,10 @@ embedded::CubinImage const& find_embedded_cubin(
   {
     embedded::CubinImage const& image = registry.images[index];
     if (
-      cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16 && image.outgoing == outgoing
-      && image.kernel_variant == kernel_variant && image.tile_n == tile_n && image.cluster_m == cluster_m
-      && image.defer_kmin == defer_kmin && image.split_epi == split_epi && image.dynamic == dynamic
-      && image.cluster_n == cluster_n && image.clc == clc && image.tail_w == tail_w)
+      image.cubin.kernel_sm != 120 && cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16
+      && image.outgoing == outgoing && image.kernel_variant == kernel_variant && image.tile_n == tile_n
+      && image.cluster_m == cluster_m && image.defer_kmin == defer_kmin && image.split_epi == split_epi
+      && image.dynamic == dynamic && image.cluster_n == cluster_n && image.clc == clc && image.tail_w == tail_w)
       return image;
   }
   throw std::invalid_argument(
@@ -639,6 +719,36 @@ KernelConfig make_kernel_config(
   return KernelConfig{make_kernel_spec(image), dtype, image.cubin, &image};
 }
 
+KernelConfig make_sm120_kernel_config(
+  std::int32_t target_sm,
+  DType dtype,
+  bool outgoing,
+  std::int32_t kernel_variant,
+  std::uint32_t tile_m,
+  std::uint32_t tile_n,
+  std::uint32_t tile_k,
+  std::uint32_t stages,
+  std::uint32_t warp_m,
+  std::uint32_t warp_n,
+  std::uint32_t blocks_per_sm,
+  std::uint32_t epi_n,
+  std::uint32_t epi_stages)
+{
+  auto const registry = embedded::registry();
+  for (std::size_t index = 0; index < registry.count; ++index)
+  {
+    auto const& image = registry.images[index];
+    if (
+      image.cubin.kernel_sm == 120 && cubin_supports_sm(image.cubin, target_sm)
+      && image.is_bfloat16 == (dtype == DType::kBFloat16) && image.outgoing == outgoing
+      && image.kernel_variant == kernel_variant && image.tile_m == tile_m && image.tile_n == tile_n
+      && image.tile_k == tile_k && image.stages == stages && image.warp_m == warp_m && image.warp_n == warp_n
+      && image.blocks_per_sm == blocks_per_sm && image.epi_n == epi_n && image.epi_stages == epi_stages)
+      return KernelConfig{make_kernel_spec(image), dtype, image.cubin, &image};
+  }
+  throw std::invalid_argument("No embedded trimul KF K2 CUBIN for the requested SM120 tile and direction");
+}
+
 void launch(KernelConfig const& config, LaunchParams const& params)
 {
   validate_image(config);
@@ -651,7 +761,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       + std::to_string(device_sm));
   }
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (config.cubin.kernel_sm == 100)
+  if (config.cubin.kernel_sm == 120)
+    launch_sm120(loaded, config, params, context);
+  else if (config.cubin.kernel_sm == 100)
     launch_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
   else
     launch_sm90(loaded, config, params, context, dynamic_smem_bytes(config));

@@ -14,11 +14,12 @@
 # limitations under the License.
 """TriMul KF custom ops: the K1 -> K2 -> K3 chain against the fp32 reference.
 
-SM90, SM100 and SM103 run it from source and from CUBINs.
+SM90, SM100, SM103, SM107 and SM120 run it from source and from CUBINs.
 """
 
 from __future__ import annotations
 
+import ast
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -41,9 +42,16 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _cubin as k3_cubin
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import cutedsl as k3_cutedsl
 from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryExecutable, CuTeDSLKernelVariantUnavailable
 from bionemo_ir._torch.utils.kernel import _cutedsl_kernel_library as library_runtime
-from tests._torch import SM_VERSION, cutedsl_test_modes, require_cubin_library, skip_if_not_sm90
+from tests._torch import (
+    SM_VERSION,
+    cutedsl_test_modes,
+    require_cubin_library,
+    skip_if_not_sm90,
+    source_module_available,
+)
 
-_CUTEDSL_MODES = cutedsl_test_modes("bionemo_ir._torch.custom_ops.trimul_kf_k1._source")
+_SOURCE = "bionemo_ir._torch.custom_ops.trimul_kf_k1._source"
+_CUTEDSL_MODES = ("cubin",) if k1_cutedsl.TrimulKFK1CuTe.force_cubin() else cutedsl_test_modes(_SOURCE)
 _BACKENDS = (
     (k1_cutedsl.TrimulKFK1CuTe, k1_cutedsl),
     (k2_cutedsl.TrimulKFK2CuTe, k2_cutedsl),
@@ -146,13 +154,14 @@ def library_carries(family: str, sm: int) -> bool:
         library = library_runtime._load_kernel_library()
     except library_runtime.CuTeDSLKernelLibraryUnavailable:
         return False
-    return any(spec.target_sm == sm for spec in getattr(library, family).kernel_specs())
+    launcher = getattr(library, family, None)
+    return launcher is not None and any(spec.target_sm == sm for spec in launcher.kernel_specs())
 
 
 def _skip_unless_chain_runs(mode: str) -> None:
-    """Skip unless this GPU runs the chain in ``mode``: SM100, SM103 and SM107 run CUBINs once the corpus carries
-    them."""
-    if SM_VERSION in (100, 103, 107):
+    """Skip unless this GPU runs the chain in ``mode``: SM100, SM103, SM107 and SM120 run CUBINs once the corpus
+    carries them."""
+    if SM_VERSION in (100, 103, 107, 120):
         if mode == "cubin" and not all(library_carries(f"trimul_kf_k{k}", SM_VERSION) for k in (1, 2, 3)):
             pytest.skip(f"this build's CUBIN library carries no SM{SM_VERSION} TriMul KF images")
         return
@@ -161,7 +170,8 @@ def _skip_unless_chain_runs(mode: str) -> None:
 
 def _skip_unless_ops_run() -> None:
     """Skip unless this GPU runs the ops in the mode the environment selects."""
-    _skip_unless_chain_runs("cubin" if k1_cutedsl.TrimulKFK1CuTe.force_cubin() else "source")
+    needs_library = k1_cutedsl.TrimulKFK1CuTe.force_cubin() or not source_module_available(_SOURCE)
+    _skip_unless_chain_runs("cubin" if needs_library else "source")
 
 
 def _assert_dispatched(caches: list[dict], mode: str) -> None:
@@ -565,9 +575,9 @@ _BITWISE_CASES = [
 @pytest.mark.parametrize("case", _BITWISE_CASES, ids=_case_id)
 def test_cubin_chain_matches_source_chain_bitwise(case, monkeypatch):
     """Both paths run the same machine code, so their outputs agree bit for bit."""
-    skip_if_not_sm90()
     if set(_CUTEDSL_MODES) != {"source", "cubin"}:
         pytest.skip("needs BIOIR_TEST_CUTEDSL_MODES=source,cubin")
+    _skip_unless_chain_runs("cubin")
     B, N, C, D, outgoing, has_bias, residual, lengths = case
     _skip_without_room(B, N, C, D, outputs=2, reference=False)
     problem = _problem(B, N, C, has_bias, lengths, D=D)
@@ -896,6 +906,8 @@ def test_shipped_shapes():
     shapes = {(32, 32), (64, 64), (128, 128), (256, 256), (384, 256)}
     assert k1_config.shipped_shapes(90) == shapes == k3_config.shipped_shapes(90)
     assert k2_config.shipped_widths(90) == {32, 64, 128, 256}
+    assert k1_config.shipped_shapes(120) == shapes == k3_config.shipped_shapes(120)
+    assert k2_config.shipped_widths(120) == {32, 64, 128, 256}
     assert k1_config.shipped_shapes(80) == frozenset()
 
 
@@ -1043,7 +1055,7 @@ class _LibraryImage(CuTeDSLKernelLibraryExecutable):
     """Stands in for an executable the CUBIN library built."""
 
 
-@pytest.mark.parametrize("sm", [90, 100, 103])
+@pytest.mark.parametrize("sm", [90, 100, 103, 107, 120])
 @pytest.mark.parametrize(
     ("backend", "module", "shape"),
     [
@@ -1088,6 +1100,16 @@ def test_forced_cubin_ships_only_what_the_library_carries(
     cache.update(dict.fromkeys(keys, _SourceBuild()))
     assert op.ships(*shape)
     assert all(isinstance(cache[key], _LibraryImage) for key in keys)
+
+
+def test_sm120_unforced_stripped_build_requires_actual_images(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing source adapter implies library mode even if the user did not force it."""
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    monkeypatch.setattr(f"{__name__}.SM_VERSION", 120)
+    monkeypatch.setattr(f"{__name__}.source_module_available", lambda _: False)
+    monkeypatch.setattr(f"{__name__}.library_carries", lambda *_: False)
+    with pytest.raises(pytest.skip.Exception, match="no SM120"):
+        _skip_unless_ops_run()
 
 
 class _DenseLaunchParams:
@@ -1238,8 +1260,9 @@ def test_source_kernels_never_request_programmatic_dependent_launch():
     capture from a plain launch. The CUBIN launcher decides per launch and
     keeps PDL everywhere except capture.
     """
+    if not source_module_available(_SOURCE):
+        pytest.skip("inspects private kernel launch sites")
     sources = Path(dsl_kernels.__file__).parent / "cute"
-    checked = 0
     for name in (
         "sm90_trimul_kf_k1",
         "sm90_trimul_kf_k2",
@@ -1247,12 +1270,19 @@ def test_source_kernels_never_request_programmatic_dependent_launch():
         "sm100_trimul_kf_k1",
         "sm100_trimul_kf_k2",
         "sm100_trimul_kf_k3",
+        "sm120_trimul_kf_k1",
+        "sm120_trimul_kf_k2",
+        "sm120_trimul_kf_k3",
     ):
-        text = (sources / f"{name}.py").read_text()
-        assert "use_pdl=False," in text, f"{name} should launch without PDL"
-        assert "use_pdl=True" not in text, f"{name} requests PDL, which breaks CUDA graph replay"
-        checked += text.count("use_pdl=")
-    assert checked == 17, f"expected the chains' 17 launch sites (9 on SM90, 8 on SM100), found {checked}"
+        launches = [
+            call
+            for call in ast.walk(ast.parse((sources / f"{name}.py").read_text()))
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "launch"
+        ]
+        assert launches, f"{name} has no device launch"
+        for call in launches:
+            pdl = next((kw.value for kw in call.keywords if kw.arg == "use_pdl"), None)
+            assert isinstance(pdl, ast.Constant) and pdl.value is False, f"{name}:{call.lineno} must disable PDL"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

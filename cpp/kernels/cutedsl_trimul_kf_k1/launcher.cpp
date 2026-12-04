@@ -36,6 +36,7 @@ namespace
 
 constexpr char kSM90LaunchAbi[] = "trimul_kf_k1_sm90_v4";
 constexpr char kSM100LaunchAbi[] = "trimul_kf_k1_sm100_v1";
+constexpr char kSM120LaunchAbi[] = "trimul_kf_k1_sm120_v1";
 /* The SM100 K1_B0 variant, whose image carries a tile; K1_B1 is variant 1. */
 constexpr std::int32_t kSM100TiledVariant = 0;
 /* Rows per K1 tile, which the persistent CTAs stride over; a tile never straddles two batches. */
@@ -145,6 +146,25 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("trimul KF K1 CUBIN records a cluster its tile does not launch");
     if ((tiled ? sm100.planes.rank : sm100.a.rank) == 0)
       throw std::invalid_argument("trimul KF K1 CUBIN is missing its a/b store TMA metadata");
+    return;
+  }
+  if (config.cubin.kernel_sm == 120 && abi != nullptr && std::strcmp(abi, kSM120LaunchAbi) == 0)
+  {
+    auto const& launch = config.embedded_image->sm100;
+    if (
+      spec.target_sm != 120 || spec.kernel_variant < 0 || spec.kernel_variant > 1 || spec.padded
+      || !(spec.tile == KernelTile{}) || !launch.enabled || config.cubin.non_portable_cluster_size_allowed)
+      throw std::invalid_argument("trimul KF K1 CUBIN has an invalid dense SM120 variant");
+    if (
+      launch.x.rank != 3 || launch.w_proj.rank != 2 || launch.w_gate.rank != 2 || launch.a.rank != 3
+      || launch.b.rank != 3 || launch.planes.rank != 0 || launch.x.box_dims[1] == 0 || launch.w_proj.box_dims[1] == 0
+      || static_cast<std::uint32_t>(spec.D) % launch.w_proj.box_dims[1] != 0)
+      throw std::invalid_argument("trimul KF K1 CUBIN has invalid SM120 tensor maps");
+    if (
+      spec.blocks_per_sm == 0 || launch.block_dims[0] != spec.num_threads || launch.block_dims[1] != 1
+      || launch.block_dims[2] != 1 || launch.cluster_dims[0] != 1 || launch.cluster_dims[1] != 1
+      || launch.cluster_dims[2] != 1)
+      throw std::invalid_argument("trimul KF K1 CUBIN has invalid SM120 persistent grid metadata");
     return;
   }
   throw std::invalid_argument("trimul KF K1 CUBIN has an incompatible launch ABI");
@@ -343,12 +363,13 @@ KernelTile image_tile(embedded::CubinImage const& image)
   };
 }
 
-/* The SM100/SM103 K1: x as dense (n * n, C, nb) rows, or padded row chunks, (n, C, n, nb) for K1_B0 and
+/* Blackwell K1: x as dense (n * n, C, nb) rows, or padded row chunks, (n, C, n, nb) for K1_B0 and
  * (n, C, nb * n) for K1_B1; the weights as [2D, C] matrices; and the planes as K1_B0's (n * P, D, a|b, nb)
  * view of one buffer, or K1_B1's separate (n * n, D, nb) or, padded, (n, D, n, nb) views. One launch
- * covers every batch.
+ * covers every batch. Both SM120 variants share the dense layout and map encoding with K1_B1, but use
+ * different tile sizes, grid geometry and device parameter banks.
  */
-void launch_k1_sm100(
+void launch_k1_blackwell(
   cubin_kernel_t loaded,
   KernelConfig const& config,
   LaunchParams const& params,
@@ -357,7 +378,9 @@ void launch_k1_sm100(
 {
   std::int32_t const device = cuda_device_for_context(context);
   KernelSpec const& spec = config.spec;
-  bool const tiled = spec.kernel_variant == kSM100TiledVariant;
+  embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
+  bool const sm120 = spec.kernel_sm == 120;
+  bool const tiled = !sm120 && spec.kernel_variant == kSM100TiledVariant;
   std::int64_t const C = spec.C;
   std::int64_t const D = spec.D;
   std::int64_t const n = params.n;
@@ -374,7 +397,8 @@ void launch_k1_sm100(
    * plane rows in pairs of 64-position chunks, which is the same ceil(n * P / 128).
    */
   static_assert(2 * kAbChunk == static_cast<std::int64_t>(kTileRows));
-  std::uint64_t const tiles_per_batch = ceil_div(static_cast<std::uint64_t>(ab_positions), kTileRows);
+  std::uint64_t const tile_rows = sm120 ? metadata.x.box_dims[1] : kTileRows;
+  std::uint64_t const tiles_per_batch = ceil_div(static_cast<std::uint64_t>(ab_positions), tile_rows);
   if (rows > kMaxLaunchRows || checked_mul(nb, ab_positions, "trimul KF K1 a/b") > kMaxLaunchRows)
   {
     throw std::invalid_argument(
@@ -399,9 +423,8 @@ void launch_k1_sm100(
     validate_flat(params.b, ab_elements, 16, device, "b");
   }
 
-  embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
-  abi::SM100Params device_params{};
+  abi::BlackwellParams device_params{};
   auto const encode
     = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
   {
@@ -465,6 +488,7 @@ void launch_k1_sm100(
     throw std::invalid_argument("current CUDA device has no active multiprocessors");
   std::uint64_t const ctas = tiled ? spec.tile.ctas : 1U;
   std::uint64_t grid_x = 0;
+  std::uint64_t grid_y = 1;
   if (tiled)
   {
     /* A work tile is one CTA tile, or a pair of a batch's consecutive tiles for a CTA pair, of 2D / bnc
@@ -494,18 +518,23 @@ void launch_k1_sm100(
     std::uint64_t const num_tiles = tiles_per_batch * static_cast<std::uint64_t>(nb);
     device_params.per_batch = checked_i32(tiles_per_batch, "trimul KF K1 tiles per batch");
     device_params.total = checked_i32(num_tiles, "trimul KF K1 tiles");
-    grid_x = std::min<std::uint64_t>(num_tiles, static_cast<std::uint64_t>(multiprocessor_count));
+    std::uint64_t const max_ctas = static_cast<std::uint64_t>(multiprocessor_count) * (sm120 ? spec.blocks_per_sm : 1U);
+    grid_x = std::min(num_tiles, max_ctas);
+    if (sm120 && spec.kernel_variant == 1)
+    {
+      /* CTA (x,y) owns row tiles x::grid.x and channel groups y::grid.y. Double the split until the
+       * rows and groups fill the SMs, capped at 2D / BN. The device argument still counts only row tiles.
+       */
+      std::uint64_t const groups = 2 * static_cast<std::uint64_t>(D) / metadata.w_proj.box_dims[1];
+      std::uint64_t const splits = ceil_div(static_cast<std::uint64_t>(multiprocessor_count), num_tiles);
+      while (grid_y < splits && grid_y < groups)
+        grid_y = std::min(2 * grid_y, groups);
+    }
   }
-
-  void* kernel_params[abi::kSM100MaxParameterCount]{};
-  std::size_t const parameter_count
-    = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, spec.padded, kernel_params);
-  if (parameter_count != abi::sm100_parameter_count(spec.kernel_variant))
-    throw std::logic_error("trimul KF K1 SM100 parameter packer produced the wrong ABI count");
 
   cubin_launch_config_t launch_config{};
   launch_config.grid_x = checked_u32(grid_x, "trimul KF K1 grid.x");
-  launch_config.grid_y = 1;
+  launch_config.grid_y = checked_u32(grid_y, "trimul KF K1 grid.y");
   launch_config.grid_z = 1;
   launch_config.block_x = metadata.block_dims[0];
   launch_config.block_y = metadata.block_dims[1];
@@ -520,6 +549,19 @@ void launch_k1_sm100(
    * its predecessor's output mid-write.
    */
   launch_config.programmatic_stream_serialization = 0;
+  if (sm120)
+  {
+    auto kernel_params = abi::sm120_kernel_params(device_params);
+    check_cuda_driver(
+      launch_cubin_kernel(loaded, &launch_config, kernel_params.data(), nullptr),
+      "launch_cubin_kernel(trimul_kf_k1_sm120)");
+    return;
+  }
+  void* kernel_params[abi::kSM100MaxParameterCount]{};
+  std::size_t const parameter_count
+    = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, spec.padded, kernel_params);
+  if (parameter_count != abi::sm100_parameter_count(spec.kernel_variant))
+    throw std::logic_error("trimul KF K1 SM100 parameter packer produced the wrong ABI count");
   check_cuda_driver(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(trimul_kf_k1_sm100)");
 }
@@ -535,6 +577,7 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.padded,
     image.num_threads,
     image_tile(image),
+    image.blocks_per_sm,
   };
 }
 
@@ -616,8 +659,8 @@ void launch(KernelConfig const& config, LaunchParams const& params)
   validate_image(config);
   CUcontext const context = current_cuda_context();
   cubin_kernel_t const loaded = load_for_current_device(config, context);
-  if (config.cubin.kernel_sm == 100)
-    launch_k1_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
+  if (config.cubin.kernel_sm == 100 || config.cubin.kernel_sm == 120)
+    launch_k1_blackwell(loaded, config, params, context, dynamic_smem_bytes(config));
   else
     launch_k1(loaded, config, params, context, dynamic_smem_bytes(config));
 }

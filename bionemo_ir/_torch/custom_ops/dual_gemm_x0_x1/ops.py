@@ -17,9 +17,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import torch
+import torch.nn.functional as F
 
+from bionemo_ir.dsl_kernels.triton.zero_masked_rows import clear_masked_gemm_rows
 from bionemo_ir.utils import get_sm_version
 
 from ._config import _TUNED_SMS, supports_fused_residual
@@ -41,12 +44,14 @@ def _invoke_vanilla_dual_gemm_x0_x1(
     """Run the unfused PyTorch fallback."""
     if actual_seqlen is not None or residual is not None:
         raise NotImplementedError("vanilla dual_gemm_x0_x1 does not support fused residual output")
-    if bias1 is not None and bias2 is not None:
-        result = (x1 @ w1.T + bias1).sigmoid() * (x2 @ w2.T + bias2)
-    else:
-        result = (x1 @ w1.T).sigmoid() * (x2 @ w2.T)
+    result = F.linear(x1, w1, bias1).sigmoid() * F.linear(x2, w2, bias2)
     if mask is not None:
-        result = result * mask.unsqueeze(-1)
+        weight = mask.unsqueeze(-1)
+        result = (
+            torch.where(weight, result, 0)
+            if weight.dtype == torch.bool
+            else (result * weight).masked_fill_(weight == 0, 0)
+        )
     if transpose_out:
         result = result.moveaxis(-1, 0)
     return result.contiguous()
@@ -69,7 +74,7 @@ def _invoke_cuequiv_dual_gemm_x0_x1(
         raise NotImplementedError("cuEquivariance dual_gemm_x0_x1 does not support fused residual output")
     from cuequivariance_ops_torch.gated_gemm_torch import fused_sigmoid_gated_dual_gemm_dual_x
 
-    return fused_sigmoid_gated_dual_gemm_dual_x(
+    result = fused_sigmoid_gated_dual_gemm_dual_x(
         x1,
         x2,
         w1,
@@ -80,17 +85,19 @@ def _invoke_cuequiv_dual_gemm_x0_x1(
         b2=bias2,
         precision=-1,
     )
+    return clear_masked_gemm_rows(result, mask, transpose_out)
 
 
 _DUAL_GEMM_X0X1_CUTE: DualGemmX0X1CuTe | None = None
 
 
 def _get_cute_dual_gemm_x0_x1() -> DualGemmX0X1CuTe:
-    """Return the process-wide CuTe backend instance."""
+    """Return a CuTe backend configured for the current GPU's architecture."""
     global _DUAL_GEMM_X0X1_CUTE
-    if _DUAL_GEMM_X0X1_CUTE is None:
-        _DUAL_GEMM_X0X1_CUTE = DualGemmX0X1CuTe()
-    return _DUAL_GEMM_X0X1_CUTE
+    backend = _DUAL_GEMM_X0X1_CUTE
+    if backend is None or backend._sm_version != get_sm_version():
+        backend = _DUAL_GEMM_X0X1_CUTE = DualGemmX0X1CuTe()
+    return backend
 
 
 def _invoke_cute_dual_gemm_x0_x1(
@@ -117,16 +124,17 @@ def _invoke_cute_dual_gemm_x0_x1(
             "to the cuEquivariance backend via get_dual_gemm_x0_x1_op for "
             "transposed output."
         )
-    return _get_cute_dual_gemm_x0_x1()(
-        x1,
-        x2,
-        w1,
-        w2,
-        bias0=bias1,
-        bias1=bias2,
-        actual_seqlen=actual_seqlen,
-        residual=residual,
-    )
+    with nullcontext() if x1.get_device() == torch.cuda.current_device() else torch.cuda.device(x1.device):
+        return _get_cute_dual_gemm_x0_x1()(
+            x1,
+            x2,
+            w1,
+            w2,
+            bias0=bias1,
+            bias1=bias2,
+            actual_seqlen=actual_seqlen,
+            residual=residual,
+        )
 
 
 def get_dual_gemm_x0_x1_op(

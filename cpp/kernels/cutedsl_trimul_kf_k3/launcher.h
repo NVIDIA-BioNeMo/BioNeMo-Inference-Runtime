@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-/* SM90 TriMul KF K3 CUBIN configuration, device ABI, and launcher interface. */
+/* TriMul KF K3 CUBIN configuration, device ABIs, and launcher interface. */
 
 #ifndef BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K3_LAUNCHER_H_
 #define BIOIR_CPP_KERNELS_CUTEDSL_TRIMUL_KF_K3_LAUNCHER_H_
@@ -267,12 +267,16 @@ static_assert(sm90_resident_parameter_count(false) == 15U && sm90_resident_param
  */
 using SM100TiledMma = bioir::cutedsl::SM100TiledMmaToken;
 
-struct SM100Params
+/* Host backing storage, not a packed device struct. SM100 and SM120 share the five dense tensor maps,
+ * coordinates and vector. Only SM120 S1 passes x_epi_tma, and only SM100 passes the MMA tokens.
+ */
+struct BlackwellParams
 {
   SM100TiledMma mma_p;
   SM100TiledMma mma_x;
   CUtensorMap prod_tma;
   CUtensorMap x_tma;
+  CUtensorMap x_epi_tma;
   CUtensorMap w_out_tma;
   CUtensorMap w_gate_tma;
   CUtensorMap output_tma;
@@ -297,7 +301,7 @@ inline constexpr std::size_t kSM100MaxParameterCount = sm100_parameter_count(1, 
  * one coordinate extent.
  */
 inline std::size_t pack_sm100_kernel_params(
-  SM100Params* params, std::int32_t kernel_variant, bool residual, void* kernel_params[kSM100MaxParameterCount])
+  BlackwellParams* params, std::int32_t kernel_variant, bool residual, void* kernel_params[kSM100MaxParameterCount])
 {
   bool const swapped = kernel_variant == 1;
   std::size_t count = 0;
@@ -323,10 +327,59 @@ inline std::size_t pack_sm100_kernel_params(
   return count;
 }
 
-static_assert(std::is_standard_layout_v<SM100Params>);
+static_assert(std::is_standard_layout_v<BlackwellParams>);
 static_assert(sizeof(SM100TiledMma) == 64 && alignof(SM100TiledMma) == 1);
-static_assert(sizeof(SM100Params::coord) == 0x08 && sizeof(SM100Params::seqlen) == 0x10);
+static_assert(sizeof(BlackwellParams::coord) == 0x08 && sizeof(BlackwellParams::seqlen) == 0x10);
 static_assert(sm100_parameter_count(0, true) == 16U && sm100_parameter_count(1, true) == 17U);
+
+/* trimul_kf_k3_sm120_v1, CuTe DSL 4.8.0. EIATTR_KPARAM_INFO offsets and sizes (hex) for residual S0:
+ *
+ *  000:80 prod atom    080:08 coord     0c0:80 x atom      140:08 coord
+ *  180:80 w_out atom   200:80 w_gate    280:80 output atom 300:08 coord
+ *  308:08 vec          310:10 seqlen    320:04 n           324:04 num_tiles    328:04 eps
+ *
+ * S1 inserts the x epilogue atom and coord after x, even in the non-residual specialization. The weight
+ * atoms then start at 240 and 2c0, the output at 340, and vec at 3c8. Removing the residual removes
+ * only seqlen. The warp MMA and the weight coordinates are entirely static and occupy no slots.
+ * All coordinates are (N*N, B); num_tiles counts row tiles, not CTAs or output column groups.
+ */
+constexpr std::size_t sm120_parameter_count(std::int32_t kernel_variant, bool residual)
+{
+  return 12U + (kernel_variant == 1 ? 2U : 0U) + (residual ? 1U : 0U);
+}
+
+inline constexpr std::size_t kSM120MaxParameterCount = sm120_parameter_count(1, true);
+
+inline std::size_t pack_sm120_kernel_params(
+  BlackwellParams* params, std::int32_t kernel_variant, bool residual, void* kernel_params[kSM120MaxParameterCount])
+{
+  std::size_t count = 0;
+  kernel_params[count++] = &params->prod_tma;
+  kernel_params[count++] = &params->coord;
+  kernel_params[count++] = &params->x_tma;
+  kernel_params[count++] = &params->coord;
+  if (kernel_variant == 1)
+  {
+    kernel_params[count++] = &params->x_epi_tma;
+    kernel_params[count++] = &params->coord;
+  }
+  kernel_params[count++] = &params->w_out_tma;
+  kernel_params[count++] = &params->w_gate_tma;
+  kernel_params[count++] = &params->output_tma;
+  kernel_params[count++] = &params->coord;
+  kernel_params[count++] = &params->vec;
+  if (residual)
+    kernel_params[count++] = &params->seqlen;
+  kernel_params[count++] = &params->n;
+  kernel_params[count++] = &params->num_tiles;
+  kernel_params[count++] = &params->eps;
+  return count;
+}
+
+static_assert(sizeof(BlackwellParams::vec) == 8 && sizeof(BlackwellParams::x_epi_tma) == 128);
+static_assert(sizeof(BlackwellParams::n) == 4 && sizeof(BlackwellParams::num_tiles) == 4);
+static_assert(sizeof(BlackwellParams::eps) == 4);
+static_assert(sm120_parameter_count(0, false) == 12U && sm120_parameter_count(1, true) == 15U);
 
 } // namespace bioir::cutedsl::trimul_kf_k3::abi
 
@@ -339,12 +392,12 @@ enum class DType : std::uint8_t
 };
 
 /* Launch fields generated with the corresponding CUBIN, which runs the configs' K3_<kernel_variant> on SM90
- * (kernel_sm 90), or K3_B<kernel_variant> on SM100 and SM103 (kernel_sm 100, a dense product only);
+ * (kernel_sm 90), K3_B<kernel_variant> on SM100/SM103/SM107, or K3_S<kernel_variant> on SM120;
  * kernel_variant names the image, and on SM100 also picks the parameter layout and K3_B2's unit-share
- * grid. reads_stats: the image reads K1's row
- * statistics; residual fuses (x + update) * mask into the output; pitched: it reads the product at the
- * row pitch its launch passes, tiled per row. Each tile_m-row tile spans tile_ctas CTAs, one per
- * output-column group. An image with the resident launch ABI (trimul_kf_k3_sm90_resident_v1) reads the
+ * grid. reads_stats selects K1's row statistics; residual fuses (x + update) * mask; pitched selects
+ * a product tiled per row. On SM120 tile_ctas counts the output column groups of a tile_m-row tile:
+ * short grids split these over CTAs, long grids process every group in one CTA. blocks_per_sm sizes
+ * the persistent grid. An image with the resident launch ABI (trimul_kf_k3_sm90_resident_v1) reads the
  * fold's centred, row-permuted weights and takes every batch item in one launch: its 128-row slabs may
  * straddle batch items.
  */
@@ -361,6 +414,7 @@ struct KernelSpec
   std::uint32_t num_threads;
   std::uint32_t tile_m;
   std::uint32_t tile_ctas;
+  std::uint32_t blocks_per_sm;
 };
 
 struct KernelConfig

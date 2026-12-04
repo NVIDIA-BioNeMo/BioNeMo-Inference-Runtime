@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Shipped TriMul KF K1 variants and their sequence anchors, for SM90 and SM100/SM103/SM107.
+"""Shipped TriMul KF K1 variants and their sequence anchors, for SM90, SM100/SM103/SM107 and SM120.
 
 One ``configs/C{C}_D{D}_sm{sm}.json`` bundle per input width ``C``, hidden width ``D`` and SM declares
 the ``kernel_abi`` that runs it and maps ``S=<anchor>`` keys to the K1 variant tuned for that token
@@ -58,10 +58,19 @@ from typing import Any, NamedTuple
 from bionemo_ir._torch.utils.kernel import get_config_file_name, load_kernel_configs
 
 CONFIGS_DIR = Path(__file__).with_name("configs")
-KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100"}
+KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
 #: The variants each kernel ABI runs.
-ABI_VARIANTS = {"sm90": ("K1_0", "K1_1", "K1_2"), "sm100": ("K1_B0", "K1_B1")}
+ABI_VARIANTS = {
+    "sm90": ("K1_0", "K1_1", "K1_2"),
+    "sm100": ("K1_B0", "K1_B1"),
+    "sm120": ("K1_S0", "K1_S1"),
+}
 KERNEL_VARIANTS = tuple(variant for variants in ABI_VARIANTS.values() for variant in variants)
+# These variants specialize their row tiles for the input and projection widths.
+SM120_VARIANT_SHAPES = {
+    "K1_S0": frozenset({(32, 32), (64, 64)}),
+    "K1_S1": frozenset({(128, 128), (256, 256), (384, 256)}),
+}
 #: Variants reading the interleaved ``[4D, C]`` weight fold instead of separate projection and gate folds.
 INTERLEAVED_VARIANTS = frozenset({"K1_1", "K1_2"})
 #: Variants writing the input-LayerNorm row statistics that ``trimul_kf_k3``'s ``K3_1`` and ``K3_3`` read.
@@ -74,7 +83,7 @@ AB_LAYOUTS = ("dense", "padded")
 #: Row alignment of the ``padded`` layout, in elements: one 128-byte line of bf16.
 AB_PAD_ALIGN = 64
 #: Variants that write the ``padded`` layout (a compile-time flavour of each kernel).
-PADDED_VARIANTS = frozenset(KERNEL_VARIANTS)
+PADDED_VARIANTS = frozenset(ABI_VARIANTS["sm90"] + ABI_VARIANTS["sm100"])
 #: Rules an anchor names for its layout, see :func:`ab_layout`.
 AB_LAYOUT_RULES = ("dense", "pad_n_mod_16_8", "pad_n_mod_64_56")
 _FILE_RE = re.compile(r"^C(?P<C>\d+)_D(?P<D>\d+)_sm(?P<sm>\d+)\.json$")
@@ -245,34 +254,39 @@ def parse_tiles(
     return {bucket: anchor.tile for bucket, anchor in _parse_anchors(configs, source, kernel_abi).items()}
 
 
-def _bundle_anchors(sm: int, file_name: str) -> dict[int, _Anchor] | None:
-    """A bundle's anchors if it runs ``sm``'s kernel ABI, else ``None``."""
+def _bundle_anchors(sm: int, C: int, D: int) -> dict[int, _Anchor] | None:
+    """A shape's validated anchors if its bundle runs ``sm``'s kernel ABI, else ``None``."""
     kernel_abi = KERNEL_ABIS.get(sm)
     if kernel_abi is None:
         return None
-    bundle = load_kernel_configs(str(CONFIGS_DIR), file_name)
+    bundle = load_kernel_configs(str(CONFIGS_DIR), get_config_file_name(sm, C=C, D=D))
     if bundle is None or bundle.kernel_abi != kernel_abi:
         return None
     if bundle.kernel_variant is not None:
         raise ValueError(f"{bundle.source_path}: name the K1 variant per anchor, not per bundle")
-    return _parse_anchors(bundle.configs, bundle.source_path, kernel_abi)
+    entries = _parse_anchors(bundle.configs, bundle.source_path, kernel_abi)
+    if kernel_abi == "sm120":
+        for bucket, entry in entries.items():
+            if (C, D) not in SM120_VARIANT_SHAPES[entry.kernel_variant]:
+                raise ValueError(f"{bundle.source_path}: S={bucket}: {entry.kernel_variant} does not run C={C}, D={D}")
+    return entries
 
 
 def anchors(sm: int, C: int, D: int) -> dict[int, str] | None:
     """``anchor -> kernel_variant`` shipped for ``(C, D)`` on ``sm``, or ``None``."""
-    entries = _bundle_anchors(sm, get_config_file_name(sm, C=C, D=D))
+    entries = _bundle_anchors(sm, C, D)
     return None if entries is None else {bucket: anchor.kernel_variant for bucket, anchor in entries.items()}
 
 
 def layout_rules(sm: int, C: int, D: int) -> dict[int, str] | None:
     """``anchor -> a/b layout rule`` shipped for ``(C, D)`` on ``sm``, or ``None``."""
-    entries = _bundle_anchors(sm, get_config_file_name(sm, C=C, D=D))
+    entries = _bundle_anchors(sm, C, D)
     return None if entries is None else {bucket: anchor.ab_layout for bucket, anchor in entries.items()}
 
 
 def tiles(sm: int, C: int, D: int) -> dict[int, TrimulKFK1Tile | None] | None:
     """``anchor -> tile`` shipped for ``(C, D)`` on ``sm`` (``None`` for an untiled variant), or ``None``."""
-    entries = _bundle_anchors(sm, get_config_file_name(sm, C=C, D=D))
+    entries = _bundle_anchors(sm, C, D)
     return None if entries is None else {bucket: anchor.tile for bucket, anchor in entries.items()}
 
 
@@ -284,7 +298,7 @@ def nearest_bucket(buckets: tuple[int, ...] | list[int], seqlen: int) -> int:
 def select(sm: int, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
     """The anchor, K1 variant, a/b layout and tile a call over ``n`` tokens runs, or ``None`` if ``(C, D)`` does
     not ship."""
-    entries = _bundle_anchors(sm, get_config_file_name(sm, C=C, D=D))
+    entries = _bundle_anchors(sm, C, D)
     if not entries:
         return None
     bucket = nearest_bucket(list(entries), n)
@@ -299,6 +313,6 @@ def shipped_shapes(sm: int) -> frozenset[tuple[int, int]]:
     shapes = set()
     for path in sorted(CONFIGS_DIR.glob(f"C*_D*_sm{sm}.json")):
         match = _FILE_RE.fullmatch(path.name)
-        if match is not None and _bundle_anchors(sm, path.name):
+        if match is not None and _bundle_anchors(sm, int(match["C"]), int(match["D"])):
             shapes.add((int(match["C"]), int(match["D"])))
     return frozenset(shapes)

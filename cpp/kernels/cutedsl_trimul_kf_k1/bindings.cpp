@@ -32,7 +32,7 @@ namespace bioir::cutedsl::trimul_kf_k1
 void bind(nb::module_& parent)
 {
   nb::module_ module = parent.def_submodule(
-    "trimul_kf_k1", "Direct CUDA Driver launcher for precompiled SM90 and SM100/SM103 TriMul KF K1 CUBINs");
+    "trimul_kf_k1", "Direct CUDA Driver launcher for precompiled Hopper and Blackwell TriMul KF K1 CUBINs");
 
   nb::enum_<DType>(module, "DType").value("BFLOAT16", DType::kBFloat16);
 
@@ -73,7 +73,8 @@ void bind(nb::module_& parent)
     .def_ro("kernel_variant", &KernelSpec::kernel_variant)
     .def_ro("padded", &KernelSpec::padded)
     .def_ro("num_threads", &KernelSpec::num_threads)
-    .def_ro("tile", &KernelSpec::tile);
+    .def_ro("tile", &KernelSpec::tile)
+    .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)

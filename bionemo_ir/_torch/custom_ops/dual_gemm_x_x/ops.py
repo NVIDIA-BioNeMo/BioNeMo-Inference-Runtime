@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import torch
+import torch.nn.functional as F
 
-from bionemo_ir.dsl_kernels.triton.zero_masked_rows import zero_masked_rows_
+from bionemo_ir.dsl_kernels.triton.zero_masked_rows import clear_masked_gemm_rows
 from bionemo_ir.utils import get_sm_version
 
 from ._config import _has_direct_config_for_gate, get_min_rows
@@ -46,13 +48,16 @@ def _invoke_vanilla_dual_gemm_x_x(
     del actual_seqlen
     if gate not in _GATES:
         raise ValueError(f"Unsupported dual_gemm x_x gate {gate!r}; expected one of {_GATES}")
-    gate_fn = torch.sigmoid if gate == "sigmoid" else torch.nn.functional.silu
-    if bias1 is not None and bias2 is not None:
-        result = gate_fn(x @ w1.T + bias1) * (x @ w2.T + bias2)
-    else:
-        result = gate_fn(x @ w1.T) * (x @ w2.T)
+    gate_fn = torch.sigmoid if gate == "sigmoid" else F.silu
+    result = gate_fn(F.linear(x, w1, bias1)) * F.linear(x, w2, bias2)
     if mask is not None:
-        result = result * mask.unsqueeze(-1)
+        weight = mask.unsqueeze(-1)
+        # A padded NaN must not reach the contraction. Keep nonbinary mask weights for other callers.
+        result = (
+            torch.where(weight, result, 0)
+            if weight.dtype == torch.bool
+            else (result * weight).masked_fill_(weight == 0, 0)
+        )
     if transpose_out:
         result = result.moveaxis(-1, 0)
     return result.contiguous()
@@ -75,7 +80,7 @@ def _invoke_cuequiv_dual_gemm_x_x(
     del actual_seqlen
     if gate != "sigmoid":
         raise ValueError(f"cuEquivariance fuses only the sigmoid gate; {gate!r} needs the CuTe or torch backend")
-    return fused_sigmoid_gated_dual_gemm(
+    result = fused_sigmoid_gated_dual_gemm(
         x,
         w1,
         w2,
@@ -85,17 +90,19 @@ def _invoke_cuequiv_dual_gemm_x_x(
         b2=bias2,
         precision=-1,
     )
+    return clear_masked_gemm_rows(result, mask, transpose_out)
 
 
 _DUAL_GEMM_XX_CUTE: DualGemmXxCuTe | None = None
 
 
 def _get_cute_dual_gemm_x_x() -> DualGemmXxCuTe:
-    """Return the process-wide CuTe backend instance."""
+    """Return a CuTe backend configured for the current GPU's architecture."""
     global _DUAL_GEMM_XX_CUTE
-    if _DUAL_GEMM_XX_CUTE is None:
-        _DUAL_GEMM_XX_CUTE = DualGemmXxCuTe()
-    return _DUAL_GEMM_XX_CUTE
+    backend = _DUAL_GEMM_XX_CUTE
+    if backend is None or backend._sm_version != get_sm_version():
+        backend = _DUAL_GEMM_XX_CUTE = DualGemmXxCuTe()
+    return backend
 
 
 def _invoke_cute_dual_gemm_x_x(
@@ -110,17 +117,18 @@ def _invoke_cute_dual_gemm_x_x(
     gate: str = "sigmoid",
 ) -> torch.Tensor:
     """Run the source-or-CUBIN CuTe backend."""
-    return _get_cute_dual_gemm_x_x()(
-        x,
-        w1,
-        w2,
-        bias0=bias1,
-        bias1=bias2,
-        mask=mask,
-        transpose_out=transpose_out,
-        actual_seqlen=actual_seqlen,
-        gate=gate,
-    )
+    with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
+        return _get_cute_dual_gemm_x_x()(
+            x,
+            w1,
+            w2,
+            bias0=bias1,
+            bias1=bias2,
+            mask=mask,
+            transpose_out=transpose_out,
+            actual_seqlen=actual_seqlen,
+            gate=gate,
+        )
 
 
 def get_dual_gemm_x_x_op(
@@ -169,10 +177,7 @@ def _invoke_cute_dual_gemm_x_x_masked(
     """Project every position, then zero rows selected by an arbitrary mask."""
     del actual_seqlen
     output = _invoke_cute_dual_gemm_x_x(x, w1, w2, bias1, bias2, transpose_out=transpose_out, gate=gate)
-    if mask is not None:
-        matrix = output.flatten(1).T if transpose_out else output.reshape(-1, output.shape[-1])
-        zero_masked_rows_(matrix, mask)
-    return output
+    return clear_masked_gemm_rows(output, mask, transpose_out)
 
 
 def get_cute_dual_gemm_x_x_op(

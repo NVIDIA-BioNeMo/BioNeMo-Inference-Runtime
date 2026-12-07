@@ -257,10 +257,57 @@ def get_nearest_bucket(sm_version: int, head_dim: int, S: int) -> int:
     return bucket
 
 
+def _default_sm120_sm_count() -> int:
+    """Return the active GPU's SM count for SM120 wave-aware bucket selection."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+    except Exception:
+        pass
+    return 170
+
+
+def get_sm120_bucket(
+    head_dim: int,
+    batch_flat: int,
+    num_heads: int,
+    seqlen_q: int,
+    mult: int,
+    num_sms: int | None = None,
+) -> int:
+    """Select the SM120 wave-aware bucket anchor for ``(head_dim, grid_128, mult, seqlen_q)``.
+
+    Every selected target maps through :func:`get_nearest_bucket` to a concrete
+    ``S=<anchor>`` entry in ``D{head_dim}_sm120.json``, so source and CUBIN
+    routes always dispatch the exact same kernel image.
+    """
+    if head_dim == 48:
+        target_s = 0
+    elif seqlen_q <= 32:
+        # BM=32 (S=256) matches short query tiles (e.g. Atom Transformer Sq=32)
+        # without masking 75% of rows inside a BM=128 CTA.
+        target_s = 256
+    else:
+        if num_sms is None:
+            num_sms = _default_sm120_sm_count()
+        grid_128 = batch_flat * num_heads * ((seqlen_q + 127) // 128)
+        if grid_128 <= num_sms // 3:
+            target_s = 256
+        elif grid_128 <= num_sms:
+            target_s = 512
+        elif head_dim == 32 and mult >= 5:
+            target_s = 768
+        else:
+            target_s = 1024
+    return get_nearest_bucket(120, head_dim, target_s)
+
+
 def _anchor_kernel_abi(bundle: KernelConfigBundle, tile_params: dict[str, Any]) -> str:
     """Pop an anchor's own ``kernel_abi``, which overrides the bundle's for that anchor."""
     kernel_abi = tile_params.pop("kernel_abi", bundle.kernel_abi)
-    if kernel_abi not in ("sm80", "sm90", "sm100"):
+    if kernel_abi not in ("sm80", "sm90", "sm100", "sm120"):
         raise ValueError(f"{bundle.source_path}: unsupported pairwise-attention kernel_abi {kernel_abi!r}")
     return kernel_abi
 
@@ -277,6 +324,25 @@ def get_bucket_kernel_abi(sm_version: int, head_dim: int, bucket: int) -> str:
     return _anchor_kernel_abi(bundle, tile_params)
 
 
+_SM120_TILE_PARAMS = frozenset(
+    {
+        "m_block_size",
+        "n_block_size",
+        "num_threads",
+        "rows_per_cta",
+        "v_stages",
+        "q_in_regs",
+        "bias_after_gemm",
+        "bias_g2s",
+        "grid_order",
+        "min_blocks_per_mp",
+        "k_ring_slots",
+        "v_ring_slots",
+        "prescale_q",
+    }
+)
+
+
 def get_kernel_config(
     sm_version: int,
     head_dim: int,
@@ -289,6 +355,11 @@ def get_kernel_config(
     source = load_source_module(__package__)
     implementation = source.source_implementation(kernel_abi, None, bundle.kernel_variant)
     kernel_cls = resolve_implementation(implementation)
+    if kernel_abi == "sm120":
+        unknown = set(tile_params) - _SM120_TILE_PARAMS
+        if unknown:
+            raise ValueError(f"Unknown SM120 pairwise-attention parameters {sorted(unknown)} in {bundle.source_path}")
+        return source._build_sm120_config(kernel_cls, sm_version=sm_version, **tile_params)
     if kernel_abi == "sm100":
         unknown = set(tile_params) - {"tail_split", "dynamic_scheduler"}
         if unknown:

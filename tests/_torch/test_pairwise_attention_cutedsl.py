@@ -53,10 +53,12 @@ pytestmark = skip_cutedsl_for("pairwise_attention")
 FORCE_CUBIN_ENV = pw_cutedsl.FORCE_CUBIN_ENV
 _SOURCE_MODULE = "bionemo_ir._torch.attention_backend.pairwise_attention._source"
 _BLACKWELL = SM_VERSION in (100, 103, 107)
+_SDPA_FALLBACK = SM_VERSION in (100, 103, 107, 120)
 _MODES = cutedsl_test_modes(_SOURCE_MODULE)
-_HEAD_DIMS = (32, 48, 64)
+_BLACKWELL_HEAD_DIMS = (32, 48, 64)
+_HEAD_DIMS = (24, 32, 48, 64)
 loud_on_missing_cubin = pytest.mark.skipif(
-    _BLACKWELL, reason=f"SM{SM_VERSION} runs on SDPA when the kernel library has no CUBIN for it"
+    _SDPA_FALLBACK, reason=f"SM{SM_VERSION} runs on SDPA when the kernel library has no CUBIN for it"
 )
 
 
@@ -77,8 +79,8 @@ def _library_misses_a_tuned_image() -> bool:
 
 
 def _require_blackwell_cubins() -> None:
-    """Skip a CUBIN run on SM100/SM103/SM107 when the kernel library predates their images: it runs SDPA there."""
-    if _BLACKWELL and _library_misses_a_tuned_image():
+    """Skip a CUBIN run on SM100/SM103/SM107/SM120 when the kernel library predates their images: it runs SDPA there."""
+    if _SDPA_FALLBACK and _library_misses_a_tuned_image():
         pytest.skip(f"this kernel library has no pairwise-attention CUBIN for every SM{SM_VERSION} anchor yet")
 
 
@@ -271,7 +273,7 @@ def test_rectangular_and_broadcast_batch(
 
 
 @pytest.mark.parametrize("sm", [100, 103, 107])
-@pytest.mark.parametrize("head_dim", _HEAD_DIMS)
+@pytest.mark.parametrize("head_dim", _BLACKWELL_HEAD_DIMS)
 def test_blackwell_anchors_name_their_kernel(sm: int, head_dim: int) -> None:
     """Short sequences take the Ampere kernel; long ones the Blackwell kernel."""
     short = pw_config.get_nearest_bucket(sm, head_dim, 128)
@@ -281,7 +283,7 @@ def test_blackwell_anchors_name_their_kernel(sm: int, head_dim: int) -> None:
 
 
 @pytest.mark.skipif(not _BLACKWELL or "source" not in _MODES, reason="requires the Blackwell source kernel")
-@pytest.mark.parametrize("head_dim", _HEAD_DIMS)
+@pytest.mark.parametrize("head_dim", _BLACKWELL_HEAD_DIMS)
 def test_blackwell_reuses_kernel_across_multiplicities(monkeypatch: pytest.MonkeyPatch, head_dim: int) -> None:
     """Static and dynamic scheduling broadcast each batch's mask over all samples."""
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
@@ -407,7 +409,7 @@ def test_blackwell_kernel_serves_the_diffusion_token_shape(
 
 
 @pytest.mark.skipif(
-    not _BLACKWELL, reason="only SM100, SM103 and SM107 fall back to SDPA on a library without their CUBINs"
+    not _SDPA_FALLBACK, reason="only SM100, SM103, SM107 and SM120 fall back to SDPA on a library without their CUBINs"
 )
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize("cause", ["force_cubin", "no_sources"])
@@ -465,8 +467,8 @@ def test_an_empty_prefix_attends_to_nothing(
     Its samples share the call with a batch whose prefix is not empty, which still matches the reference. A
     finite mask value fails this in float16, where it is too small to swamp the scores.
     """
-    if route == "sdpa" and not _BLACKWELL:
-        pytest.skip("only SM100, SM103 and SM107 fall back to SDPA on a library without their CUBINs")
+    if route == "sdpa" and not _SDPA_FALLBACK:
+        pytest.skip("only SM100, SM103, SM107 and SM120 fall back to SDPA on a library without their CUBINs")
     num_heads, batch, mult, seqlen = 4, 2, 2, 200
     q, k, v, pair_bias, actual_s_kv = _make_inputs(batch, mult, seqlen, seqlen, num_heads, head_dim, dtype, False)
     actual_s_kv = torch.tensor([0, 77], dtype=torch.int32, device=q.device)
@@ -490,7 +492,7 @@ def test_an_empty_prefix_attends_to_nothing(
 
 
 @pytest.mark.skipif(
-    not _BLACKWELL, reason="only SM100, SM103 and SM107 fall back to SDPA on a library without their CUBINs"
+    not _SDPA_FALLBACK, reason="only SM100, SM103, SM107 and SM120 fall back to SDPA on a library without their CUBINs"
 )
 @pytest.mark.parametrize(
     "fault",
@@ -593,8 +595,8 @@ def test_forcing_cubins_after_a_source_call_loads_the_cubin(monkeypatch: pytest.
     """Model tests set CUTEDSL_FORCE_CUBIN after their layers ran: the next call loads the CUBIN, or on SM100/SM103/SM107
     runs a pre-mult-inner CUBIN or SDPA from a library without current images, rather than reuse the source
     executable. Clearing the switch, caches kept, runs the source executable again."""
-    if library == "without_this_sm" and not _BLACKWELL:
-        pytest.skip("only SM100, SM103 and SM107 fall back to SDPA on a library without their CUBINs")
+    if library == "without_this_sm" and not _SDPA_FALLBACK:
+        pytest.skip("only SM100, SM103, SM107 and SM120 fall back to SDPA on a library without their CUBINs")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(PairwiseAttentionCuTeLeftMask, "_compiled_cache", {})
     head_dim = _tuned_head_dims()[0]
@@ -622,7 +624,7 @@ def test_forcing_cubins_after_a_source_call_loads_the_cubin(monkeypatch: pytest.
     monkeypatch.setenv(FORCE_CUBIN_ENV, "1")
     forced = call()
     assert len(lookups) == 1
-    if library == "installed" and not (_BLACKWELL and _library_misses_a_tuned_image()):
+    if library == "installed" and not (_SDPA_FALLBACK and _library_misses_a_tuned_image()):
         assert isinstance(backend._last_executable, library_runtime.CuTeDSLKernelLibraryExecutable)
         assert torch.equal(forced, expected)
     else:
@@ -660,7 +662,7 @@ def _cubin_launch_args(head_dim, num_heads=4, batch=2, seqlen=96):
     _require_blackwell_cubins()
     library = require_cubin_library()
     executable = pw_cubin.PairwiseAttentionCubinExecutable(
-        library, library.pairwise_attention, SM_VERSION, head_dim, 0, torch.float16, False
+        library, library.pairwise_attention, SM_VERSION, head_dim, _tuned_anchors(head_dim)[0], torch.float16, False
     )
     device = torch.device("cuda")
     qkv = torch.zeros(batch, seqlen, num_heads, head_dim, dtype=torch.float16, device=device)
@@ -736,3 +738,185 @@ def test_cubin_launch_rejects_wrong_static_head_dim(operand):
 
     with pytest.raises(ValueError, match=rf"{operand} static tail"):
         _launch(executable, args)
+
+
+@pytest.mark.skipif(
+    SM_VERSION != 120 or "source" not in _MODES or "cubin" not in _MODES,
+    reason="requires SM120 with both source and CUBIN modes enabled",
+)
+@pytest.mark.parametrize(
+    ("head_dim", "expected_bucket", "mult", "num_heads", "seqlen_q", "seqlen_kv", "dtype", "kv_packed"),
+    [
+        (24, 256, 1, 4, 195, 203, torch.bfloat16, False),
+        (24, 512, 2, 4, 384, 391, torch.float16, False),
+        (24, 1024, 4, 8, 512, 512, torch.bfloat16, True),
+        (32, 256, 1, 4, 195, 195, torch.bfloat16, True),
+        (32, 512, 2, 4, 384, 389, torch.float16, False),
+        (32, 768, 5, 8, 512, 515, torch.bfloat16, False),
+        (32, 1024, 4, 8, 520, 520, torch.bfloat16, True),
+        (48, 0, 5, 4, 259, 271, torch.bfloat16, False),
+        (64, 256, 1, 4, 195, 201, torch.float16, False),
+        (64, 512, 2, 4, 384, 384, torch.bfloat16, True),
+        (64, 1024, 5, 8, 512, 517, torch.bfloat16, False),
+    ],
+    ids=[
+        "D24-S256",
+        "D24-S512",
+        "D24-S1024",
+        "D32-S256",
+        "D32-S512",
+        "D32-S768",
+        "D32-S1024",
+        "D48-S0",
+        "D64-S256",
+        "D64-S512",
+        "D64-S1024",
+    ],
+)
+def test_sm120_all_anchors_match_source_bitwise_and_capture_graph(
+    monkeypatch: pytest.MonkeyPatch,
+    head_dim: int,
+    expected_bucket: int,
+    mult: int,
+    num_heads: int,
+    seqlen_q: int,
+    seqlen_kv: int,
+    dtype: torch.dtype,
+    kv_packed: bool,
+) -> None:
+    """Every SM120 anchor matches source mode bitwise (including LSE and unaligned Sk) and replays under CUDA Graph."""
+    _require_blackwell_cubins()
+    num_sms = int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
+    ctas_per_batch = mult * num_heads * ((seqlen_q + 127) // 128)
+    if expected_bucket in (0, 256):
+        batch = 1
+    elif expected_bucket == 512:
+        batch = max(1, (num_sms // 3) // ctas_per_batch + 1)
+    else:
+        batch = num_sms // ctas_per_batch + 1
+    assert pw_config.get_sm120_bucket(head_dim, batch * mult, num_heads, seqlen_q, mult, num_sms) == expected_bucket
+    q, k, v, pair_bias, actual_s_kv = _make_inputs(
+        batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim, dtype, kv_packed, seed=19
+    )
+    lse_src = torch.empty(batch * mult, seqlen_q, num_heads, 1, dtype=torch.float32, device="cuda")
+    lse_cub = torch.empty_like(lse_src)
+
+    out_src = _run("source", monkeypatch, q, k, v, pair_bias, actual_s_kv, num_heads, head_dim, kv_packed, lse_src)
+    out_cub = _run("cubin", monkeypatch, q, k, v, pair_bias, actual_s_kv, num_heads, head_dim, kv_packed, lse_cub)
+    assert torch.equal(out_cub, out_src)
+    assert torch.equal(lse_cub, lse_src)
+
+    # Also verify nullable-LSE path and CUDA Graph capture/replay in CUBIN mode.
+    PairwiseAttentionCuTeLeftMask._compiled_cache.clear()
+    monkeypatch.setenv(FORCE_CUBIN_ENV, "1")
+    backend = PairwiseAttentionCuTeLeftMask(0, num_heads, head_dim, num_kv_heads=num_heads)
+    metadata = PairwiseAttentionCuTeLeftMaskMetadata()
+    metadata.kv_packed = kv_packed
+    warm = backend.forward(q, k, v, biases=[actual_s_kv, pair_bias], metadata=metadata)
+    assert torch.equal(warm, out_src)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = backend.forward(q, k, v, biases=[actual_s_kv, pair_bias], metadata=metadata)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, out_src)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_channels_last_unaligned_bias_is_aligned_and_correct(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A channels-last [B, Sq, Sk, H] -> [B, H, Sq, Sk] bias with Sk % 8 != 0 must normalize to unit last stride."""
+    batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim = 1, 1, 32, 17, 4, _tuned_head_dims()[0]
+    q, k, v, _, actual_s_kv = _make_inputs(batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim, torch.bfloat16, False)
+    channels_last_bias = torch.randn(
+        batch, seqlen_q, seqlen_kv, num_heads, dtype=torch.bfloat16, device="cuda"
+    ).permute(0, 3, 1, 2)
+    assert channels_last_bias.stride(-1) == num_heads
+    padded = pw_cutedsl._kernel_bias(channels_last_bias, num_heads, seqlen_q, 24)
+    assert padded.stride(-1) == 1
+    assert padded.shape == (batch, num_heads, seqlen_q, 24)
+
+    actual = _run(mode, monkeypatch, q, k, v, channels_last_bias, actual_s_kv, num_heads, head_dim, False)
+    expected = _reference(q, k, v, channels_last_bias, actual_s_kv, num_heads, head_dim, seqlen_kv)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize(("seqlen_q", "seqlen_kv"), [(32, 0), (0, 32)])
+def test_empty_sequence_length_raises_value_error(seqlen_q: int, seqlen_kv: int) -> None:
+    """Empty Q or K/V tensors fail fast before kernel/TMA descriptor setup."""
+    head_dim = _tuned_head_dims()[0]
+    num_heads = 4
+    q = torch.empty(1, seqlen_q, num_heads * head_dim, dtype=torch.bfloat16, device="cuda")
+    k = torch.empty(1, seqlen_kv, num_heads * head_dim, dtype=torch.bfloat16, device="cuda")
+    v = torch.empty(1, seqlen_kv, num_heads * head_dim, dtype=torch.bfloat16, device="cuda")
+    bias = torch.empty(1, num_heads, seqlen_q, seqlen_kv, dtype=torch.bfloat16, device="cuda")
+    actual_s_kv = torch.zeros(1, dtype=torch.int32, device="cuda")
+    backend = PairwiseAttentionCuTeLeftMask(0, num_heads, head_dim, num_kv_heads=num_heads)
+    with pytest.raises(ValueError, match="Sequence lengths must be positive"):
+        backend.forward(q, k, v, biases=[actual_s_kv, bias], metadata=PairwiseAttentionCuTeLeftMaskMetadata())
+
+
+@pytest.mark.skipif(SM_VERSION != 120 or not _MODES, reason="requires SM120")
+@pytest.mark.parametrize("mode", _MODES)
+@pytest.mark.parametrize("head_dim", [32, 48, 64])
+def test_sm120_actual_s_kv_clamped_to_seqlen_kv(mode: str, head_dim: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Out-of-range actual_s_kv (< 0 or > seqlen_kv) is clamped to [0, seqlen_kv] instead of reading OOB keys."""
+    batch, mult, seqlen_q, seqlen_kv, num_heads = 3, 2, 64, 50, 4
+    q, k, v, bias, _ = _make_inputs(
+        batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim, torch.bfloat16, False, seed=31
+    )
+    actual_s_kv = torch.tensor([-5, seqlen_kv + 64, 27], dtype=torch.int32, device="cuda")
+    clamped = actual_s_kv.clamp(0, seqlen_kv)
+    lse = torch.empty(batch * mult, seqlen_q, num_heads, 1, dtype=torch.float32, device="cuda")
+
+    actual = _run(mode, monkeypatch, q, k, v, bias, actual_s_kv, num_heads, head_dim, False, lse)
+    expected = _reference(q, k, v, bias, clamped, num_heads, head_dim, seqlen_kv)
+    torch.testing.assert_close(actual[mult:], expected[mult:], atol=2e-2, rtol=2e-2)
+    assert torch.all(actual[:mult] == 0)
+    assert torch.all(torch.isneginf(lse[:mult]))
+    assert torch.all(torch.isfinite(lse[mult:]))
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_unaligned_contiguous_output_falls_back_cleanly(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A contiguous but non-16B-aligned preallocated output buffer falls back to an aligned buffer cleanly."""
+    batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim = 1, 1, 32, 32, 4, _tuned_head_dims()[0]
+    q, k, v, bias, actual_s_kv = _make_inputs(
+        batch, mult, seqlen_q, seqlen_kv, num_heads, head_dim, torch.bfloat16, True, seed=37
+    )
+    numel = batch * mult * seqlen_q * num_heads * head_dim
+    backing = torch.empty(numel + 1, dtype=torch.bfloat16, device="cuda")
+    misaligned = backing[1:].view(batch * mult, seqlen_q, num_heads, head_dim)
+    assert misaligned.is_contiguous() and misaligned.data_ptr() % 16 != 0
+
+    PairwiseAttentionCuTeLeftMask._compiled_cache.clear()
+    monkeypatch.setenv(FORCE_CUBIN_ENV, "1" if mode == "cubin" else "0")
+    backend = PairwiseAttentionCuTeLeftMask(0, num_heads, head_dim, num_kv_heads=num_heads)
+    metadata = PairwiseAttentionCuTeLeftMaskMetadata()
+    metadata.kv_packed = True
+    actual = backend.forward(q, k, v, biases=[actual_s_kv, bias], metadata=metadata, output=misaligned)
+    expected = _reference(q, k, v, bias, actual_s_kv, num_heads, head_dim, seqlen_kv)
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+
+
+def test_sm120_bucket_selection_policy() -> None:
+    """SM120 wave-aware dispatch routes Sq<=32 to S=256 and scales grid thresholds with SM count."""
+    # D=48 always uses its single S=0 anchor.
+    assert pw_config.get_sm120_bucket(48, 16, 16, 32, 1, num_sms=188) == 0
+    assert pw_config.get_sm120_bucket(48, 16, 16, 2048, 16, num_sms=188) == 0
+
+    # Atom windows (Sq <= 32) always use BM=32 (S=256), even at large batch/grid.
+    assert pw_config.get_sm120_bucket(32, 1024, 4, 32, 1, num_sms=188) == 256
+    assert pw_config.get_sm120_bucket(32, 1024 * 5, 4, 32, 5, num_sms=188) == 256
+    assert pw_config.get_sm120_bucket(64, 512, 4, 32, 1, num_sms=84) == 256
+
+    # Grid thresholds scale with SM count (84-SM vs 188-SM SKUs).
+    assert pw_config.get_sm120_bucket(64, 1, 12, 768, 1, num_sms=188) == 512  # g128=72 in (62, 188]
+    assert pw_config.get_sm120_bucket(64, 1, 12, 1536, 1, num_sms=188) == 512  # g128=144 in (62, 188]
+    assert pw_config.get_sm120_bucket(64, 1, 12, 2048, 1, num_sms=188) == 1024  # g128=192 > 188
+    assert pw_config.get_sm120_bucket(64, 1, 12, 1024, 1, num_sms=84) == 1024  # g128=96 > 84
+
+    # High-multiplicity D=32 above full-wave grid uses S=768 (128x128).
+    assert pw_config.get_sm120_bucket(32, 5, 16, 256, 5, num_sms=188) == 512  # g128=160 <= 188
+    assert pw_config.get_sm120_bucket(32, 5, 16, 1024, 5, num_sms=188) == 768  # g128=640 > 188
+    assert pw_config.get_sm120_bucket(32, 1, 16, 3072, 1, num_sms=188) == 1024  # mult=1, g128=384 > 188

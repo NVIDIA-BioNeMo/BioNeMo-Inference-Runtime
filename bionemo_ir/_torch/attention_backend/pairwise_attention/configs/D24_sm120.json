@@ -1,0 +1,38 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=256": {
+      "m_block_size": 32,
+      "n_block_size": 128,
+      "num_threads": 64,
+      "v_stages": 1,
+      "min_blocks_per_mp": 3,
+      "k_ring_slots": 2,
+      "v_ring_slots": 2,
+      "prescale_q": false,
+      "grid_order": "mult_m_inner"
+    },
+    "S=512": {
+      "m_block_size": 64,
+      "n_block_size": 64,
+      "num_threads": 128,
+      "v_stages": 2,
+      "min_blocks_per_mp": 4,
+      "k_ring_slots": 2,
+      "v_ring_slots": 2,
+      "prescale_q": false,
+      "grid_order": "mult_m_inner"
+    },
+    "S=1024": {
+      "m_block_size": 128,
+      "n_block_size": 64,
+      "num_threads": 128,
+      "v_stages": 2,
+      "min_blocks_per_mp": 1,
+      "k_ring_slots": 2,
+      "v_ring_slots": 2,
+      "prescale_q": false,
+      "grid_order": "mult_m_inner"
+    }
+  }
+}

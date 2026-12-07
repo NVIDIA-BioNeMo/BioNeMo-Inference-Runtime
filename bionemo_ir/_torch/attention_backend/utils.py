@@ -100,18 +100,35 @@ def triangle_bias_pad_multiple(backend_name: str) -> int:
 
 def auto_select_pairwise_attention_backend(
     dtype: torch.dtype = torch.float32,
+    head_dim: int | None = None,
 ) -> str:
     """Return the fastest available pairwise attention backend name.
 
     Selection priority (highest to lowest):
-      1. **CuTeDSL** — SM80/SM86/SM89/SM90/SM100/SM103/SM107, fp16/bf16 only.
+      1. **CuTeDSL** — SM80/SM86/SM89/SM90/SM100/SM103/SM107/SM120, fp16/bf16 only.
+         A layer whose head dimension has no shipped CuTeDSL config falls through
+         to SDPA when ``head_dim`` is supplied.
       2. **SDPA** — PyTorch scaled-dot-product attention, all SKUs/dtypes.
       3. **VANILLA** — pure-PyTorch reference.
+
+    Args:
+        dtype: Input tensor dtype.
+        head_dim: Optional logical head dimension. Supplying it prevents
+            selection of a backend whose kernels cannot take it.
     """
     sm = get_sm_version()
     is_half = dtype in (torch.float16, torch.bfloat16)
+    if head_dim is not None and head_dim < 1:
+        raise ValueError(f"head_dim must be positive; got {head_dim}")
+    if head_dim is None:
+        supports_head_dim = True
+    elif sm == 120 and head_dim == 24:
+        supports_head_dim = True
+    else:
+        padded_head_dim = ((head_dim + 15) // 16) * 16
+        supports_head_dim = padded_head_dim in (32, 48, 64)
 
-    if sm in (80, 86, 89, 90, 100, 103, 107) and is_half:
+    if sm in (80, 86, 89, 90, 100, 103, 107, 120) and is_half and supports_head_dim:
         return "CuTeDSL"
 
     return "SDPA"

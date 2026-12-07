@@ -82,6 +82,15 @@ void bind(nb::module_& parent)
     .def_ro("num_threads", &KernelSpecSM100::num_threads)
     .def_prop_ro("supports_direct_launch", [](KernelSpecSM100 const&) { return true; });
 
+  nb::class_<KernelSpecSM120>(module, "KernelSpecSM120")
+    .def_ro("target_sm", &KernelSpecSM120::target_sm)
+    .def_ro("head_dim", &KernelSpecSM120::head_dim)
+    .def_ro("bucket", &KernelSpecSM120::bucket)
+    .def_ro("tile_m", &KernelSpecSM120::tile_m)
+    .def_ro("tile_n", &KernelSpecSM120::tile_n)
+    .def_ro("num_threads", &KernelSpecSM120::num_threads)
+    .def_prop_ro("supports_direct_launch", [](KernelSpecSM120 const&) { return true; });
+
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
     .def_ro("dtype", &KernelConfig::dtype)

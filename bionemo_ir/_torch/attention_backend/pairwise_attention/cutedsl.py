@@ -23,13 +23,14 @@ Requires the KV-side mask to be left-aligned (``1...1 0...0``). The kernel takes
 one ``actual_s_kv`` count of leading 1s per batch instead of a ``[B, Sk]`` mask.
 
 SM100, SM103 and SM107 run the Blackwell FMHA kernel, and the Ampere kernel for short
-sequences, from source or from CUBINs. On each, measured square BF16 problems
-with batch 1 and 16 heads use tuned source kernels when LSE is not requested;
-forced CUBIN and source-free installations keep the general route. A kernel
-library without a matching CUBIN falls back to SDPA.
+sequences, from source or from CUBINs. SM120 runs the native SM120 TMA FMHA kernel from
+source or from CUBINs (with zero-copy native ``D=24`` and wave-aware tile bucket dispatch).
+On SM100, SM103 and SM107, measured square BF16 problems with batch 1 and 16 heads use tuned
+source kernels when LSE is not requested; forced CUBIN and source-free installations keep the
+general route. A kernel library without a matching CUBIN falls back to SDPA.
 
 Logical input shapes, and the flattened / padded forms passed to the kernel:
-  Q, K, V, O  : [*, S, H, D]      ->  [B*mult, S, H, ceil(D / 16) * 16]
+  Q, K, V, O  : [*, S, H, D]      ->  [B*mult, S, H, ceil(D / 16) * 16] (or native D=24 on SM120)
   bias        : [*, H, Sq, Sk]    ->  [B, H, Sq, ceil(Sk / align) * align]
   actual_s_kv : [B] int32         ->  [B]            broadcasts over mult
                                       (an sm100-ABI kernel reads it as a
@@ -72,6 +73,7 @@ from ._config import (
     get_bucket_kernel_abi,
     get_kernel_config,
     get_nearest_bucket,
+    get_sm120_bucket,
     tuned_key,
 )
 from ._cubin import PairwiseAttentionCubinExecutable, PairwiseAttentionCubinMissing
@@ -89,7 +91,7 @@ __all__ = [
 _DTYPES = (torch.float16, torch.bfloat16)
 # SMs whose CUBINs shipped after earlier kernel libraries: a library without
 # them runs the call on SDPA rather than failing.
-_SDPA_FALLBACK_SMS = frozenset({100, 103, 107})
+_SDPA_FALLBACK_SMS = frozenset({100, 103, 107, 120})
 
 
 class PairwiseAttentionCuTeLeftMaskMetadata(AttentionMetadata):
@@ -511,6 +513,8 @@ class PairwiseAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[PairwiseAt
             seqlen_kv = k.shape[-3]
         if num_heads != self.num_heads:
             raise ValueError(f"num_heads mismatch: tensor H={num_heads}, expected {self.num_heads}")
+        if seqlen_q <= 0 or seqlen_kv <= 0:
+            raise ValueError(f"Sequence lengths must be positive; got seqlen_q={seqlen_q}, seqlen_kv={seqlen_kv}")
         if k.shape != v.shape:
             raise ValueError("K and V must have the same shape")
         batch_flat = math.prod(batch_shape) if batch_shape else 1
@@ -518,8 +522,20 @@ class PairwiseAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[PairwiseAt
         k_flat = k.reshape(batch_flat, seqlen_kv, num_heads, head_dim)
         v_flat = v.reshape(batch_flat, seqlen_kv, num_heads, head_dim)
 
-        padded_head_dim = _align_up(self.head_dim, 16)
-        if padded_head_dim != self.head_dim:
+        # SM120 TMA loads/stores native D=24 (48B rows, 16B-aligned) directly into
+        # its 32-wide SMEM tile via hardware OOB zero-fill/drop, avoiding QKV padding.
+        # Callers that already pre-padded Q/K/V/output (e.g. AttentionPairBias D=24 -> 32)
+        # pass head_dim=32 and run the matching D=32 kernel with scale = self.head_dim**-0.5.
+        if (
+            self._sm_version == 120
+            and self.head_dim == 24
+            and head_dim == 24
+            and all(t.stride(-2) == head_dim and _aligned(t, 3) for t in (q_flat, k_flat, v_flat))
+        ):
+            padded_head_dim = head_dim
+        else:
+            padded_head_dim = _align_up(max(head_dim, self.head_dim), 16)
+        if padded_head_dim != head_dim:
             if kv_packed:
                 q_flat, k_flat, v_flat = _pad_qkv(q_flat, k_flat, v_flat, padded_head_dim)
             else:
@@ -535,6 +551,8 @@ class PairwiseAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[PairwiseAt
             and output.shape == output_shape
             and output.dtype == q.dtype
             and output.device == q.device
+            and output.is_contiguous()
+            and output.data_ptr() % 16 == 0
         ):
             output_flat = output
         else:
@@ -563,12 +581,25 @@ class PairwiseAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[PairwiseAt
             if lse_flat.numel() == 0:
                 self._null_lse = ((lse_shape, q.device), lse_flat)
         # Bucket selection scans the tuning bundle; a layer repeats its shape across a forward.
-        variant_key = (self._sm_version, q_flat.dtype, padded_head_dim, seqlen_q, seqlen_kv, kv_packed)
+        variant_key = (
+            self._sm_version,
+            q_flat.dtype,
+            padded_head_dim,
+            batch_flat,
+            mult,
+            seqlen_q,
+            seqlen_kv,
+            kv_packed,
+        )
         last = self._last_variant_slot
         if last is not None and last[0] == variant_key:
             variant = last[1]
         else:
-            bucket = get_nearest_bucket(self._sm_version, padded_head_dim, _compute_S(seqlen_q, seqlen_kv))
+            if self._sm_version == 120:
+                num_sms = int(torch.cuda.get_device_properties(q.device).multi_processor_count)
+                bucket = get_sm120_bucket(padded_head_dim, batch_flat, num_heads, seqlen_q, mult, num_sms)
+            else:
+                bucket = get_nearest_bucket(self._sm_version, padded_head_dim, _compute_S(seqlen_q, seqlen_kv))
             variant = _PairwiseAttentionVariant(
                 dtype=q_flat.dtype,
                 head_dim=padded_head_dim,
@@ -623,12 +654,12 @@ class PairwiseAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[PairwiseAt
             output_lse: Optional ``[B_flat, Sq, H, 1]`` float32 buffer written
                 in place, honored by every kernel.
                 ``None`` or a shape/dtype/device mismatch skips the LSE store,
-                as does the SDPA route on SM100, SM103 and SM107 (see below).
+                as does the SDPA route on SM100, SM103, SM107 and SM120 (see below).
 
         Returns:
             Output tensor ``[*, Sq, H, D]``.
 
-        On SM100, SM103 and SM107, a call that cannot compile the kernel, under
+        On SM100, SM103, SM107 and SM120, a call that cannot compile the kernel, under
         ``CUTEDSL_FORCE_CUBIN=1`` or without the sources, runs on SDPA when
         the kernel library predates their CUBINs.
         """

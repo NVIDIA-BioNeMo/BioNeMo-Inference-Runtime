@@ -265,7 +265,11 @@ _ATTENTION_SPEC = _FamilySpec(
     ),
     runtime_key=("head_dim", "bucket", "is_bfloat16", "packed_output"),
     sm90=_Sm90Spec("enabled", ("q", "k", "v", "bias", "output")),
-    sm100=_Sm100Spec("enabled", ("q", "k", "v", "bias", "output")),
+    sm100=_Sm100Spec(
+        "enabled",
+        ("q", "k", "v", "bias", "output"),
+        sm120=(("q", 4), ("k", 4), ("v", 4), ("bias", 4), ("output", 4)),
+    ),
 )
 
 _FAMILY_SPECS: dict[str, _FamilySpec] = {
@@ -380,11 +384,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
         ),
         runtime_key=(*_ATTENTION_SPEC.runtime_key, "kernel_variant"),
         sm90=_ATTENTION_SPEC.sm90,
-        sm100=_Sm100Spec(
-            "enabled",
-            ("q", "k", "v", "bias", "output"),
-            sm120=(("q", 4), ("k", 4), ("v", 4), ("bias", 4), ("output", 4)),
-        ),
+        sm100=_ATTENTION_SPEC.sm100,
     ),
     "dual_gemm_x_x": _FamilySpec(
         fields=(

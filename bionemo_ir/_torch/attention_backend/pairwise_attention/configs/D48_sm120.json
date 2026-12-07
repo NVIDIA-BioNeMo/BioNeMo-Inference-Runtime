@@ -1,0 +1,16 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=0": {
+      "m_block_size": 128,
+      "n_block_size": 64,
+      "num_threads": 128,
+      "v_stages": 1,
+      "min_blocks_per_mp": 3,
+      "k_ring_slots": 1,
+      "v_ring_slots": 1,
+      "prescale_q": true,
+      "grid_order": "mult_m_inner"
+    }
+  }
+}

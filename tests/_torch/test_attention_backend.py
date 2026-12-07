@@ -97,13 +97,40 @@ def test_triangle_auto_select_uses_heur_on_supported_sm(monkeypatch, sm):
     assert attention_backend.auto_select_triangle_attention_backend(torch.bfloat16) == "Heuristic"
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 def test_pairwise_auto_select_uses_cutedsl_where_cubins_ship(monkeypatch: pytest.MonkeyPatch, sm: int) -> None:
     monkeypatch.setattr(attention_utils, "get_sm_version", lambda: sm)
     monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
 
     assert attention_backend.auto_select_pairwise_attention_backend(torch.bfloat16) == "CuTeDSL"
     assert attention_backend.auto_select_pairwise_attention_backend(torch.float32) == "SDPA"
+
+
+@pytest.mark.parametrize("sm", [80, 100, 120])
+@pytest.mark.parametrize(
+    ("head_dim", "expected"),
+    [
+        (None, "CuTeDSL"),
+        (24, "CuTeDSL"),
+        (32, "CuTeDSL"),
+        (48, "CuTeDSL"),
+        (64, "CuTeDSL"),
+        (16, "SDPA"),
+        (96, "SDPA"),
+        (128, "SDPA"),
+    ],
+)
+def test_pairwise_auto_select_routes_head_dims(
+    monkeypatch: pytest.MonkeyPatch, sm: int, head_dim: int | None, expected: str
+) -> None:
+    monkeypatch.setattr(attention_utils, "get_sm_version", lambda: sm)
+
+    assert attention_backend.auto_select_pairwise_attention_backend(torch.bfloat16, head_dim=head_dim) == expected
+
+
+def test_pairwise_auto_select_rejects_nonpositive_head_dim() -> None:
+    with pytest.raises(ValueError, match="head_dim must be positive"):
+        attention_backend.auto_select_pairwise_attention_backend(torch.bfloat16, head_dim=0)
 
 
 @pytest.mark.parametrize("sm", [100, 103, 107, 120])

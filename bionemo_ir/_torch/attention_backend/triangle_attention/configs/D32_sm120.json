@@ -1,0 +1,29 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=1024": {
+      "m_block_size": 128,
+      "n_block_size": 64,
+      "num_threads": 128,
+      "rows_per_cta": 1,
+      "q_in_regs": true,
+      "row_schedule": "seq_row",
+      "v_stages": 1,
+      "frag_ring_slots": 0,
+      "wait_v_after_softmax": true,
+      "min_blocks_per_mp": 3
+    },
+    "S=1536": {
+      "m_block_size": 128,
+      "n_block_size": 64,
+      "num_threads": 128,
+      "rows_per_cta": 2,
+      "q_in_regs": true,
+      "row_schedule": "seq_row",
+      "v_stages": 1,
+      "frag_ring_slots": 2,
+      "wait_v_after_softmax": true,
+      "min_blocks_per_mp": 2
+    }
+  }
+}

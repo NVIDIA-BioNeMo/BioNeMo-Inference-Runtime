@@ -462,7 +462,7 @@ class TriangleAttentionCuTeLeftMask(CuteKernelCache, AttentionBackend[TriangleAt
                 f"(H, D)=({self.num_heads}, {self.head_dim}); got {tuple(q.shape[-2:])}"
             )
 
-        padded_head_dim = _align_up(self.head_dim, 32)
+        padded_head_dim = 16 if self._sm_version == 120 and self.head_dim <= 16 else _align_up(self.head_dim, 32)
         if padded_head_dim != self.head_dim:
             q = _pad_last_dim(q, padded_head_dim)
             k = _pad_last_dim(k, padded_head_dim)

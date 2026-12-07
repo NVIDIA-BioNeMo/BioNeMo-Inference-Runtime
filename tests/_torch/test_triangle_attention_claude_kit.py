@@ -363,6 +363,43 @@ def test_heuristic_routes_blackwell_head_dims(
 
 
 @pytest.mark.parametrize("cuequiv", [True, False], ids=["cuequiv", "no_cuequiv"])
+@pytest.mark.parametrize(
+    ("head_dim", "expected_with_cuequiv"),
+    [
+        (8, "CuTeDSL"),
+        (16, "CuTeDSL"),
+        (32, "CuTeDSL"),
+        (48, "CuTeDSL"),
+        (64, "CuTeDSL"),
+        (112, "CuTeDSL"),
+        (128, "CuTeDSL"),
+        (96, "CUEQUIV"),
+        (160, "SDPA"),
+        (256, "SDPA"),
+        (288, "SDPA"),
+    ],
+)
+def test_heuristic_routes_sm120_head_dims(
+    monkeypatch: pytest.MonkeyPatch, cuequiv: bool, head_dim: int, expected_with_cuequiv: str
+):
+    """SM120 routes D<=16 natively to D16 CuTeDSL, D in (16, 64] / (96, 128] to D32/D64/D128 CuTeDSL,
+    D=96 to CUEQUIV/SDPA, and D>128 to SDPA."""
+    if cuequiv:
+        _skip_without_cuequiv()
+    else:
+        monkeypatch.setitem(sys.modules, "cuequivariance_ops_torch", None)
+    backend = HeuristicTriangleAttention(0, 4, head_dim, 4)
+    backend._sm_version = 120
+    for dtype in (torch.float16, torch.bfloat16):
+        expected = expected_with_cuequiv
+        if not cuequiv and expected == "CUEQUIV":
+            expected = "SDPA"
+        for batch, tokens in ((1, 37), (2, 256), (1, 1024)):
+            key = heuristic_module._RouteKey(0, dtype, batch, tokens, tokens, False)
+            assert backend._select_backend_name(key) == expected
+
+
+@pytest.mark.parametrize("cuequiv", [True, False], ids=["cuequiv", "no_cuequiv"])
 def test_heuristic_fallback_warns_once_per_layer_and_route(monkeypatch: pytest.MonkeyPatch, cuequiv: bool):
     """A layer that leaves ClaudeKit/CuTeDSL raises one ``RuntimeWarning`` per route it takes, however many
     shapes take it; a layer the kernel serves raises none."""
@@ -441,7 +478,9 @@ def _dense_reference(
     return (scores.softmax(dim=-1) @ heads(v)).transpose(2, 3)
 
 
-@pytest.mark.skipif(SM_VERSION not in (80, 86, 89, 90, 100, 103), reason="Heuristic routes SM80-SM103 only")
+@pytest.mark.skipif(
+    SM_VERSION not in (80, 86, 89, 90, 100, 103, 120), reason="Heuristic routes SM80-SM103 and SM120 only"
+)
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize("chunks", ["rows", "query_tiles"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
@@ -479,12 +518,13 @@ def test_heuristic_runs_uncovered_head_dims_on_the_dense_backends(
     graph: bool,
 ):
     """Model callers select Heuristic without a head dim, so a layer whose head dim no kernel serves (D=96 and
-    D=288 anywhere, D=256 on SM100/103) used to raise on its first call. It now runs on cuEquivariance or on
+    D=288 anywhere, D=256 on SM100/103/120) used to raise on its first call. It now runs on cuEquivariance or on
     row-chunked SDPA from the left-mask inputs a Heuristic stack prepares: per-row lengths, a pair bias padded
     along the key axis and an output buffer, eagerly and under graph capture. The caller's ``use_kv_lengths``
     does not matter: Heuristic masks are left-aligned."""
-    if head_dim == 256 and SM_VERSION not in (100, 103):
+    if head_dim == 256 and SM_VERSION not in (100, 103, 120):
         pytest.skip(f"the SM{SM_VERSION} CuTeDSL kernel serves head_dim={head_dim}")
+    expected_fallback = "SDPA" if head_dim == 256 and SM_VERSION == 120 else fallback
     if cuequiv:
         _skip_without_cuequiv()
     else:
@@ -527,10 +567,10 @@ def test_heuristic_runs_uncovered_head_dims_on_the_dense_backends(
         captured.replay()
         torch.cuda.synchronize()
 
-    assert backend.last_backend_name == fallback
+    assert backend.last_backend_name == expected_fallback
     assert result.data_ptr() == output.data_ptr()
     assert torch.isfinite(result).all()
-    if fallback == "SDPA":
+    if expected_fallback == "SDPA":
         assert mask_bytes and max(mask_bytes) <= mask_cap
     expected = _dense_reference(q, k, v, lengths, pair_bias, num_heads, head_dim)
     keyed = lengths > 0  # A row with no key has no defined output.
@@ -641,6 +681,21 @@ def test_native_policy_matches_python_policy(
         pytest.skip("the native heuristic policy is not built")
 
     assert native == heuristic_module._python_policy(90, dtype, 32, num_heads, batch, tokens, i_dim)
+
+
+@pytest.mark.parametrize("head_dim", [16, 32, 64, 96, 128, 160, 256])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("has_lse", [False, True])
+def test_native_policy_matches_python_policy_sm120(
+    head_dim: int,
+    dtype: torch.dtype,
+    has_lse: bool,
+):
+    native = heuristic_module._native_policy(120, dtype, head_dim, 4, 1, 256, 256, has_lse)
+    if native is None:
+        pytest.skip("the native heuristic policy is not built")
+
+    assert native == heuristic_module._python_policy(120, dtype, head_dim, 4, 1, 256, 256)
 
 
 @pytest.mark.parametrize(

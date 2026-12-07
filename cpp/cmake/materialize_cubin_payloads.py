@@ -380,7 +380,11 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
         ),
         runtime_key=(*_ATTENTION_SPEC.runtime_key, "kernel_variant"),
         sm90=_ATTENTION_SPEC.sm90,
-        sm100=_ATTENTION_SPEC.sm100,
+        sm100=_Sm100Spec(
+            "enabled",
+            ("q", "k", "v", "bias", "output"),
+            sm120=(("q", 4), ("k", 4), ("v", 4), ("bias", 4), ("output", 4)),
+        ),
     ),
     "dual_gemm_x_x": _FamilySpec(
         fields=(

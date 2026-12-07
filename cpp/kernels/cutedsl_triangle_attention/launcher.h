@@ -48,6 +48,7 @@ inline constexpr std::size_t kSM90ParameterCount = 21;
 inline constexpr std::size_t kSM100ParameterCount = 20;
 /* Images that fold the bias on the tensor core (D <= 64) also take its tiled MMA. */
 inline constexpr std::size_t kSM100BiasMmaParameterCount = kSM100ParameterCount + 1;
+inline constexpr std::size_t kSM120ParameterCount = 17;
 
 struct SM80Params
 {
@@ -251,6 +252,52 @@ static_assert(offsetof(SM100FastDivmod, multiplier) == 4);
 static_assert(offsetof(SM100FastDivmod, shift_right_1) == 8);
 static_assert(offsetof(SM100FastDivmod, shift_right_2) == 9);
 
+/* SM120 lowers Q/K/V/bias/O to five Hopper-format TMA atoms paired with their
+ * coordinate tensors, plus actual_s_kv, nullable LSE, softmax scales, and
+ * (i_dim, num_heads, seqlen_q).
+ */
+struct SM120Params
+{
+  CUtensorMap q_tma;
+  CoordTensorS3 q_coord;
+  CUtensorMap k_tma;
+  CoordTensorS3 k_coord;
+  CUtensorMap v_tma;
+  CoordTensorS3 v_coord;
+  CUtensorMap bias_tma;
+  CoordTensorS4 bias_coord;
+  CUtensorMap output_tma;
+  CoordTensorS3 output_coord;
+  cute_tensor_s1_d0_t actual_s_kv;
+  cute_tensor_s3_d2_t lse;
+  float softmax_scale_log2;
+  float softmax_scale;
+  std::int32_t i_dim;
+  std::int32_t num_heads;
+  std::int32_t seqlen_q;
+};
+
+inline void pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120ParameterCount])
+{
+  kernel_params[0] = &params->q_tma;
+  kernel_params[1] = &params->q_coord;
+  kernel_params[2] = &params->k_tma;
+  kernel_params[3] = &params->k_coord;
+  kernel_params[4] = &params->v_tma;
+  kernel_params[5] = &params->v_coord;
+  kernel_params[6] = &params->bias_tma;
+  kernel_params[7] = &params->bias_coord;
+  kernel_params[8] = &params->output_tma;
+  kernel_params[9] = &params->output_coord;
+  kernel_params[10] = &params->actual_s_kv;
+  kernel_params[11] = &params->lse;
+  kernel_params[12] = &params->softmax_scale_log2;
+  kernel_params[13] = &params->softmax_scale;
+  kernel_params[14] = &params->i_dim;
+  kernel_params[15] = &params->num_heads;
+  kernel_params[16] = &params->seqlen_q;
+}
+
 } // namespace bioir::cutedsl::triangle_attention::abi
 
 namespace bioir::cutedsl::triangle_attention
@@ -302,7 +349,19 @@ struct KernelSpecSM100
   std::uint32_t num_threads;
 };
 
-using KernelSpec = std::variant<KernelSpecSM80, KernelSpecSM90, KernelSpecSM100>;
+struct KernelSpecSM120
+{
+  std::int32_t target_sm;
+  std::int32_t head_dim;
+  std::int32_t bucket;
+
+  std::uint32_t tile_m;
+  std::uint32_t tile_n;
+  std::uint32_t num_threads;
+  std::uint32_t rows_per_cta;
+};
+
+using KernelSpec = std::variant<KernelSpecSM80, KernelSpecSM90, KernelSpecSM100, KernelSpecSM120>;
 
 struct KernelConfig
 {
@@ -368,11 +427,31 @@ constexpr KernelSpecSM100 make_sm100_spec(std::int32_t target_sm, std::int32_t h
   };
 }
 
+constexpr KernelSpecSM120 make_sm120_spec(
+  std::int32_t target_sm,
+  std::int32_t head_dim,
+  std::int32_t bucket,
+  std::uint32_t tile_m,
+  std::uint32_t tile_n,
+  std::uint32_t num_threads,
+  std::uint32_t rows_per_cta)
+{
+  return KernelSpecSM120{
+    target_sm,
+    head_dim,
+    bucket,
+    tile_m,
+    tile_n,
+    num_threads,
+    rows_per_cta,
+  };
+}
+
 /* One entry for every (target SM, head dimension, S anchor) production
  * configuration. Dtype and packed output select distinct CUBINs but do not
  * change launch geometry.
  */
-inline std::array<KernelSpec, 55> const kKernelSpecs = {
+inline std::array<KernelSpec, 63> const kKernelSpecs = {
   /* SM80 */
   make_sm80_spec(80, 32, 0, 64, 64, 128),
   make_sm80_spec(80, 32, 384, 64, 64, 128),
@@ -444,6 +523,16 @@ inline std::array<KernelSpec, 55> const kKernelSpecs = {
   make_sm100_spec(107, 32, 240),
   make_sm100_spec(107, 64, 208),
   make_sm100_spec(107, 128, 80),
+
+  /* Native SM120 entries use TMA + warp-MMA with host-encoded TMA descriptors. */
+  make_sm120_spec(120, 16, 384, 128, 64, 128, 1),
+  make_sm120_spec(120, 16, 512, 128, 64, 128, 2),
+  make_sm120_spec(120, 32, 1024, 128, 64, 128, 1),
+  make_sm120_spec(120, 32, 1536, 128, 64, 128, 2),
+  make_sm120_spec(120, 64, 128, 64, 64, 128, 1),
+  make_sm120_spec(120, 64, 224, 128, 64, 128, 1),
+  make_sm120_spec(120, 128, 512, 64, 64, 128, 1),
+  make_sm120_spec(120, 128, 768, 128, 128, 256, 1),
 };
 
 inline std::int32_t spec_target_sm(KernelSpec const& spec)
@@ -478,7 +567,7 @@ inline KernelSpec const& find_kernel_spec(std::int32_t target_sm, std::int32_t h
 inline bool supports_direct_launch(KernelSpec const& spec)
 {
   return std::holds_alternative<KernelSpecSM80>(spec) || std::holds_alternative<KernelSpecSM90>(spec)
-    || std::holds_alternative<KernelSpecSM100>(spec);
+    || std::holds_alternative<KernelSpecSM100>(spec) || std::holds_alternative<KernelSpecSM120>(spec);
 }
 
 inline KernelSpecSM80 const& sm80_spec(KernelSpec const& spec)
@@ -502,6 +591,14 @@ inline KernelSpecSM100 const& sm100_spec(KernelSpec const& spec)
   auto const* typed_spec = std::get_if<KernelSpecSM100>(&spec);
   if (typed_spec == nullptr)
     throw std::invalid_argument("triangle-attention kernel does not use the SM100 launch ABI");
+  return *typed_spec;
+}
+
+inline KernelSpecSM120 const& sm120_spec(KernelSpec const& spec)
+{
+  auto const* typed_spec = std::get_if<KernelSpecSM120>(&spec);
+  if (typed_spec == nullptr)
+    throw std::invalid_argument("triangle-attention kernel does not use the SM120 launch ABI");
   return *typed_spec;
 }
 

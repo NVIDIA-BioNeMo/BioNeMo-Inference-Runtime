@@ -47,6 +47,7 @@ constexpr char kSM100NullableLseLaunchAbi[] = "triangle_attention_sm100_nullable
 constexpr char kSM100BiasMmaNullableLseLaunchAbi[] = "triangle_attention_sm100_bias_mma_nullable_lse_v1";
 constexpr char kSM100DynamicLaunchAbi[] = "triangle_attention_sm100_dynamic_nullable_lse_v1";
 constexpr char kSM100DynamicBiasMmaLaunchAbi[] = "triangle_attention_sm100_dynamic_bias_mma_nullable_lse_v1";
+constexpr char kSM120NullableLseLaunchAbi[] = "triangle_attention_sm120_nullable_lse_v1";
 
 bool uses_sm100_bias_mma(KernelConfig const& config)
 {
@@ -61,7 +62,7 @@ bool accepts_null_lse(KernelConfig const& config)
   return abi != nullptr
     && (std::strcmp(abi, kSM80NullableLseLaunchAbi) == 0 || std::strcmp(abi, kSM90NullableLseLaunchAbi) == 0
         || std::strcmp(abi, kSM100NullableLseLaunchAbi) == 0 || std::strcmp(abi, kSM100DynamicLaunchAbi) == 0
-        || uses_sm100_bias_mma(config));
+        || std::strcmp(abi, kSM120NullableLseLaunchAbi) == 0 || uses_sm100_bias_mma(config));
 }
 
 /* Older images store LSE unconditionally, so they still need a buffer. */
@@ -81,13 +82,16 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
   bool const is_sm80 = std::holds_alternative<KernelSpecSM80>(config.spec);
   bool const is_sm90 = std::holds_alternative<KernelSpecSM90>(config.spec);
   bool const is_sm100 = std::holds_alternative<KernelSpecSM100>(config.spec);
-  if (!is_sm80 && !is_sm90 && !is_sm100)
+  bool const is_sm120 = std::holds_alternative<KernelSpecSM120>(config.spec);
+  if (!is_sm80 && !is_sm90 && !is_sm100 && !is_sm120)
     throw std::invalid_argument("triangle-attention config has no direct launch ABI");
 
-  char const* expected_abi = is_sm80 ? kSM80LaunchAbi : (is_sm90 ? kSM90LaunchAbi : kSM100LaunchAbi);
-  char const* expected_nullable_lse_abi
-    = is_sm80 ? kSM80NullableLseLaunchAbi : (is_sm90 ? kSM90NullableLseLaunchAbi : kSM100NullableLseLaunchAbi);
-  std::int32_t const expected_kernel_sm = is_sm80 ? 80 : (is_sm90 ? 90 : 100);
+  char const* expected_abi
+    = is_sm80 ? kSM80LaunchAbi : (is_sm90 ? kSM90LaunchAbi : (is_sm100 ? kSM100LaunchAbi : kSM120NullableLseLaunchAbi));
+  char const* expected_nullable_lse_abi = is_sm80
+    ? kSM80NullableLseLaunchAbi
+    : (is_sm90 ? kSM90NullableLseLaunchAbi : (is_sm100 ? kSM100NullableLseLaunchAbi : kSM120NullableLseLaunchAbi));
+  std::int32_t const expected_kernel_sm = is_sm80 ? 80 : (is_sm90 ? 90 : (is_sm100 ? 100 : 120));
   bool const known_abi = config.cubin.launch_abi != nullptr
     && (std::strcmp(config.cubin.launch_abi, expected_abi) == 0
         || std::strcmp(config.cubin.launch_abi, expected_nullable_lse_abi) == 0
@@ -112,14 +116,14 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
         throw std::invalid_argument("native SM90 triangle-attention CUBIN has an invalid cluster dimension");
     }
   }
-  if (is_sm100)
+  if (is_sm100 || is_sm120)
   {
     if (config.embedded_image == nullptr || !config.embedded_image->sm100.enabled)
-      throw std::invalid_argument("native SM100 triangle-attention CUBIN has no host launch metadata");
+      throw std::invalid_argument("native SM100/SM120 triangle-attention CUBIN has no host launch metadata");
     for (std::uint32_t dimension : config.embedded_image->sm100.block_dims)
     {
       if (dimension == 0)
-        throw std::invalid_argument("native SM100 triangle-attention CUBIN has an invalid block dimension");
+        throw std::invalid_argument("native SM100/SM120 triangle-attention CUBIN has an invalid block dimension");
     }
   }
   if (config.cubin.non_portable_cluster_size_allowed != (is_sm90 || is_sm100))
@@ -158,8 +162,8 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
 
   if (params.k.shape[0] != batch_times_i || params.v.shape != params.k.shape)
     throw std::invalid_argument("k/v shapes must agree and use q.shape[0]");
-  if ((is_sm90 || is_sm100) && seqlen_k != seqlen_q)
-    throw std::invalid_argument("native SM90/SM100 triangle attention requires matching q/k sequence lengths");
+  if ((is_sm90 || is_sm100 || is_sm120) && seqlen_k != seqlen_q)
+    throw std::invalid_argument("native SM90/SM100/SM120 triangle attention requires matching q/k sequence lengths");
   if (params.k.shape[2] != num_heads)
     throw std::invalid_argument("q, k, and v must have the same number of heads");
   if (params.output.shape != params.q.shape)
@@ -478,6 +482,81 @@ void launch_sm100(
     "launch_cubin_kernel(triangle_attention_sm100)");
 }
 
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelSpecSM120 const& spec,
+  embedded::SM100LaunchInfo const& metadata,
+  DType dtype,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  validate_operand_devices(params, cuda_device_for_context(context));
+
+  if (metadata.block_dims[0] != spec.num_threads)
+    throw std::invalid_argument("native SM120 block metadata disagrees with the kernel spec");
+
+  abi::SM120Params device_params{};
+  CUtensorMapDataType const expected_dtype = tma_data_type(dtype == DType::kBFloat16);
+  TmaTensorSource const q_source = make_tma_tensor3_source(params.q, spec.head_dim);
+  TmaTensorSource const k_source = make_tma_tensor3_source(params.k, spec.head_dim);
+  TmaTensorSource const v_source = make_tma_tensor3_source(params.v, spec.head_dim);
+  TmaTensorSource const bias_source = make_tma_bias_source(params.bias);
+  TmaTensorSource const output_source = make_tma_tensor3_source(params.output, spec.head_dim);
+  encode_tma_descriptor(device_params.q_tma, metadata.q, expected_dtype, q_source, "q");
+  finalize_sm90_tma_atom(device_params.q_tma, sm90_tma_operation_tag(q_source));
+  encode_tma_descriptor(device_params.k_tma, metadata.k, expected_dtype, k_source, "k");
+  finalize_sm90_tma_atom(device_params.k_tma, sm90_tma_operation_tag(k_source));
+  encode_tma_descriptor(device_params.v_tma, metadata.v, expected_dtype, v_source, "v");
+  finalize_sm90_tma_atom(device_params.v_tma, sm90_tma_operation_tag(v_source));
+  encode_tma_descriptor(device_params.bias_tma, metadata.bias, expected_dtype, bias_source, "bias");
+  finalize_sm90_tma_atom(device_params.bias_tma, sm90_tma_operation_tag(bias_source));
+  encode_tma_descriptor(device_params.output_tma, metadata.output, expected_dtype, output_source, "output");
+  finalize_sm90_tma_atom(device_params.output_tma, sm90_tma_operation_tag(output_source));
+
+  device_params.q_coord = make_sm90_tensor3_coord(params.q);
+  device_params.k_coord = make_sm90_tensor3_coord(params.k);
+  device_params.v_coord = make_sm90_tensor3_coord(params.v);
+  device_params.bias_coord = make_sm90_bias_coord(params.bias);
+  device_params.output_coord = make_sm90_tensor3_coord(params.output);
+  device_params.actual_s_kv = make_tensor1_descriptor(params.actual_s_kv);
+  if (params.lse.data != 0)
+    device_params.lse = make_tensor3_descriptor(params.lse);
+  device_params.softmax_scale_log2 = params.softmax_scale * kLog2E;
+  device_params.softmax_scale = params.softmax_scale;
+  device_params.i_dim = params.i_dim;
+  device_params.num_heads = params.q.shape[2];
+  device_params.seqlen_q = params.q.shape[1];
+
+  std::uint64_t const m_tiles
+    = ceil_div(static_cast<std::uint64_t>(params.q.shape[1]), static_cast<std::uint64_t>(spec.tile_m));
+  std::uint64_t const grid_x = static_cast<std::uint64_t>(params.q.shape[2]) * m_tiles;
+  std::uint64_t const grid_y
+    = ceil_div(static_cast<std::uint64_t>(params.i_dim), static_cast<std::uint64_t>(spec.rows_per_cta));
+  std::uint64_t const grid_z = static_cast<std::uint64_t>(params.q.shape[0] / params.i_dim);
+  constexpr std::uint64_t kMaxGridYZ = 65535ULL;
+  if (grid_y > kMaxGridYZ)
+    throw std::overflow_error("triangle-attention SM120 grid.y exceeds CUDA limit 65535");
+  if (grid_z > kMaxGridYZ)
+    throw std::overflow_error("triangle-attention SM120 grid.z exceeds CUDA limit 65535");
+
+  cubin_launch_config_t launch_config{};
+  launch_config.grid_x = checked_u32(grid_x, "triangle-attention SM120 grid.x");
+  launch_config.grid_y = static_cast<std::uint32_t>(grid_y);
+  launch_config.grid_z = static_cast<std::uint32_t>(grid_z);
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+
+  void* kernel_params[abi::kSM120ParameterCount];
+  abi::pack_sm120_kernel_params(&device_params, kernel_params);
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr),
+    "launch_cubin_kernel(triangle_attention_sm120)");
+}
+
 embedded::CubinImage const& find_embedded_cubin(
   std::int32_t target_sm,
   std::int32_t head_dim,
@@ -620,6 +699,12 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       params,
       context,
       smem_bytes);
+    return;
+  }
+
+  if (auto const* spec = std::get_if<KernelSpecSM120>(&config.spec))
+  {
+    launch_sm120(loaded, *spec, config.embedded_image->sm100, config.dtype, params, context, smem_bytes);
     return;
   }
 

@@ -409,6 +409,8 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
         )
         if family == "trimul_kf_k2":
             concrete.update(tile_k=32, stages=4, warp_m=2, warp_n=2, epi_n=32, epi_stages=2)
+    elif kernel_sm == 120 and family == "triangle_attention":
+        concrete["sm100_launch"] = _sm100_launch(family, dtype)
     return common | concrete
 
 
@@ -805,6 +807,16 @@ def test_sm120_trimul_registry_uses_its_native_abi(tmp_path: Path, family: str) 
     source = (result.output_dir / f"{family}_registry.cpp").read_text()
     assert f'"{abi}"' in source
     assert source.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == len(_SM120_TMA[family])
+
+
+def test_sm120_triangle_attention_registry_uses_its_native_abi(tmp_path: Path) -> None:
+    family = "triangle_attention"
+    abi = "triangle_attention_sm120_nullable_lse_v1"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi=abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+    assert f'"{abi}"' in source
+    assert source.count("CU_TENSOR_MAP_DATA_TYPE_FLOAT16") == 5
 
 
 def test_sm120_trimul_rejects_cluster_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

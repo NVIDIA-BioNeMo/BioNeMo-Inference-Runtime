@@ -112,6 +112,8 @@ def get_kernel_config(
     kernel_cls = resolve_implementation(implementation)
     if kernel_abi == "sm100":
         return source._build_sm100_config(kernel_cls, **sm100_options(tile_params))
+    if kernel_abi == "sm120":
+        return source._build_sm120_config(kernel_cls, sm_version=sm_version, **tile_params)
     if "mma_tiler_mn" in tile_params:
         return source._build_sm90_config(kernel_cls, **tile_params)
     return source._build_sm80_config(kernel_cls, sm_version=sm_version, **tile_params)

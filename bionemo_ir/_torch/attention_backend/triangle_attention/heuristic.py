@@ -81,10 +81,15 @@ class _RouteKey:
 def _cutedsl_supports(sm_version: int, dtype: torch.dtype, head_dim: int, tokens: int, i_dim: int) -> bool:
     if dtype not in (torch.float16, torch.bfloat16) or tokens <= 0 or i_dim <= 0:
         return False
-    if sm_version not in (80, 86, 89, 90, 100, 103, 107):
+    if sm_version not in (80, 86, 89, 90, 100, 103, 107, 120):
         return False
-    padded_head_dim = ((head_dim + 31) // 32) * 32
-    supported_head_dims = {32, 64, 128} if sm_version in (100, 103, 107) else {32, 64, 128, 256}
+    padded_head_dim = 16 if sm_version == 120 and head_dim <= 16 else ((head_dim + 31) // 32) * 32
+    if sm_version == 120:
+        supported_head_dims = {16, 32, 64, 128}
+    elif sm_version in (100, 103, 107):
+        supported_head_dims = {32, 64, 128}
+    else:
+        supported_head_dims = {32, 64, 128, 256}
     return head_dim > 0 and padded_head_dim in supported_head_dims
 
 

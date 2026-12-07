@@ -17,8 +17,8 @@
 One file per ``(head_dim, n_queries, n_keys, sm)``, named ``D{head_dim}_W{n_queries}_K{n_keys}_sm{sm}.json``; a
 window shape and GPU without one is not served. Its ``kernel_abi`` names the kernel the GPU runs: ``sm90``
 (cp.async and WGMMA) on SM90, ``sm107`` (tcgen05 and TMA) for the one window shape SM107 has a native kernel for,
-and ``sm80`` (cp.async and warp-level MMA) on the others. The kernels derive their tiling from the window shape, so
-the file's single ``default`` entry holds no tile parameters.
+``sm120`` (TMA and warp-level MMA) on SM120, and ``sm80`` (cp.async and warp-level MMA) on the others. The kernels
+derive their tiling from the window shape, so the file's single ``default`` entry holds no tile parameters.
 
 The ``sm107`` kernel is BF16-only: an FP16 call on the same window shape runs the ``sm80`` kernel
 (:func:`dtype_kernel_abi`).
@@ -35,7 +35,7 @@ from bionemo_ir._torch.utils.kernel import get_config_file_name, load_kernel_con
 # Keep package data beside the import path, including when modules are symlinked.
 CONFIGS_DIR = Path(__file__).absolute().parent / "configs"
 CONFIG_KEY = "default"
-KERNEL_ABIS = ("sm80", "sm90", "sm107")
+KERNEL_ABIS = ("sm80", "sm90", "sm107", "sm120")
 # The dtypes each kernel ABI serves; an ABI not named here serves both.
 _ABI_DTYPES = {"sm107": ("bf16",)}
 # The kernel a dtype the configured ABI does not serve runs instead.

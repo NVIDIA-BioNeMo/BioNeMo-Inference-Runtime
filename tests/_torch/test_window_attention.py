@@ -45,7 +45,16 @@ _PAD = (_NK - _W) // 2
 _SOURCE_MODULE = "bionemo_ir._torch.attention_backend.window_attention._source"
 MODES = cutedsl_test_modes(_SOURCE_MODULE)
 #: The kernel each configured GPU runs.
-_KERNEL_ABI_BY_SM = {80: "sm80", 86: "sm80", 89: "sm80", 90: "sm90", 100: "sm80", 103: "sm80", 107: "sm107"}
+_KERNEL_ABI_BY_SM = {
+    80: "sm80",
+    86: "sm80",
+    89: "sm80",
+    90: "sm90",
+    100: "sm80",
+    103: "sm80",
+    107: "sm107",
+    120: "sm120",
+}
 
 
 @pytest.mark.parametrize("symlink", [False, True])
@@ -116,8 +125,116 @@ def test_sm107_selects_the_source_shape_without_aliasing_its_device(selector, dt
 def test_the_sm107_kernel_runs_bf16_and_leaves_fp16_to_the_warp_mma_kernel() -> None:
     assert dtype_kernel_abi("sm107", "bf16") == "sm107"
     assert dtype_kernel_abi("sm107", "fp16") == "sm80"
-    for abi in ("sm80", "sm90"):
+    for abi in ("sm80", "sm90", "sm120"):
         assert dtype_kernel_abi(abi, "bf16") == dtype_kernel_abi(abi, "fp16") == abi
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_sm120_source_compiles_both_dtypes_for_sm_120a_with_sm_count(
+    monkeypatch: pytest.MonkeyPatch, fresh_caches: None, dtype: str
+) -> None:
+    """The SM120 config compiles the native TMA kernel for sm_120a in both BF16 and FP16, keyed by the SM count."""
+    checks, kernels, options, keys = [], [], [], []
+    executable = object()
+
+    def make_kernel(abi: str, *shape: int, num_sms: int | None = None) -> object:
+        kernels.append((abi, *shape, num_sms))
+        return object()
+
+    def compile_source(compile_kernel, kernel, dtype_str, *rest) -> object:
+        return compile_kernel(kernel)
+
+    source = SimpleNamespace(
+        can_implement=lambda *args: checks.append(args) or True,
+        make_kernel=make_kernel,
+        compile_options=lambda abi, base: base + (" --gpu-arch sm_120a" if abi == "sm120" else ""),
+        compile_window_attention_source=compile_source,
+    )
+    monkeypatch.setattr(window_cutedsl, "load_source_module", lambda package: source)
+    monkeypatch.setattr(
+        window_cutedsl.torch.cuda, "get_device_properties", lambda index: SimpleNamespace(multi_processor_count=82)
+    )
+    monkeypatch.setattr(window_cutedsl.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "load_from_cache", lambda self, key: keys.append(key))
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "save_to_cache", lambda self, key, value: keys.append(key))
+    monkeypatch.setattr(
+        window_cutedsl.WindowAttentionCuTe,
+        "compile",
+        lambda self, *args, **kwargs: options.append(kwargs) or executable,
+    )
+    op = window_cutedsl.WindowAttentionCuTe(120, dtype, _D, _W, _NK)
+    assert op._load_or_compile_source((120, dtype, _D, _W, _NK)) is executable
+    assert checks == [("sm120", dtype, _D, _W, _NK, 120)]
+    assert kernels == [("sm120", _D, _W, _NK, 82)]
+    assert options == [{"options": "--enable-tvm-ffi --gpu-arch sm_120a"}]
+    assert keys == [("window_attention_cute", 2, 120, "sm120", dtype, _D, _W, _NK, 82)] * 2
+
+
+@pytest.mark.parametrize(("sm", "dtype"), [(107, "bf16"), (120, "bf16"), (120, "fp16")])
+def test_source_in_memory_cache_separates_devices_by_sm_count(
+    monkeypatch: pytest.MonkeyPatch, fresh_caches: None, sm: int, dtype: str
+) -> None:
+    """Devices with different SM counts must not share an sm107 or sm120 source executable whose grid bakes num_sms."""
+    built: list[int | None] = []
+    sm_counts = {0: 82, 1: 170}
+    current = {"device": 0}
+
+    def make_kernel(abi: str, *shape: int, num_sms: int | None = None) -> object:
+        built.append(num_sms)
+        return object()
+
+    source = SimpleNamespace(
+        can_implement=lambda *args: True,
+        make_kernel=make_kernel,
+        compile_options=lambda abi, base: base,
+        compile_window_attention_source=lambda compile_kernel, kernel, *rest: compile_kernel(kernel),
+    )
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    monkeypatch.setattr(window_cutedsl, "load_source_module", lambda package: source)
+    monkeypatch.setattr(window_cutedsl.torch.cuda, "current_device", lambda: current["device"])
+    monkeypatch.setattr(
+        window_cutedsl.torch.cuda,
+        "get_device_properties",
+        lambda index: SimpleNamespace(multi_processor_count=sm_counts[index]),
+    )
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "load_from_cache", lambda self, key: None)
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "save_to_cache", lambda self, key, value: None)
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "compile", lambda self, *args, **kwargs: object())
+
+    op = window_cutedsl.WindowAttentionCuTe(sm, dtype, _D, _W, _NK)
+    exe_dev0 = op.executable()
+    assert op.executable() is exe_dev0
+    current["device"] = 1
+    exe_dev1 = op.executable()
+    assert exe_dev1 is not exe_dev0
+    assert op.executable() is exe_dev1
+    assert built == [82, 170]
+
+
+def test_sm120_rejects_grid_batch_or_y_over_cuda_limit(monkeypatch: pytest.MonkeyPatch, fresh_caches: None) -> None:
+    """The SM120 host entrypoint rejects batch > 65535 or both grid.y candidates > 65535 before launch."""
+    launched = []
+    monkeypatch.setattr(window_cutedsl.WindowAttentionCuTe, "executable", lambda self: object())
+    monkeypatch.setattr(window_cutedsl, "launch_compiled_kernel", lambda *args: launched.append(args))
+    op = window_cutedsl.WindowAttentionCuTe(120, "bf16", _D, _W, _NK)
+
+    q_bad_b = SimpleNamespace(shape=(65536, _W, 1, _D))
+    bias_bad_b = SimpleNamespace(shape=(65536, 1, 1, _W, _NK))
+    with pytest.raises(ValueError, match="batch <= 65535"):
+        op(q_bad_b, q_bad_b, q_bad_b, bias_bad_b, q_bad_b, _D**-0.5)
+
+    q_bad_y = SimpleNamespace(shape=(1, 131071 * _W, 65536, _D))
+    bias_bad_y = SimpleNamespace(shape=(1, 131071, 65536, _W, _NK))
+    with pytest.raises(ValueError, match="min\\(ceil\\(T / 2\\), H\\) <= 65535"):
+        op(q_bad_y, q_bad_y, q_bad_y, bias_bad_y, q_bad_y, _D**-0.5)
+
+    assert launched == []
+
+    # Large T with H=1 fits via tg_h (grid.x=65536, grid.y=1) and reaches launch.
+    q_ok = SimpleNamespace(shape=(1, 131071 * _W, 1, _D))
+    bias_ok = SimpleNamespace(shape=(1, 131071, 1, _W, _NK))
+    op(q_ok, q_ok, q_ok, bias_ok, q_ok, _D**-0.5)
+    assert len(launched) == 1
 
 
 @pytest.mark.parametrize(("dtype", "kernel_abi"), [("bf16", "sm107"), ("fp16", "sm80")])
@@ -221,9 +338,9 @@ def test_sm107_resource_check_enforces_its_hard_cap(dtype: str) -> None:
     assert not source.can_implement("sm80", dtype, 512, _W, _NK, 107)
 
 
-@pytest.mark.parametrize("sm", [70, 75, 120, 121])
+@pytest.mark.parametrize("sm", [70, 75, 121])
 def test_gpus_without_a_config_decline(selector, sm: int) -> None:
-    """GPUs before SM80 and the SM12x consumer parts have no config: the model keeps its attention backend."""
+    """GPUs before SM80 and SM121 have no config: the model keeps its attention backend."""
     assert selector(sm) is None
 
 
@@ -277,7 +394,7 @@ def test_forced_cubin_serves_the_packaged_kernel(monkeypatch: pytest.MonkeyPatch
     _requires_kernel()
     require_cubin_family("window_attention")
     monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
-    if SM_VERSION == 107 and not _cubin_variant_shipped():
+    if SM_VERSION in (107, 120) and not _cubin_variant_shipped():
         with pytest.raises(RuntimeError, match=f"CUTEDSL_FORCE_CUBIN.*SM{SM_VERSION}"):
             get_window_attention_op(torch.bfloat16, _D, _W, _NK)
         return
@@ -332,7 +449,7 @@ def test_a_build_without_kernel_sources_serves_the_cubin_or_declines(
 
     monkeypatch.setattr(window_cutedsl, "load_source_module", missing)
     op = get_window_attention_op(torch.bfloat16, _D, _W, _NK)
-    if _cubin_family_shipped() and (SM_VERSION != 107 or _cubin_variant_shipped()):
+    if _cubin_family_shipped() and (SM_VERSION not in (107, 120) or _cubin_variant_shipped()):
         assert op is not None
         assert isinstance(op.executable(), CuTeDSLKernelLibraryExecutable)
     else:
@@ -353,7 +470,7 @@ def _inputs(samples: int, atoms: int, bias_samples: int, dtype: torch.dtype, col
     return q, k, v, bias.to(dtype), n, windows
 
 
-def _reference(q, k, v, bias, n: int, windows: int) -> torch.Tensor:
+def _reference(q, k, v, bias, n: int, windows: int, scale: float | None = None) -> torch.Tensor:
     """fp32 attention over gathered key windows; rows outside ``[0, n)`` are zero vectors, and each batch item's
     consecutive samples share its bias."""
     samples = q.shape[0]
@@ -363,7 +480,8 @@ def _reference(q, k, v, bias, n: int, windows: int) -> torch.Tensor:
     vw = v.float()[:, keys.clamp(0, n - 1)] * valid
     qw = q.float().view(samples, windows, _W, _H, _D)
     sample_bias = bias.float().repeat_interleave(samples // bias.shape[0], dim=0)
-    logits = torch.einsum("stqhd,stkhd->sthqk", qw, kw) * _D**-0.5 + sample_bias
+    logit_scale = _D**-0.5 if scale is None else float(scale)
+    logits = torch.einsum("stqhd,stkhd->sthqk", qw, kw) * logit_scale + sample_bias
     out = torch.einsum("sthqk,stkhd->stqhd", torch.softmax(logits, dim=-1), vw)
     return out.reshape(samples, n, _H, _D)
 
@@ -371,7 +489,7 @@ def _reference(q, k, v, bias, n: int, windows: int) -> torch.Tensor:
 def _run(mode: str, monkeypatch: pytest.MonkeyPatch, operation):
     """Run ``operation`` twice through exactly the ``mode`` path; the mode holds for the rest of the test."""
     if mode == "cubin":
-        if SM_VERSION == 107 and not _cubin_variant_shipped():
+        if SM_VERSION in (107, 120) and not _cubin_variant_shipped():
             pytest.skip("this build has no window attention image for the current SM")
         require_cubin_family("window_attention")
     return run_cutedsl_test_mode(mode, monkeypatch, window_cutedsl.WindowAttentionCuTe, window_cutedsl, operation)
@@ -500,7 +618,7 @@ def test_batch_items_with_several_samples_share_their_items_bias(mode: str, monk
 def test_cubin_launcher_checks_the_layout_it_is_handed(monkeypatch: pytest.MonkeyPatch, fresh_caches: None) -> None:
     """The C++ launcher re-checks shapes and strides: raw pointers reach the device only in the layout compiled for."""
     _requires_kernel()
-    if SM_VERSION == 107 and not _cubin_variant_shipped():
+    if SM_VERSION in (107, 120) and not _cubin_variant_shipped():
         pytest.skip("this build has no window attention image for the current SM")
     require_cubin_family("window_attention")
     monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
@@ -536,6 +654,54 @@ def test_fully_masked_fp16_windows_stay_finite() -> None:
     assert torch.isfinite(out).all()
 
 
+@pytest.mark.parametrize("mode", MODES)
+def test_fully_masked_bf16_windows_stay_finite(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit all--inf bias window in bf16 must produce finite zero output on SM120 instead of NaN."""
+    _requires_kernel()
+    if SM_VERSION != 120:
+        pytest.skip("only the SM120 kernel guards all--inf bf16 rows")
+    q, k, v, bias, _, _ = _inputs(2, 64, 1, torch.bfloat16, False)
+    bias[:, 0] = -float("inf")
+    out = _run(mode, monkeypatch, lambda: window_attention(q, k, v, bias, _W, _NK))
+    assert torch.isfinite(out).all()
+    assert (out[:, :_W] == 0).all()
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_sm120_preserves_finite_bf16_maxima_below_minus_1e38(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finite BF16 logits below -1e38 (down to -FLT_MAX) must keep their exact maximum instead of underflowing to 0."""
+    _requires_kernel()
+    if SM_VERSION != 120:
+        pytest.skip("only the SM120 kernel preserves finite bf16 maxima below -1e38")
+    q, k, v, bias, _, _ = _inputs(1, 192, 1, torch.bfloat16, False)
+    q.zero_()
+    k.zero_()
+    v.fill_(1.0)
+    bias.fill_(-3.0e38)
+    bias[:, :, :, :, 64] = -2.0e38
+    out = _run(mode, monkeypatch, lambda: window_attention(q, k, v, bias, _W, _NK))
+    # Interior windows [1..4] have valid key 64 inside [0, 192) so V=1 gives exact 1.0.
+    torch.testing.assert_close(
+        out[:, _W : 5 * _W].float(), torch.ones_like(out[:, _W : 5 * _W].float()), atol=1e-2, rtol=1e-2
+    )
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_explicit_zero_scale_uses_bias_only_weights(
+    mode: str, monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """``scale=0.0`` computes ``softmax(bias) v`` without dividing by zero."""
+    _requires_kernel()
+    if SM_VERSION != 120:
+        pytest.skip("only the SM120 kernel avoids dividing by scale")
+    torch.manual_seed(0)
+    q, k, v, bias, n, windows = _inputs(2, 64, 1, dtype, False)
+    out = _run(mode, monkeypatch, lambda: window_attention(q, k, v, bias, _W, _NK, scale=0.0))
+    assert torch.isfinite(out.float()).all()
+    torch.testing.assert_close(out.float(), _reference(q, k, v, bias, n, windows, scale=0.0), atol=2e-2, rtol=2e-2)
+
+
 def test_window_attention_takes_the_bias_to_the_queries_device() -> None:
     """A bias on another device is moved to the queries' device, as the attention backend does."""
     _requires_kernel()
@@ -562,11 +728,12 @@ def test_logits_all_at_a_large_negative_mask_average_the_values(
     and the row max must cancel exactly, or exp2 of its rounding residual overflows to inf and the row turns NaN. The
     masks reach bias / scale near FP32's limit (-1e37 / 32**-0.5 is -5.7e37); one past it is out of contract.
 
-    Only the SM107 kernel subtracts the max before scaling; the warp-MMA and WGMMA kernels still fold it into an FMA.
+    Only the SM107 and SM120 kernels subtract the max before scaling; the warp-MMA and WGMMA kernels still fold it
+    into an FMA.
     """
     _requires_kernel()
-    if SM_VERSION != 107:
-        pytest.skip("only the SM107 kernel cancels the row max exactly")
+    if SM_VERSION not in (107, 120):
+        pytest.skip("only the SM107 and SM120 kernels cancel the row max exactly")
     torch.manual_seed(0)
     q, k, v, bias, n, windows = _inputs(2, 300, 1, torch.bfloat16, False)
     q, k = torch.zeros_like(q), torch.zeros_like(k)
@@ -625,3 +792,7 @@ def test_an_empty_call_returns_an_empty_output() -> None:
     bias = torch.empty(1, 1, _H, _W, _NK, device="cuda", dtype=torch.bfloat16)
     out = window_attention(q, q, q, bias, _W, _NK)
     assert out.shape == (0, _W, _H, _D)
+    q_zero_n = torch.empty(1, 0, _H, _D, device="cuda", dtype=torch.bfloat16)
+    bias_zero_t = torch.empty(1, 0, _H, _W, _NK, device="cuda", dtype=torch.bfloat16)
+    out_zero_n = window_attention(q_zero_n, q_zero_n, q_zero_n, bias_zero_t, _W, _NK)
+    assert out_zero_n.shape == (1, 0, _H, _D)

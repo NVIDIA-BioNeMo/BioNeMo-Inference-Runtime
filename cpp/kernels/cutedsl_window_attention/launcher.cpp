@@ -27,8 +27,10 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace bioir::cutedsl::window_attention
 {
@@ -38,9 +40,11 @@ namespace
 constexpr char kSM80LaunchAbi[] = "window_attention_sm80_v1";
 constexpr char kSM90LaunchAbi[] = "window_attention_sm90_v1";
 constexpr char kSM107LaunchAbi[] = "window_attention_sm107_v1";
+constexpr char kSM120LaunchAbi[] = "window_attention_sm120_v1";
 constexpr std::int32_t kSM80KernelSM = 80;
 constexpr std::int32_t kSM90KernelSM = 90;
 constexpr std::int32_t kSM107KernelSM = 107;
+constexpr std::int32_t kSM120KernelSM = 120;
 // Every image was compiled for sample, row, and bias strides divisible by 8 elements (16 bytes).
 constexpr std::int64_t kStrideAlignment = 8;
 // The warp-MMA and WGMMA kernels put samples and windows on the grid's y and z axes.
@@ -51,6 +55,15 @@ constexpr std::int64_t kSM107WindowsPerStep = 4;
 constexpr std::int64_t kSM107CtasPerSM = 2;
 constexpr std::uint32_t kSM107QueryRows = 128;
 constexpr std::uint32_t kSM107KeyRows = 224;
+// The SM120 kernel: each CTA processes 2 consecutive windows (64 query rows, 160-row key union) with 28,688 B of
+// dynamic shared memory at 100% shared-memory carveout (3 CTAs/SM = 12 warps/SM). Fixed shape: D=32, W=32, K=128.
+constexpr std::int32_t kSM120WindowsPerCta = 2;
+constexpr std::int32_t kSM120MinBlocksPerMp = 3;
+constexpr std::uint32_t kSM120QueryRows = 64;
+constexpr std::uint32_t kSM120KeyRows = 160;
+// Working set is 8 KiB * (S + B) * T * H; 12,288 units = 96 MiB (3,072 * 4 heads).
+constexpr std::int64_t kSM120HtgThreshold = 12288;
+constexpr int kSM120PreferredSmemCarveout = 100;
 
 bool dtype_is_bfloat16(DType dtype)
 {
@@ -82,13 +95,26 @@ bool is_sm107_abi(EmbeddedCubinImage const& cubin)
   return cubin.kernel_sm == kSM107KernelSM && equal_c_strings(cubin.launch_abi, kSM107LaunchAbi);
 }
 
+bool is_sm120_abi(EmbeddedCubinImage const& cubin)
+{
+  return cubin.kernel_sm == kSM120KernelSM && equal_c_strings(cubin.launch_abi, kSM120LaunchAbi);
+}
+
+bool select_sm120_use_htg(std::int32_t S, std::int32_t B, std::int32_t T, std::int32_t H, std::int32_t num_groups)
+{
+  bool const prefer_htg = (std::int64_t{S} + B) * T * H >= kSM120HtgThreshold;
+  return num_groups <= kMaxGridYZ && (prefer_htg || H > kMaxGridYZ);
+}
+
 bool has_launch_metadata(embedded::CubinImage const& image)
 {
-  // The WGMMA image runs only on the SM90 it was built for, the tcgen05 one only on SM107 for its one BF16 shape.
+  // The WGMMA image runs only on SM90, the tcgen05 one only on SM107 (BF16), and the TMA warp-MMA one only on SM120.
   bool const sm107_matches = is_sm107_abi(image.cubin) && image.cubin.target_sm == 107 && image.is_bfloat16
     && image.head_dim == 32 && image.n_queries == 32 && image.n_keys == 128;
-  bool const abi_matches
-    = is_sm80_abi(image.cubin) || (is_sm90_abi(image.cubin) && image.cubin.target_sm == 90) || sm107_matches;
+  bool const sm120_matches = is_sm120_abi(image.cubin) && image.cubin.target_sm == 120 && image.head_dim == 32
+    && image.n_queries == 32 && image.n_keys == 128;
+  bool const abi_matches = is_sm80_abi(image.cubin) || (is_sm90_abi(image.cubin) && image.cubin.target_sm == 90)
+    || sm107_matches || sm120_matches;
   return abi_matches && !image.cubin.non_portable_cluster_size_allowed && image.cubin.dynamic_smem_bytes > 0
     && image.head_dim > 0 && image.n_queries > 0 && image.n_keys > 0 && image.num_threads > 0
     && image.num_threads <= 1024;
@@ -210,6 +236,14 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
     std::int64_t const steps = (T + kSM107WindowsPerStep - 1) / kSM107WindowsPerStep * std::int64_t{H} * S;
     if (steps > std::numeric_limits<std::int32_t>::max())
       throw std::invalid_argument("window_attention SM107 launches at most 2^31 - 1 steps");
+  }
+  else if (is_sm120_abi(config.cubin))
+  {
+    std::int32_t const num_groups = (T + kSM120WindowsPerCta - 1) / kSM120WindowsPerCta;
+    bool const use_htg = select_sm120_use_htg(S, B, T, H, num_groups);
+    std::int32_t const gy = use_htg ? num_groups : H;
+    if (gy > kMaxGridYZ || B > kMaxGridYZ)
+      throw std::invalid_argument("window_attention SM120 grid.y and batch must be at most 65535");
   }
   else if (S > kMaxGridYZ || T > kMaxGridYZ)
   {
@@ -346,11 +380,14 @@ void launch_sm90(cubin_kernel_t loaded, KernelConfig const& config, LaunchParams
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(window_attention_sm90)");
 }
 
-TmaDescriptorInfo
-sm107_descriptor_info(std::uint32_t rank, std::array<std::uint32_t, kTmaMaxRank> box, CUtensorMapSwizzle swizzle)
+TmaDescriptorInfo tma_descriptor_info(
+  CUtensorMapDataType data_type,
+  std::uint32_t rank,
+  std::array<std::uint32_t, kTmaMaxRank> box,
+  CUtensorMapSwizzle swizzle)
 {
   TmaDescriptorInfo info{};
-  info.data_type = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+  info.data_type = data_type;
   info.rank = rank;
   for (std::uint32_t index = 0; index < rank; ++index)
   {
@@ -367,7 +404,7 @@ sm107_descriptor_info(std::uint32_t rank, std::array<std::uint32_t, kTmaMaxRank>
 }
 
 // An [S, N, H, 32] view as the kernel's (d, h, row, s) map, innermost first.
-TmaTensorSource sm107_rows_source(Tensor4View const& view)
+TmaTensorSource tma_rows_source(Tensor4View const& view)
 {
   return TmaTensorSource{
     view.data,
@@ -389,7 +426,7 @@ TmaTensorSource sm107_rows_source(Tensor4View const& view)
 }
 
 // The [B, T, H, 32, 128] bias as the kernel's (key, query, h, t, b) map, innermost first.
-TmaTensorSource sm107_bias_source(Tensor5View const& view)
+TmaTensorSource tma_bias_source(Tensor5View const& view)
 {
   return TmaTensorSource{
     view.data,
@@ -430,14 +467,15 @@ void launch_sm107(cubin_kernel_t loaded, CUcontext context, KernelConfig const& 
   abi::SM107Params device_params{};
   CUtensorMapDataType const dtype = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
   TmaDescriptorInfo const query_rows
-    = sm107_descriptor_info(4, {32, 1, kSM107QueryRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
-  TmaDescriptorInfo const key_rows = sm107_descriptor_info(4, {32, 1, kSM107KeyRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
-  TmaDescriptorInfo const bias_tile = sm107_descriptor_info(5, {64, 32, 1, 4, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
-  encode_tma_descriptor(device_params.q, query_rows, dtype, sm107_rows_source(params.q), "q");
-  encode_tma_descriptor(device_params.k, key_rows, dtype, sm107_rows_source(params.k), "k");
-  encode_tma_descriptor(device_params.v, key_rows, dtype, sm107_rows_source(params.v), "v");
-  encode_tma_descriptor(device_params.bias, bias_tile, dtype, sm107_bias_source(params.bias), "bias");
-  encode_tma_descriptor(device_params.output, query_rows, dtype, sm107_rows_source(params.output), "output");
+    = tma_descriptor_info(dtype, 4, {32, 1, kSM107QueryRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
+  TmaDescriptorInfo const key_rows
+    = tma_descriptor_info(dtype, 4, {32, 1, kSM107KeyRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
+  TmaDescriptorInfo const bias_tile = tma_descriptor_info(dtype, 5, {64, 32, 1, 4, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  encode_tma_descriptor(device_params.q, query_rows, dtype, tma_rows_source(params.q), "q");
+  encode_tma_descriptor(device_params.k, key_rows, dtype, tma_rows_source(params.k), "k");
+  encode_tma_descriptor(device_params.v, key_rows, dtype, tma_rows_source(params.v), "v");
+  encode_tma_descriptor(device_params.bias, bias_tile, dtype, tma_bias_source(params.bias), "bias");
+  encode_tma_descriptor(device_params.output, query_rows, dtype, tma_rows_source(params.output), "output");
   device_params.heads = H;
   device_params.samples = S;
   device_params.windows = T;
@@ -461,6 +499,99 @@ void launch_sm107(cubin_kernel_t loaded, CUcontext context, KernelConfig const& 
   launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
   check_cuda_driver(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(window_attention_sm107)");
+}
+
+void configure_sm120_carveout(CUfunction function)
+{
+  static thread_local CUfunction last_configured = nullptr;
+  if (last_configured == function)
+    return;
+  static std::mutex mutex;
+  static std::unordered_set<CUfunction> configured;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (configured.find(function) == configured.end())
+  {
+    // SM120 defaults to a 64 KiB shared-memory carveout when dynamic_smem_bytes <= 48 KiB, capping a 28,688 B CTA at
+    // 2 CTAs/SM instead of 3 CTAs/SM. Requesting 100% (100 KiB) unlocks 3 CTAs/SM = 12 active warps/SM.
+    check_cuda_driver(
+      cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, kSM120PreferredSmemCarveout),
+      "cuFuncSetAttribute(PREFERRED_SHARED_MEMORY_CARVEOUT, window_attention_sm120)");
+    configured.insert(function);
+  }
+  last_configured = function;
+}
+
+/* The descriptors and grid match ``launch`` in sm120_window_attn.py: SWIZZLE_64B boxes of 32 dims by 64 query rows
+ * (q, output) or 160 key rows (k, v), and a SWIZZLE_128B bias box of 64 keys by 32 queries by 2 windows. Sample
+ * splitting balances CTAs across the active device's SMs at 3 CTAs/SM, and large working sets flip to h_tg order.
+ */
+void launch_sm120(cubin_kernel_t loaded, CUcontext context, KernelConfig const& config, LaunchParams const& params)
+{
+  configure_sm120_carveout(loaded.function);
+
+  std::int32_t const S = params.q.shape[0];
+  std::int32_t const H = params.q.shape[2];
+  std::int32_t const B = params.bias.shape[0];
+  std::int32_t const T = params.bias.shape[1];
+  std::int32_t const spb = S / B;
+  std::int32_t const num_groups = (T + kSM120WindowsPerCta - 1) / kSM120WindowsPerCta;
+  std::int64_t const base_ctas = std::int64_t{num_groups} * H * B;
+  std::int64_t const sms = std::max<std::int64_t>(cuda_multiprocessor_count_for_context(context), 1);
+
+  std::int64_t const c1_sm = std::max<std::int64_t>((base_ctas + sms - 1) / sms, kSM120MinBlocksPerMp);
+  std::int32_t s_chunks = 1;
+  std::int64_t best_cost = c1_sm * (std::int64_t{spb} * 10 + 20);
+  if (spb > 1)
+  {
+    for (std::int32_t c = 2; c <= 8 && c <= spb; ++c)
+    {
+      std::int64_t const c_sm = std::max<std::int64_t>((base_ctas * c + sms - 1) / sms, kSM120MinBlocksPerMp);
+      std::int64_t const max_s = (spb + c - 1) / c;
+      std::int64_t const cost = c_sm * (max_s * 10 + 20);
+      if (cost < best_cost)
+      {
+        best_cost = cost;
+        s_chunks = c;
+      }
+    }
+  }
+
+  std::int32_t const use_htg = select_sm120_use_htg(S, B, T, H, num_groups) ? 1 : 0;
+  std::int32_t const gx = use_htg != 0 ? H : num_groups;
+  std::int32_t const gy = use_htg != 0 ? num_groups : H;
+
+  abi::SM120Params device_params{};
+  CUtensorMapDataType const dtype = tma_data_type(dtype_is_bfloat16(config.dtype));
+  TmaDescriptorInfo const query_rows
+    = tma_descriptor_info(dtype, 4, {32, 1, kSM120QueryRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
+  TmaDescriptorInfo const key_rows
+    = tma_descriptor_info(dtype, 4, {32, 1, kSM120KeyRows, 1, 0}, CU_TENSOR_MAP_SWIZZLE_64B);
+  TmaDescriptorInfo const bias_tile = tma_descriptor_info(dtype, 5, {64, 32, 1, 2, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+  encode_tma_descriptor(device_params.q, query_rows, dtype, tma_rows_source(params.q), "q");
+  encode_tma_descriptor(device_params.k, key_rows, dtype, tma_rows_source(params.k), "k");
+  encode_tma_descriptor(device_params.v, key_rows, dtype, tma_rows_source(params.v), "v");
+  encode_tma_descriptor(device_params.bias, bias_tile, dtype, tma_bias_source(params.bias), "bias");
+  encode_tma_descriptor(device_params.output, query_rows, dtype, tma_rows_source(params.output), "output");
+  device_params.samples_per_item = spb;
+  device_params.s_chunks = s_chunks;
+  device_params.use_htg = use_htg;
+  device_params.softmax_scale = params.softmax_scale;
+
+  void* kernel_params[abi::kSM120ParameterCount]{};
+  abi::pack_sm120_kernel_params(&device_params, kernel_params);
+
+  cubin_launch_config_t launch_config{};
+  launch_config.grid_x = checked_u32(
+    static_cast<std::uint64_t>(gx) * static_cast<std::uint64_t>(s_chunks), "window_attention_sm120 grid.x");
+  launch_config.grid_y = checked_u32(static_cast<std::uint64_t>(gy), "window_attention_sm120 grid.y");
+  launch_config.grid_z = checked_u32(static_cast<std::uint64_t>(B), "window_attention_sm120 grid.z");
+  launch_config.block_x = config.embedded_image->num_threads;
+  launch_config.block_y = 1;
+  launch_config.block_z = 1;
+  launch_config.dynamic_smem_bytes = config.cubin.dynamic_smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(window_attention_sm120)");
 }
 
 bool is_preload_compatible(embedded::CubinImage const& image, std::int32_t device_sm)
@@ -509,7 +640,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
   validate_operand_devices(params, cuda_device_for_context(context));
 
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (is_sm107_abi(config.cubin))
+  if (is_sm120_abi(config.cubin))
+    launch_sm120(loaded, context, config, params);
+  else if (is_sm107_abi(config.cubin))
     launch_sm107(loaded, context, config, params);
   else if (is_sm90_abi(config.cubin))
     launch_sm90(loaded, config, params);

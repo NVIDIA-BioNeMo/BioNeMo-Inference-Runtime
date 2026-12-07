@@ -226,6 +226,47 @@ static_assert(offsetof(SM107Params, heads) == 640);
 static_assert(offsetof(SM107Params, ctas) == 660);
 static_assert(offsetof(SM107Params, softmax_scale) == 668);
 
+/* The SM120 TMA warp-MMA kernel (BF16 and FP16, D = 32, 32-query windows over
+ * 128 keys) takes five TMA descriptors by value (q, k, v, bias, output; see
+ * launch_sm120 for their boxes), then the samples-per-bias-item count, the
+ * sample-chunk split factor, the h_tg grid-order flag, and the softmax scale.
+ */
+inline constexpr std::size_t kSM120ParameterCount = 9;
+
+struct SM120Params
+{
+  CUtensorMap q;
+  CUtensorMap k;
+  CUtensorMap v;
+  CUtensorMap bias;
+  CUtensorMap output;
+  std::int32_t samples_per_item;
+  std::int32_t s_chunks;
+  std::int32_t use_htg;
+  float softmax_scale;
+};
+
+inline void pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120ParameterCount])
+{
+  kernel_params[0] = &params->q;
+  kernel_params[1] = &params->k;
+  kernel_params[2] = &params->v;
+  kernel_params[3] = &params->bias;
+  kernel_params[4] = &params->output;
+  kernel_params[5] = &params->samples_per_item;
+  kernel_params[6] = &params->s_chunks;
+  kernel_params[7] = &params->use_htg;
+  kernel_params[8] = &params->softmax_scale;
+}
+
+static_assert(kSM120ParameterCount == 9);
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(offsetof(SM120Params, output) == 512);
+static_assert(offsetof(SM120Params, samples_per_item) == 640);
+static_assert(offsetof(SM120Params, s_chunks) == 644);
+static_assert(offsetof(SM120Params, use_htg) == 648);
+static_assert(offsetof(SM120Params, softmax_scale) == 652);
+
 } // namespace bioir::cutedsl::window_attention::abi
 
 namespace bioir::cutedsl::window_attention

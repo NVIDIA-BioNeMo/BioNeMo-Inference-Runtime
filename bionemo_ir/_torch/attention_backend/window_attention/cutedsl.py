@@ -36,6 +36,8 @@ from ._cubin import WindowAttentionCubinExecutable
 __all__ = ["WindowAttentionCuTe"]
 
 _LOG2_E = 1.4426950408889634
+_MAX_GRID_YZ = 65535
+_SM120_WINDOWS_PER_CTA = 2
 
 
 class WindowAttentionCuTe(CuteKernelCache):
@@ -76,7 +78,7 @@ class WindowAttentionCuTe(CuteKernelCache):
         logger.info(f"CuTeDSL window attention: using CUBIN kernel for {self._describe()}")
         return executable
 
-    def _load_or_compile_source(self, key: tuple) -> Any:
+    def _load_or_compile_source(self, key: tuple, *, num_sms: int | None = None) -> Any:
         source = load_source_module(__package__)
         config_abi = config_kernel_abi(self._sm_version, *self._shape)
         if config_abi is None:
@@ -84,10 +86,12 @@ class WindowAttentionCuTe(CuteKernelCache):
         kernel_abi = dtype_kernel_abi(config_abi, self._dtype_str)
         if not source.can_implement(kernel_abi, self._dtype_str, *self._shape, self._sm_version):
             raise RuntimeError(f"the {kernel_abi} window attention kernel cannot serve {self._describe()}")
-        # The persistent sm107 kernel sizes its grid from the SM count, which its compiled host code bakes in.
-        num_sms = None
-        if kernel_abi == "sm107":
-            num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        # The SM-aware sm107 and sm120 kernels size their grids from the SM count, which their source host code bakes in.
+        if kernel_abi in ("sm107", "sm120"):
+            if num_sms is None:
+                num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        else:
+            num_sms = None
         grid_key = () if num_sms is None else (num_sms,)
         # Bump the tag when the call ABI changes.
         disk_key = ("window_attention_cute", 2, self._sm_version, kernel_abi, self._dtype_str, *self._shape, *grid_key)
@@ -111,21 +115,48 @@ class WindowAttentionCuTe(CuteKernelCache):
 
     def executable(self) -> Any:
         """Return the executable, compiling or loading it once per process."""
-        key = (self._sm_version, self._dtype_str, *self._shape)
-        executable = WindowAttentionCuTe._compiled_cache.get(key)
+        cubin_key = (self._sm_version, self._dtype_str, *self._shape)
         force_cubin = self.force_cubin()
-        if executable is not None and (not force_cubin or isinstance(executable, CuTeDSLKernelLibraryExecutable)):
-            return executable
         if force_cubin:
-            WindowAttentionCuTe._compiled_cache.pop(key, None)
-            return self._load_cubin_executable(key)
+            executable = WindowAttentionCuTe._compiled_cache.get(cubin_key)
+            if isinstance(executable, CuTeDSLKernelLibraryExecutable):
+                return executable
+            WindowAttentionCuTe._compiled_cache.pop(cubin_key, None)
+            return self._load_cubin_executable(cubin_key)
+
         try:
-            return self._load_or_compile_source(key)
+            load_source_module(__package__)
+            config_abi = config_kernel_abi(self._sm_version, *self._shape)
+            if config_abi is None:
+                raise ImportError(f"no window attention config for {self._describe()}")
+            kernel_abi = dtype_kernel_abi(config_abi, self._dtype_str)
+            num_sms = (
+                torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+                if kernel_abi in ("sm107", "sm120")
+                else None
+            )
+            grid_key = () if num_sms is None else (num_sms,)
+            source_key = (*cubin_key, *grid_key)
+            executable = WindowAttentionCuTe._compiled_cache.get(source_key)
+            if executable is not None:
+                return executable
+            return self._load_or_compile_source(source_key, num_sms=num_sms)
         except ImportError as source_error:
-            return self._load_cubin_executable(key, source_error)
+            executable = WindowAttentionCuTe._compiled_cache.get(cubin_key)
+            if executable is not None:
+                return executable
+            return self._load_cubin_executable(cubin_key, source_error)
 
     def __call__(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, bias: torch.Tensor, out: torch.Tensor, scale: float
     ) -> torch.Tensor:
+        if self._sm_version == 120:
+            batch, windows, heads = bias.shape[0], bias.shape[1], q.shape[2]
+            num_groups = (windows + _SM120_WINDOWS_PER_CTA - 1) // _SM120_WINDOWS_PER_CTA
+            if batch > _MAX_GRID_YZ or (num_groups > _MAX_GRID_YZ and heads > _MAX_GRID_YZ):
+                raise ValueError(
+                    f"window_attention SM120 requires batch <= {_MAX_GRID_YZ} and "
+                    f"min(ceil(T / {_SM120_WINDOWS_PER_CTA}), H) <= {_MAX_GRID_YZ}"
+                )
         launch_compiled_kernel(self.executable(), q, k, v, bias, out, scale * _LOG2_E, scale)
         return out

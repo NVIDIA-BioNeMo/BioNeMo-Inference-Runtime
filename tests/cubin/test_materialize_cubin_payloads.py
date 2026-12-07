@@ -379,7 +379,7 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
             "head_dim": 32,
             "n_queries": 32,
             "n_keys": 128,
-            "num_threads": 128 if kernel_sm == 90 else 64,
+            "num_threads": 128 if kernel_sm in {90, 107, 120} else 64,
         }
     else:
         concrete = {
@@ -850,6 +850,21 @@ def test_window_attention_sm90_registry_has_no_tma_metadata(tmp_path: Path) -> N
     assert "SM90LaunchInfo" not in header
     assert "TmaDescriptorInfo" not in header
     assert '"window_attention_sm90"' in source
+    assert "    128U,\n" in source
+
+
+def test_window_attention_sm120_registry_has_no_tma_metadata(tmp_path: Path) -> None:
+    """The SM120 launcher encodes its five TMA descriptors at launch time, so its record carries no TMA metadata."""
+    family = "window_attention"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi="window_attention_sm120_v1")
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    header = (result.output_dir / f"{family}_registry.h").read_text()
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+
+    assert "SM90LaunchInfo" not in header
+    assert "SM100LaunchInfo" not in header
+    assert "TmaDescriptorInfo" not in header
+    assert '"window_attention_sm120_v1"' in source
     assert "    128U,\n" in source
 
 

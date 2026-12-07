@@ -14,5 +14,16 @@
   },
   "kernel_symbols": {},
   "sm90_launches": {},
-  "variants": []
+  "variants": [
+    {
+      "executable": "5cd01820cff896bf3b6d9ada0118c283598a4930c2ddd2240da9e9a62f3d8bfa",
+      "runtime_metadata": {
+        "head_dim": 32,
+        "n_keys": 128,
+        "n_queries": 32,
+        "num_threads": 128
+      },
+      "variant_id": "95f7ff9ae2e9f327e51a"
+    }
+  ]
 }

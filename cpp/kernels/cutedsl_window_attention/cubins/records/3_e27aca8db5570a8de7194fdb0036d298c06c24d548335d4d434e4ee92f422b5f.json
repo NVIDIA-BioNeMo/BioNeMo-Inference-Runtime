@@ -1,5 +1,16 @@
 {
   "executables": {
+    "35560ef038cf6114a26e4f2d9a4001375e701b2557fa865545bc2849abd78176": {
+      "dtype": "fp16",
+      "dynamic_smem_bytes": 28688,
+      "image_sha256": "2df83e0aadbcd5e0d70ae070b633c24576ca5e3c5c4e69fc20cada9dd30c1132",
+      "image_size": 47296,
+      "kernel_sm": 120,
+      "kernel_symbol": "01459f0d1e8c446a1a3e694ef0aef907743c17394fe1d1c9d8e206b215981d94",
+      "launch_abi": "window_attention_sm120_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
     "3c78170651087ea1da64c8e975286de2116b9c4a3ae6d917d88c78d419951d50": {
       "dtype": "fp16",
       "dynamic_smem_bytes": 26624,

@@ -42,12 +42,50 @@ this software and the retrieved materials at your own risk.
   - Version: source excerpts; no upstream release pin
   - Copyright: AlQuraishi Laboratory and DeepMind Technologies Limited
   - License: Apache-2.0; see [`LICENSE`][bioir-license]
-  - Source: [OpenFold][openfold], [OpenFold3][openfold3], and
-    [AlphaFold][alphafold]
-  - Distribution: adapted files ship in the public source tree and wheel;
-    adapted OpenFold3 test helpers ship in the public source tree only
+  - Source: [OpenFold][openfold] and [AlphaFold][alphafold]
+  - Distribution: adapted files ship in the public source tree and wheel
   - Modifications: integration with BioIR data structures, optimized layers,
     checkpoint conversion, and output handling
+
+- **OpenFold3 source excerpts**
+  - Version: OpenFold3 v0.3.1, commit `aeac5fddc16da43523a9c1094b814e679b158b5b`
+  - Copyright: AlQuraishi Laboratory; see each file header for additional
+    copyright lines
+  - License: Apache-2.0; see [`LICENSE`][bioir-license]
+  - Source: [OpenFold3 v0.3.1][openfold3-0-3-1]
+  - Files:
+    - `bionemo_ir/_torch/layers/relpos.py`
+    - `bionemo_ir/_torch/layers/sequence_local_atom.py` (token and atom
+      aggregation functions)
+    - `bionemo_ir/_torch/layers/transformers/msa_module.py`
+    - `bionemo_ir/_torch/modules/openfold3/confidence.py`
+    - `bionemo_ir/_torch/modules/openfold3/diffusion_module.py`
+    - `bionemo_ir/_torch/modules/openfold3/embedders.py`
+    - `bionemo_ir/_torch/modules/openfold3/sequence_local_atom_attention.py`
+    - `bionemo_ir/_torch/modules/openfold3/utils/atomize_utils.py`
+    - `bionemo_ir/_torch/modules/openfold3/utils/residues.py`
+    - `bionemo_ir/_torch/modules/openfold3/utils/token_atom_constants.py`
+    - `tests/common/test_utils/openfold3/atom_attention_block_utils.py` (test
+      helper adapted from `openfold3/core/utils/atom_attention_block_utils.py`)
+  - Distribution: the `bionemo_ir/` files ship in the public source tree and
+    wheel; the `tests/` helper ships in the public source tree only
+  - Modifications: integration with BioIR data structures, optimized layers,
+    and batched execution. The copied files were not updated when the
+    OpenFold3 reference submodule moved to 0.4.3; see Reference Submodules.
+
+- **Boltz source excerpt**
+  - Version: source excerpt; no upstream release pin
+  - Copyright: (c) 2024 Jeremy Wohlwend, Gabriele Corso, Saro Passaro
+  - License: MIT; see [`LICENSES/MIT.txt`][mit]
+  - Source: [Boltz atom attention helpers][boltz-encoders]
+  - Distribution: `create_indexing_matrix` and `query_to_keys` ship in
+    `bionemo_ir/_torch/layers/sequence_local_atom.py`, in the public source
+    tree and the wheel. That file's header carries this copyright line.
+    `THIRD_PARTY_NOTICES.md` ships in the wheel and the sdist.
+    [`LICENSES/MIT.txt`][mit] is the shared permission text and does not
+    name these authors
+  - Modifications: renamed functions, type annotations, and support for a
+    multiplicity dimension
 
 - **Ray source excerpt**
   - Version: Ray 2.53.0 source excerpt
@@ -203,7 +241,8 @@ wheel. Their package-provided license and notice files remain authoritative.
 
 - **aiohttp**
   - Copyright: aio-libs contributors
-  - License: Apache-2.0; see [`LICENSE`][bioir-license]
+  - License: Apache-2.0 AND MIT; preserve the license files from the installed
+    distribution
   - Source and license: [aiohttp][aiohttp]
 
 - **certifi**
@@ -378,9 +417,13 @@ ship in the BioIR wheel or runtime container.
 
 - **OpenFold3**
   - Commit: `0bb17be5199846e806b6347b6e17c6249c88ff1b`
+  - Version: OpenFold3 v0.4.3
   - Copyright: AlQuraishi Laboratory and contributors
   - License: Apache-2.0; see [`LICENSE`][bioir-license]
   - Source and license: [OpenFold3 commit][openfold3]
+  - Use: parity and reference tests. The source excerpts listed under
+    Distributed Source and Derived Code are copied from v0.3.1, not this
+    commit.
 
 - **Protenix**
   - Commit: `2475421477ab414b571149ad4a875c390ff8a35d`
@@ -422,6 +465,7 @@ resolved operating-system and base-image package closure.
 [biopython]: https://github.com/biopython/biopython
 [biopython-license]: LICENSES/Biopython-License-Agreement.txt
 [biotite]: https://github.com/biotite-dev/biotite
+[boltz-encoders]: https://github.com/jwohlwend/boltz/blob/main/src/boltz/model/modules/encoders.py
 [bsd-2-clause]: LICENSES/BSD-2-Clause.txt
 [bsd-3-clause]: LICENSES/BSD-3-Clause.txt
 [cccl]: https://github.com/NVIDIA/cccl
@@ -450,6 +494,7 @@ resolved operating-system and base-image package closure.
 [nanobind]: https://github.com/wjakob/nanobind/tree/v2.10.2
 [openfold]: https://github.com/aqlaboratory/openfold
 [openfold3]: https://github.com/aqlaboratory/openfold-3/tree/0bb17be5199846e806b6347b6e17c6249c88ff1b
+[openfold3-0-3-1]: https://github.com/aqlaboratory/openfold-3/tree/aeac5fddc16da43523a9c1094b814e679b158b5b
 [opentelemetry-api]: https://raw.githubusercontent.com/open-telemetry/opentelemetry-python/main/LICENSE
 [prek]: https://github.com/j178/prek
 [protenix]: https://github.com/bytedance/Protenix/tree/2475421477ab414b571149ad4a875c390ff8a35d

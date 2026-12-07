@@ -16,6 +16,11 @@
 # Portions of this file are adapted from OpenFold3:
 # Copyright 2025 AlQuraishi Laboratory
 # Copyright 2021 DeepMind Technologies Limited
+#
+# The windowed indexing helpers (`create_indexing_matrix`, `query_to_keys`) are
+# adapted from Boltz, licensed under the MIT License (see LICENSES/MIT.txt):
+# Copyright (c) 2024 Jeremy Wohlwend, Gabriele Corso, Saro Passaro
+# Source: https://github.com/jwohlwend/boltz/blob/main/src/boltz/model/modules/encoders.py
 """Sequence-local attention and layout-neutral token/atom primitives."""
 
 import contextlib

@@ -129,14 +129,19 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
         return _load_molecules(self._mol_dir, sorted(codes))
 
     def _get_molecules(self, names: set[str]) -> dict[str, bytes]:
-        """Return binary-serialized molecules, loading only uncached ones from mol_dir."""
+        """Return binary-serialized molecules, loading uncached ones from mol_dir and falling back to ccd."""
         missing = names - self._molecules_cache.keys()
         if missing:
             loaded = _load_molecules(self._mol_dir, list(missing))
             self._molecules_cache.update(loaded)
             for k, v in loaded.items():
                 self._molecules_binary_cache[k] = self._serialize_mol(v)
-        return {k: self._molecules_binary_cache[k] for k in names if k in self._molecules_binary_cache}
+        result = {k: self._molecules_binary_cache[k] for k in names if k in self._molecules_binary_cache}
+        if self._ccd is not None:
+            for k in names - result.keys():
+                if k in self._ccd:
+                    result[k] = self._serialize_mol(self._ccd[k])
+        return result
 
     @staticmethod
     def _serialize_mol(mol) -> bytes:

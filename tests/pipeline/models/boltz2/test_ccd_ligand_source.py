@@ -82,3 +82,12 @@ def test_ligand_codes_absent_from_mol_dir_are_left_to_ccd_pkl(stores: tuple[Path
     parsed = {"polymers": [{"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "BNZ_ZZZ"}]}
     loaded = Boltz2ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir)._load_ccd_ligands(parsed)
     assert set(loaded) == {"BNZ"}
+
+
+def test_boltz2_falls_back_to_ccd_pkl_when_ligand_absent_from_mol_dir(stores: tuple[Path, Path]) -> None:
+    ccd_path, mol_dir = stores
+    (mol_dir / "BNZ.pkl").unlink()
+    context = Boltz2ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir)(_PARSED)
+    bond_types = {int(b["type"]) for b in context["structure"]["bonds"]}
+    assert bond_types == {bond_type_ids["SINGLE"], bond_type_ids["DOUBLE"]}
+    assert "BNZ" in context["molecules"]

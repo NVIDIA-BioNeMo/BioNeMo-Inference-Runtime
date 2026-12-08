@@ -146,10 +146,16 @@ def _build_sm100_kernel_config(kernel_cls: type, **tile_params) -> GatedSigmoidK
     return replace(_build_kernel_config(kernel_cls, **tile_params), kernel_abi="sm100")
 
 
+def _build_sm120_kernel_config(kernel_cls: type, **tile_params) -> GatedSigmoidKernelConfig:
+    """Wrap the native SM120 TMA + ``mma.sync`` kernel class."""
+    return replace(_build_kernel_config(kernel_cls, **tile_params), kernel_abi="sm120")
+
+
 _CONFIG_BUILDERS: dict[str, Callable[..., GatedSigmoidKernelConfig]] = {
     "sm80": _build_kernel_config,
     "sm90": _build_sm90_kernel_config,
     "sm100": _build_sm100_kernel_config,
+    "sm120": _build_sm120_kernel_config,
 }
 
 
@@ -229,11 +235,19 @@ def _params_from_json(raw: dict) -> dict:
     return params
 
 
-# The source generation of the heuristic tiles and of any bucket a file does not list: the warp-level ``mma.sync``
-# kernel, which the Blackwell targets also run.
+# The source generation of the heuristic tiles and of any bucket a file does not list. SM120 defaults to its native
+# TMA + mma.sync kernel so unregistered shapes also avoid the SM80 path and never collide in the CUBIN registry.
 _DEFAULT_KERNEL_ABI = "sm80"
+_FALLBACK_KERNEL_ABI = {120: "sm120"}
 # The ``sm100`` kernel is a ``tcgen05`` kernel and needs tensor memory, which SM120 and SM121 lack.
 _TCGEN05_SMS = (100, 103, 107)
+# The ``sm120`` kernel targets Blackwell GeForce / RTX PRO (SM120/SM121) 99 KiB SMEM + TMA + mma.sync.
+_SM120_SMS = (120, 121)
+
+
+def default_kernel_abi(sm_version: int) -> str:
+    """Return the fallback kernel ABI for ``sm_version``."""
+    return _FALLBACK_KERNEL_ABI.get(sm_version, _DEFAULT_KERNEL_ABI)
 
 
 # Heuristic tiles must also appear in the builder's shipped tile set.
@@ -276,11 +290,10 @@ _HEURISTIC_TILES: dict[int, dict[str, tuple[int, int, int, int]]] = {
         "medium": (32, 64, 64, 2),
         "long": (128, 64, 32, 3),
     },
-    # SM120: the same rule applied to its own RTX PRO 6000 Blackwell sweep. Its 99 KB of shared memory rules out
-    # the 128x128 tiles once a residual is staged.
+    # SM120: native TMA + mma.sync fallback tiles from RTX PRO 4500 Blackwell sweep (all share 2x2x1 atom layout).
     120: {
-        "small_n": (32, 32, 32, 3),
-        "short": (32, 64, 32, 4),
+        "small_n": (64, 32, 32, 3),
+        "short": (64, 64, 64, 3),
         "medium": (64, 64, 32, 4),
         "long": (64, 64, 64, 3),
     },
@@ -347,7 +360,9 @@ def resolve(sm_version: int, K: int, N: int, M: int) -> ResolvedTile:
     bundle = load_kernel_configs(_GS_CONFIGS_DIR, get_config_file_name(sm_version, K=K, N=N))
     found = None if bundle is None else _bucket_entry(bundle.configs, m_range)
     if found is None:
-        return ResolvedTile(_DEFAULT_KERNEL_ABI, _heuristic_tile_params(sm_version, N, m_range), _M_BUCKET_KEY[m_range])
+        return ResolvedTile(
+            default_kernel_abi(sm_version), _heuristic_tile_params(sm_version, N, m_range), _M_BUCKET_KEY[m_range]
+        )
     edge, entry = found
     abi = entry.get("kernel_abi", bundle.kernel_abi)
     if abi not in _CONFIG_BUILDERS:
@@ -355,6 +370,8 @@ def resolve(sm_version: int, K: int, N: int, M: int) -> ResolvedTile:
     # The TMA source zero-fills a partial last K block, so any K works; only the SM's tensor memory matters.
     if abi == "sm100" and sm_version not in _TCGEN05_SMS:
         raise ValueError(f"K{K}_N{N}: the sm100 gated-sigmoid kernel runs on SM{_TCGEN05_SMS}, not SM{sm_version}")
+    if abi == "sm120" and sm_version not in _SM120_SMS:
+        raise ValueError(f"K{K}_N{N}: the sm120 gated-sigmoid kernel runs on SM{_SM120_SMS}, not SM{sm_version}")
     return ResolvedTile(abi, _params_from_json(entry), edge)
 
 
@@ -382,7 +399,7 @@ def get_kernel_abi(sm_version: int, K: int, N: int, M: int | None = None) -> str
     if M is not None:
         return resolve(sm_version, K, N, M).kernel_abi
     bundle = load_kernel_configs(_GS_CONFIGS_DIR, get_config_file_name(sm_version, K=K, N=N))
-    return _DEFAULT_KERNEL_ABI if bundle is None else bundle.kernel_abi
+    return default_kernel_abi(sm_version) if bundle is None else bundle.kernel_abi
 
 
 def kernel_config(resolved: ResolvedTile) -> GatedSigmoidKernelConfig:

@@ -269,8 +269,9 @@ def test_gated_sigmoid_blackwell_config_selects_sm100_kernel(sm, source_free_sel
         for M in (65, 1500, 4096):
             abi = gated_config.get_kernel_config(sm, K, N, M).kernel_abi
             assert abi == gated_config.get_kernel_abi(sm, K, N, M)
-            # SM120 and SM121 have no tensor memory; SM100, SM103 and SM107 may run the TMA source where a bucket says so.
-            assert abi in (("sm80", "sm100") if sm in (100, 103, 107) else ("sm80",))
+            # SM100/103/107 may run the tcgen05 TMA source where a bucket says so; SM120 runs its native TMA source.
+            expected_abis = ("sm80", "sm100") if sm in (100, 103, 107) else (("sm120",) if sm == 120 else ("sm80",))
+            assert abi in expected_abis
 
 
 @pytest.mark.parametrize("sm", _BLACKWELL_SMS)
@@ -285,6 +286,7 @@ def test_gated_sigmoid_blackwell_tiles_fit_with_and_without_residual(sm):
             abi = gated_config.get_kernel_abi(sm, K, N, M)
             kernel_cls = gated_config.resolve_implementation(source.source_implementation(abi))
             limit = int(cutlass_utils.get_smem_capacity_in_bytes(f"sm_{sm}"))
+            extra = {"atom_layout_mnk": tuple(tile["atom_layout_mnk"])} if abi == "sm120" else {}
             for has_residual in (False, True):
                 smem = kernel_cls.dynamic_smem_bytes(
                     cutlass.BFloat16,
@@ -293,6 +295,7 @@ def test_gated_sigmoid_blackwell_tiles_fit_with_and_without_residual(sm):
                     tile["k_block_size"],
                     tile["num_stages"],
                     has_residual=has_residual,
+                    **extra,
                 )
                 assert smem <= limit, f"SM{sm} K={K} N={N} M={M} residual={has_residual}: {tile} needs {smem} B"
 
@@ -1008,3 +1011,46 @@ def test_gated_sigmoid_shipped_768x768_config_runs_the_tma_kernel(
 ):
     """The 768x768 files ship the TMA kernel in every bucket: the op runs it and matches PyTorch."""
     _run_tma(_broadcast_problem(dtype, 768, 768, 1, mult, rows, has_residual=has_residual, seed=9), monkeypatch)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_gated_sigmoid_unaligned_and_padded_non_div8_fallback(dtype):
+    """Misaligned base pointers and padded non-div-8 inner extents fall back cleanly to vanilla."""
+    skip_if_no_cutedsl()
+    op = GatedSigmoidCuTe()
+    M, K, N = 64, 64, 64
+    s_buf = torch.randn(M * K + 1, device="cuda", dtype=dtype)
+    s_misaligned = s_buf[1:].view(M, K)
+    assert s_misaligned.data_ptr() % 16 != 0
+    w = torch.randn(N, K, device="cuda", dtype=dtype) * 0.05
+    mha = torch.randn(M, N, device="cuda", dtype=dtype)
+    bias_buf = torch.randn(N + 1, device="cuda", dtype=dtype)
+    bias_misaligned = bias_buf[1:]
+    assert bias_misaligned.data_ptr() % 16 != 0
+
+    out_misaligned_s = op(s_misaligned, w, mha)
+    torch.testing.assert_close(
+        out_misaligned_s.float(), _ref_gated_sigmoid(s_misaligned, w, mha).float(), atol=5e-2, rtol=2e-2
+    )
+
+    s_aligned = torch.randn(M, K, device="cuda", dtype=dtype)
+    out_misaligned_bias = op(s_aligned, w, mha, bias=bias_misaligned)
+    torch.testing.assert_close(
+        out_misaligned_bias.float(),
+        _ref_gated_sigmoid(s_aligned, w, mha, bias=bias_misaligned).float(),
+        atol=5e-2,
+        rtol=2e-2,
+    )
+
+    # Padded view with 16-byte aligned row stride (64) but non-div-8 inner extent (60).
+    s_padded = s_aligned[:, :60]
+    w_padded = w[:60, :60]
+    mha_padded = mha[:, :60]
+    assert s_padded.stride(0) % 8 == 0 and s_padded.shape[1] % 8 != 0
+    out_padded = op(s_padded, w_padded, mha_padded)
+    torch.testing.assert_close(
+        out_padded.float(),
+        _ref_gated_sigmoid(s_padded, w_padded, mha_padded).float(),
+        atol=5e-2,
+        rtol=2e-2,
+    )

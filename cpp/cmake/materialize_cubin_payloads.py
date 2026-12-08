@@ -315,8 +315,14 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "atom_layout_mnk",
             "unroll",
         ),
-        # The persistent tcgen05 kernel's tensor maps for s and W; no cluster.
-        sm100=_Sm100Spec("enabled", ("s", "weight"), rank=2),
+        # The persistent tcgen05 (SM100) and native TMA (SM120) kernels' tensor maps; no cluster.
+        sm100=_Sm100Spec(
+            "enabled",
+            ("s", "weight"),
+            rank=2,
+            optional=(("output", 3),),
+            sm120=(("s", 3), ("weight", 2), ("output", 3)),
+        ),
     ),
     "outer_product_mean": _FamilySpec(
         fields=(

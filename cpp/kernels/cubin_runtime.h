@@ -86,8 +86,11 @@ std::int32_t current_cuda_sm();
  */
 bool allows_programmatic_launch(CUstream stream);
 
-cubin_kernel_t
-load_embedded_kernel(CUcontext context, EmbeddedCubinImage const& image, bool configure_function_attributes = true);
+cubin_kernel_t load_embedded_kernel(
+  CUcontext context,
+  EmbeddedCubinImage const& image,
+  bool configure_function_attributes = true,
+  int preferred_smem_carveout = -1);
 
 /* Load every generated-registry image this device can run.
  *

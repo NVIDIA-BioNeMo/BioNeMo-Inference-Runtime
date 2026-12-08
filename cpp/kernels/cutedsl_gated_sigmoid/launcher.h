@@ -61,6 +61,7 @@ namespace bioir::cutedsl::gated_sigmoid::abi
 inline constexpr std::size_t kSM80MaxParameterCount = 10;
 inline constexpr std::size_t kSM90MaxParameterCount = 16;
 inline constexpr std::size_t kSM100MaxParameterCount = 11;
+inline constexpr std::size_t kSM120MaxParameterCount = 17;
 
 inline constexpr std::size_t optional_operand_count(bool has_bias, bool has_residual, bool has_mask)
 {
@@ -111,6 +112,35 @@ struct SM100Params
 inline constexpr std::size_t sm100_parameter_count(bool has_bias, bool has_residual, bool has_mask)
 {
   return 8 + optional_operand_count(has_bias, has_residual, has_mask);
+}
+
+/* SM120 native TMA + mma.sync kernel: 3D tensor maps for `s`, `mha_out`, optional `residual`, and `output`, plus a 2D
+ * tensor map for `weight`, followed by optional `bias`/`mask` and `(K, N, mult, inner, outer)`.
+ */
+struct SM120Params
+{
+  CUtensorMap s_tma;
+  CoordTensorS3 s_coord;
+  CUtensorMap weight_tma;
+  CoordTensorS2 weight_coord;
+  CUtensorMap mha_out_tma;
+  CoordTensorS3 mha_out_coord;
+  CUtensorMap residual_tma;
+  CoordTensorS3 residual_coord;
+  CUtensorMap output_tma;
+  CoordTensorS3 output_coord;
+  cute_tensor_s1_d0_t bias;
+  cute_tensor_s1_d0_t mask;
+  std::int32_t K;
+  std::int32_t N;
+  std::int32_t mult;
+  std::int32_t inner;
+  std::int32_t outer;
+};
+
+inline constexpr std::size_t sm120_parameter_count(bool has_bias, bool has_residual, bool has_mask)
+{
+  return 13 + (has_residual ? 2U : 0U) + static_cast<std::size_t>(has_bias) + static_cast<std::size_t>(has_mask);
 }
 
 struct SM90Params
@@ -200,14 +230,45 @@ inline std::size_t pack_sm90_kernel_params(
   return index;
 }
 
+inline std::size_t pack_sm120_kernel_params(
+  SM120Params* params, void* kernel_params[kSM120MaxParameterCount], bool has_bias, bool has_residual, bool has_mask)
+{
+  std::size_t index = 0;
+  kernel_params[index++] = &params->s_tma;
+  kernel_params[index++] = &params->s_coord;
+  kernel_params[index++] = &params->weight_tma;
+  kernel_params[index++] = &params->weight_coord;
+  kernel_params[index++] = &params->mha_out_tma;
+  kernel_params[index++] = &params->mha_out_coord;
+  if (has_residual)
+  {
+    kernel_params[index++] = &params->residual_tma;
+    kernel_params[index++] = &params->residual_coord;
+  }
+  kernel_params[index++] = &params->output_tma;
+  kernel_params[index++] = &params->output_coord;
+  if (has_bias)
+    kernel_params[index++] = &params->bias;
+  if (has_mask)
+    kernel_params[index++] = &params->mask;
+  kernel_params[index++] = &params->K;
+  kernel_params[index++] = &params->N;
+  kernel_params[index++] = &params->mult;
+  kernel_params[index++] = &params->inner;
+  kernel_params[index++] = &params->outer;
+  return index;
+}
+
 static_assert(sizeof(cute_tensor_s2_d1_t) == 24, "gated-sigmoid s2_d1 operand size changed");
 static_assert(sizeof(cute_tensor_s1_d0_t) == 16, "gated-sigmoid s1_d0 operand size changed");
 static_assert(sizeof(SM80Params) == 168, "gated-sigmoid SM80 backing struct size changed");
 static_assert(sizeof(SM90Params) == 192, "gated-sigmoid SM90 backing struct size changed");
 static_assert(sm100_parameter_count(true, true, true) == kSM100MaxParameterCount);
+static_assert(sm120_parameter_count(true, true, true) == kSM120MaxParameterCount);
 static_assert(sizeof(CUtensorMap) == 128, "a CUtensorMap is 128 bytes");
 static_assert(alignof(CUtensorMap) >= 64, "a CUtensorMap needs 64-byte alignment");
 static_assert(sizeof(CoordTensorS2) == 8, "gated-sigmoid TMA coordinate size changed");
+static_assert(sizeof(CoordTensorS3) == 12, "gated-sigmoid 3D TMA coordinate size changed");
 
 } // namespace bioir::cutedsl::gated_sigmoid::abi
 
@@ -232,8 +293,10 @@ enum class LaunchAbi : std::uint8_t
 {
   kSM80,
   kSM90,
-  /* Blackwell, SM100, SM103 and SM107: the persistent TMA + tcgen05 kernel. The other Blackwell targets run kSM80. */
+  /* Blackwell, SM100, SM103 and SM107: the persistent TMA + tcgen05 kernel. */
   kSM100,
+  /* Blackwell GeForce / RTX PRO, SM120: native 1-CTA TMA + mma.sync + sub-tiled TMA epilogue kernel. */
+  kSM120,
 };
 
 struct KernelSpec

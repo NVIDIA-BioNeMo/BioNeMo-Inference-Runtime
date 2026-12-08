@@ -294,11 +294,14 @@ class GatedSigmoidCuTe(CuteKernelCache):
         M_out = mha_2d.shape[0]
 
         def supports_row_major_2d(tensor: torch.Tensor) -> bool:
-            # The SM100 TMA launcher needs 16-byte aligned row strides (8 fp16/bf16 elements).
+            # The SM100/SM120 TMA launchers need 16-byte aligned base pointers,
+            # row strides, and inner extents (8 fp16/bf16 elements).
             return (
                 tensor.ndim == 2
                 and tensor.layout == torch.strided
                 and tensor.stride(1) == 1
+                and tensor.data_ptr() % 16 == 0
+                and tensor.shape[1] % 8 == 0
                 and tensor.stride(0) % 8 == 0
             )
 
@@ -337,7 +340,13 @@ class GatedSigmoidCuTe(CuteKernelCache):
             or any(tensor.dtype != s.dtype or tensor.device != s.device for tensor in operands[1:])
             or (
                 bias is not None
-                and (bias.ndim != 1 or bias.stride(0) != 1 or bias.dtype != s.dtype or bias.device != s.device)
+                and (
+                    bias.ndim != 1
+                    or bias.stride(0) != 1
+                    or bias.data_ptr() % 16 != 0
+                    or bias.dtype != s.dtype
+                    or bias.device != s.device
+                )
             )
             or (output_2d is not None and not supports_row_major_2d(output_2d))
             or (residual_2d is not None and not supports_row_major_2d(residual_2d))

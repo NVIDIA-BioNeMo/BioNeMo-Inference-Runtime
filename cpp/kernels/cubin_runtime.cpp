@@ -66,9 +66,10 @@ struct CachedKernel
   cubin_kernel_t kernel;
   bool dynamic_smem_configured;
   bool non_portable_cluster_size_configured;
+  bool preferred_smem_carveout_configured;
 };
 
-void configure_function_attributes(CachedKernel& cached, EmbeddedCubinImage const& image)
+void configure_function_attributes(CachedKernel& cached, EmbeddedCubinImage const& image, int preferred_smem_carveout)
 {
   if (!cached.dynamic_smem_configured)
   {
@@ -94,6 +95,18 @@ void configure_function_attributes(CachedKernel& cached, EmbeddedCubinImage cons
         result, "cuFuncSetAttribute(NON_PORTABLE_CLUSTER_SIZE_ALLOWED, " + std::string(image.variant_id) + ")");
     }
     cached.non_portable_cluster_size_configured = true;
+  }
+
+  if (preferred_smem_carveout >= 0 && !cached.preferred_smem_carveout_configured)
+  {
+    CUresult const result = cuFuncSetAttribute(
+      cached.kernel.function, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, preferred_smem_carveout);
+    if (result != CUDA_SUCCESS)
+    {
+      throw_cuda_error(
+        result, "cuFuncSetAttribute(PREFERRED_SHARED_MEMORY_CARVEOUT, " + std::string(image.variant_id) + ")");
+    }
+    cached.preferred_smem_carveout_configured = true;
   }
 }
 
@@ -262,8 +275,11 @@ bool allows_programmatic_launch(CUstream stream)
   return status == CU_STREAM_CAPTURE_STATUS_NONE;
 }
 
-cubin_kernel_t
-load_embedded_kernel(CUcontext context, EmbeddedCubinImage const& image, bool configure_function_attributes_on_load)
+cubin_kernel_t load_embedded_kernel(
+  CUcontext context,
+  EmbeddedCubinImage const& image,
+  bool configure_function_attributes_on_load,
+  int preferred_smem_carveout)
 {
   if (context == nullptr)
     throw std::invalid_argument("CUDA context must not be null");
@@ -291,7 +307,7 @@ load_embedded_kernel(CUcontext context, EmbeddedCubinImage const& image, bool co
   if (existing != cache.end())
   {
     if (configure_function_attributes_on_load)
-      configure_function_attributes(existing->second, image);
+      configure_function_attributes(existing->second, image, preferred_smem_carveout);
     return existing->second.kernel;
   }
 
@@ -307,12 +323,13 @@ load_embedded_kernel(CUcontext context, EmbeddedCubinImage const& image, bool co
     loaded,
     image.dynamic_smem_bytes <= 48U * 1024U,
     !image.non_portable_cluster_size_allowed,
+    false,
   };
   if (configure_function_attributes_on_load)
   {
     try
     {
-      configure_function_attributes(cached, image);
+      configure_function_attributes(cached, image, preferred_smem_carveout);
     }
     catch (...)
     {

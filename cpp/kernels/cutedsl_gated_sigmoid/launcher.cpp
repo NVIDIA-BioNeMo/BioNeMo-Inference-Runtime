@@ -35,6 +35,7 @@ namespace
 constexpr char kSM80LaunchAbi[] = "gated_sigmoid_sm80";
 constexpr char kSM90LaunchAbi[] = "gated_sigmoid_sm90";
 constexpr char kSM100LaunchAbi[] = "gated_sigmoid_sm100";
+constexpr char kSM120LaunchAbi[] = "gated_sigmoid_sm120";
 
 LaunchAbi launch_abi_of(EmbeddedCubinImage const& cubin)
 {
@@ -44,6 +45,8 @@ LaunchAbi launch_abi_of(EmbeddedCubinImage const& cubin)
     return LaunchAbi::kSM90;
   if (cubin.launch_abi != nullptr && cubin.kernel_sm == 100 && std::strcmp(cubin.launch_abi, kSM100LaunchAbi) == 0)
     return LaunchAbi::kSM100;
+  if (cubin.launch_abi != nullptr && cubin.kernel_sm == 120 && std::strcmp(cubin.launch_abi, kSM120LaunchAbi) == 0)
+    return LaunchAbi::kSM120;
   throw std::invalid_argument("gated-sigmoid CUBIN has an incompatible launch ABI");
 }
 
@@ -110,6 +113,19 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
      */
     if ((params.s.strides[0] * 2) % 16 != 0 || (params.weight.strides[0] * 2) % 16 != 0)
       throw std::invalid_argument("SM100 TMA gated sigmoid needs 16-byte aligned row strides for s and weight");
+  }
+
+  if (config.spec.launch_abi == LaunchAbi::kSM120)
+  {
+    if (K % 8 != 0 || N % 8 != 0)
+      throw std::invalid_argument("SM120 TMA gated sigmoid needs K and N to be multiples of 8");
+    if (
+      (params.s.strides[0] * 2) % 16 != 0 || (params.weight.strides[0] * 2) % 16 != 0
+      || (params.mha_out.strides[0] * 2) % 16 != 0 || (params.output.strides[0] * 2) % 16 != 0
+      || (config.has_residual && (params.residual.strides[0] * 2) % 16 != 0))
+    {
+      throw std::invalid_argument("SM120 TMA gated sigmoid needs 16-byte aligned row strides for all 2D operands");
+    }
   }
 
   if (params.mult <= 0)
@@ -353,6 +369,113 @@ void launch_sm100(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(gated_sigmoid_sm100)");
 }
 
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelConfig const& config,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  validate_operand_devices(config, params, cuda_device_for_context(context));
+  KernelSpec const& spec = config.spec;
+  auto const& metadata = config.embedded_image->sm100;
+  if (!metadata.enabled)
+    throw std::invalid_argument("gated-sigmoid SM120 CUBIN has no tensor-map metadata");
+  auto const dtype = tma_data_type(config.dtype == DType::kBFloat16);
+
+  std::int32_t const K = params.s.shape[1];
+  std::int32_t const N = params.weight.shape[0];
+  std::int32_t const inner = params.inner;
+  std::int32_t const mult = params.mult;
+  std::int32_t const outer = params.s.shape[0] / inner;
+  std::int32_t const num_samples = outer * mult;
+
+  auto const make_3d_source = [inner](Tensor2View const& view, std::int32_t cols, std::int32_t depth) -> TmaTensorSource
+  {
+    std::uint64_t const row_stride = static_cast<std::uint64_t>(view.strides[0]);
+    return TmaTensorSource{
+      view.data,
+      {
+        static_cast<std::uint64_t>(inner),
+        static_cast<std::uint64_t>(cols),
+        static_cast<std::uint64_t>(depth),
+        0,
+        0,
+      },
+      {
+        row_stride,
+        1,
+        static_cast<std::uint64_t>(inner) * row_stride,
+        0,
+        0,
+      },
+    };
+  };
+
+  auto const encode
+    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  {
+    encode_tma_descriptor(descriptor, info, dtype, source, name);
+    finalize_sm100_tma_atom(descriptor);
+  };
+
+  abi::SM120Params device_params{};
+  encode(device_params.s_tma, metadata.s, make_3d_source(params.s, K, outer), "s");
+  device_params.s_coord = CoordTensorS3{{inner, K, outer}};
+  encode(device_params.weight_tma, metadata.weight, make_tma_tensor2_source(params.weight, false), "weight");
+  device_params.weight_coord = make_tensor2_s2_coord(params.weight);
+  encode(device_params.mha_out_tma, metadata.output, make_3d_source(params.mha_out, N, num_samples), "mha_out");
+  device_params.mha_out_coord = CoordTensorS3{{inner, N, num_samples}};
+  if (config.has_residual)
+  {
+    encode(device_params.residual_tma, metadata.output, make_3d_source(params.residual, N, num_samples), "residual");
+    device_params.residual_coord = CoordTensorS3{{inner, N, num_samples}};
+  }
+  encode(device_params.output_tma, metadata.output, make_3d_source(params.output, N, num_samples), "output");
+  device_params.output_coord = CoordTensorS3{{inner, N, num_samples}};
+  if (config.has_bias)
+    device_params.bias = make_tensor1_descriptor(params.bias);
+  if (config.has_mask)
+    device_params.mask = make_tensor1_descriptor(params.mask);
+  device_params.K = K;
+  device_params.N = N;
+  device_params.mult = mult;
+  device_params.inner = inner;
+  device_params.outer = outer;
+
+  void* kernel_params[abi::kSM120MaxParameterCount];
+  std::size_t const count = abi::pack_sm120_kernel_params(
+    &device_params, kernel_params, config.has_bias, config.has_residual, config.has_mask);
+  if (count != abi::sm120_parameter_count(config.has_bias, config.has_residual, config.has_mask))
+    throw std::invalid_argument("gated-sigmoid SM120 packed an unexpected number of kernel parameters");
+
+  std::uint64_t const inner_tiles
+    = ceil_div(static_cast<std::uint64_t>(inner), static_cast<std::uint64_t>(spec.m_block_size));
+  std::uint64_t const grid_m = static_cast<std::uint64_t>(outer) * inner_tiles;
+  std::uint64_t const grid_n = ceil_div(static_cast<std::uint64_t>(N), static_cast<std::uint64_t>(spec.n_block_size));
+
+  cubin_launch_config_t launch_config = {0};
+  if (spec.raster_factor > 1)
+  {
+    launch_config.grid_x = checked_u32(grid_m * grid_n, "gated-sigmoid SM120 grid.x");
+    launch_config.grid_y = 1;
+  }
+  else
+  {
+    launch_config.grid_x = checked_u32(grid_m, "gated-sigmoid SM120 grid.x");
+    launch_config.grid_y = checked_u32(grid_n, "gated-sigmoid SM120 grid.y");
+  }
+  launch_config.grid_z = 1;
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(gated_sigmoid_sm120)");
+}
+
 embedded::CubinImage const& find_embedded_cubin(
   std::int32_t target_sm,
   DType dtype,
@@ -473,11 +596,15 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       + std::to_string(device_sm));
   }
 
-  cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
+  int const carveout
+    = config.spec.launch_abi == LaunchAbi::kSM120 ? static_cast<int>(CU_SHAREDMEM_CARVEOUT_MAX_SHARED) : -1;
+  cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin, true, carveout);
   if (config.spec.launch_abi == LaunchAbi::kSM90)
     launch_sm90(loaded, config, params, context, dynamic_smem_bytes(config));
   else if (config.spec.launch_abi == LaunchAbi::kSM100)
     launch_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
+  else if (config.spec.launch_abi == LaunchAbi::kSM120)
+    launch_sm120(loaded, config, params, context, dynamic_smem_bytes(config));
   else
     launch_sm80(loaded, config, params, context, dynamic_smem_bytes(config));
 }

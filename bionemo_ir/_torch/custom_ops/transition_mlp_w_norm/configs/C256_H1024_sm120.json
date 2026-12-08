@@ -1,0 +1,23 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "act=relu": {
+      "layouts": [
+        {
+          "waves": 2.0,
+          "tile_wgs": 1,
+          "split": 1
+        }
+      ]
+    },
+    "act=silu_gate": {
+      "layouts": [
+        {
+          "waves": 2.0,
+          "tile_wgs": 1,
+          "split": 1
+        }
+      ]
+    }
+  }
+}

@@ -484,7 +484,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("is_persistent", _BOOL, "bool is_persistent;", default=False),
         ),
         runtime_key=("is_bfloat16", "width", "hidden", "is_silu_gate", "is_persistent"),
-        # The C384 ReLU image runs GEMM2 in FP16, so it reads W2 as FP16.
+        # The C384 ReLU image on SM100 runs GEMM2 in FP16, so it reads W2 as FP16.
+        # SM120 uses rank-2 row-major TMA descriptors for x, w1, w2, and output.
         sm100=_Sm100Spec(
             "enabled",
             ("x", "w1", "w2"),
@@ -492,6 +493,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             ranks=(2, (3, 4), 2),
             optional=(("output", 2),),
             fp16_operands=(("w2", "transition_mlp_w_norm_sm100_f16_v1"),),
+            sm120=(("x", 2), ("w1", 2), ("w2", 2), ("output", 2)),
         ),
     ),
     # A sample-major image maps x and the output as [atoms, C, samples] (rank 3), the others as rows (rank 2).

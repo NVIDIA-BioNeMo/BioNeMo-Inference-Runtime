@@ -39,6 +39,7 @@ constexpr char kSM100LaunchAbi[] = "transition_mlp_w_norm_sm100_v1";
 constexpr char kSM100OutputLaunchAbi[] = "transition_mlp_w_norm_sm100_output_v2";
 /* Blackwell's ReLU at C = 384 runs GEMM2 in fp16, with W2 in fp16 in its pack (F16_WIDTHS). */
 constexpr char kSM100F16LaunchAbi[] = "transition_mlp_w_norm_sm100_f16_v1";
+constexpr char kSM120LaunchAbi[] = "transition_mlp_w_norm_sm120_v1";
 
 bool sm100_f16_gemm2(std::int64_t width, Activation activation)
 {
@@ -137,9 +138,13 @@ void validate_image(KernelConfig const& config)
   bool const sm90 = config.cubin.kernel_sm == kSM90KernelSM && config.spec.target_sm == 90;
   bool const sm100 = config.cubin.kernel_sm == 100
     && (config.spec.target_sm == 100 || config.spec.target_sm == 103 || config.spec.target_sm == 107);
-  char const* expected_abi = sm100 ? sm100_launch_abi(config.spec.width, config.spec.activation) : kSM90LaunchAbi;
+  bool const sm120 = config.cubin.kernel_sm == 120 && config.spec.target_sm == 120;
+  char const* expected_abi = sm100 ? sm100_launch_abi(config.spec.width, config.spec.activation)
+    : sm120                        ? kSM120LaunchAbi
+                                   : kSM90LaunchAbi;
   if (
-    (!sm90 && !sm100) || config.cubin.launch_abi == nullptr || std::strcmp(config.cubin.launch_abi, expected_abi) != 0)
+    (!sm90 && !sm100 && !sm120) || config.cubin.launch_abi == nullptr
+    || std::strcmp(config.cubin.launch_abi, expected_abi) != 0)
     throw std::invalid_argument("fused transition CUBIN has an incompatible launch ABI");
   if (config.cubin.non_portable_cluster_size_allowed != sm100)
     throw std::invalid_argument("fused transition CUBIN has incompatible cluster attributes");
@@ -150,8 +155,8 @@ void validate_image(KernelConfig const& config)
       "embedded CUBIN does not support configured device SM" + std::to_string(config.spec.target_sm));
   KernelSpec const& spec = config.spec;
   if (
-    spec.width <= 0 || spec.hidden <= 0 || spec.num_threads == 0 || spec.num_threads > 1024
-    || spec.num_threads % kWarpgroupThreads != 0 || spec.tile_m == 0 || spec.tile_m % num_wg(spec) != 0
+    spec.width <= 0 || spec.hidden <= 0 || spec.num_threads < kWarpgroupThreads || spec.num_threads > 1024
+    || spec.num_threads % (sm120 ? 32U : kWarpgroupThreads) != 0 || spec.tile_m == 0 || spec.tile_m % num_wg(spec) != 0
     || spec.ctas_per_sm == 0 || !supports_layout(spec, 1, 0))
     throw std::invalid_argument("fused transition CUBIN has invalid launch geometry");
 }
@@ -405,6 +410,77 @@ void launch_sm100(
     "launch_cubin_kernel(transition_mlp_w_norm_sm100)");
 }
 
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelConfig const& config,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  validate_operands(config, params, context);
+  if (params.n_valid.data != 0)
+    throw std::invalid_argument("SM120 fused transition takes flat rows, without n_valid");
+  KernelSpec const& spec = config.spec;
+  embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
+  if (
+    !metadata.enabled || metadata.cluster_dims[0] != 1 || metadata.cluster_dims[1] != 1 || metadata.cluster_dims[2] != 1
+    || metadata.block_dims[0] != spec.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1)
+    throw std::invalid_argument("SM120 fused transition has invalid 1-CTA launch metadata");
+  if (metadata.x.rank != 2 || metadata.output.rank != 2 || metadata.w1.rank != 2 || metadata.w2.rank != 2)
+    throw std::invalid_argument("SM120 fused transition has invalid TMA ranks");
+  std::uint64_t const width = spec.width;
+  std::uint64_t const hidden = spec.hidden;
+  std::uint64_t const blocks = w1_blocks(spec.activation);
+  std::uint64_t const rows = params.rows;
+  TmaTensorSource const x_source{params.x.data, {width, rows, 0, 0}, {1, width, 0, 0}};
+  TmaTensorSource const output_source{params.output.data, {width, rows, 0, 0}, {1, width, 0, 0}};
+  TmaTensorSource const w1_source{params.image.data, {width, blocks * hidden, 0, 0}, {1, width, 0, 0}};
+  TmaTensorSource const w2_source{
+    params.image.data + blocks * width * hidden * kBf16Bytes,
+    {hidden, width, 0, 0},
+    {1, hidden, 0, 0},
+  };
+  abi::SM120Params device_params{};
+  auto const dtype = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+  encode_tma_descriptor(device_params.x_tma, metadata.x, dtype, x_source, "x");
+  encode_tma_descriptor(device_params.output_tma, metadata.output, dtype, output_source, "output");
+  encode_tma_descriptor(device_params.w1_tma, metadata.w1, dtype, w1_source, "w1");
+  encode_tma_descriptor(device_params.w2_tma, metadata.w2, dtype, w2_source, "w2");
+  finalize_sm100_tma_atom(device_params.x_tma);
+  finalize_sm100_tma_atom(device_params.output_tma);
+  finalize_sm100_tma_atom(device_params.w1_tma);
+  finalize_sm100_tma_atom(device_params.w2_tma);
+  std::uint64_t const num_tiles = ceil_div(rows, spec.tile_m);
+  device_params.x_coord.dynamic_shapes[0] = static_cast<std::int32_t>(rows);
+  device_params.output_coord.dynamic_shapes[0] = static_cast<std::int32_t>(rows);
+  device_params.vec.data = params.vec.data;
+  device_params.mask = params.mask.data;
+  device_params.rows = static_cast<std::int32_t>(rows);
+  device_params.num_tiles = static_cast<std::int32_t>(checked_u32(num_tiles, "SM120 fused transition tile count"));
+  device_params.eps = params.eps;
+  device_params.residual = params.residual ? 1 : 0;
+  std::int32_t const multiprocessors = cuda_multiprocessor_count_for_context(context);
+  if (multiprocessors <= 0)
+    throw std::invalid_argument("current CUDA device has no active multiprocessors");
+  std::uint64_t const resident = static_cast<std::uint64_t>(multiprocessors) * spec.ctas_per_sm;
+  cubin_launch_config_t launch_config{};
+  launch_config.grid_x = checked_u32(std::min<std::uint64_t>(num_tiles, resident), "SM120 fused transition grid.x");
+  launch_config.grid_y = launch_config.grid_z = 1;
+  launch_config.block_x = spec.num_threads;
+  launch_config.block_y = launch_config.block_z = 1;
+  launch_config.cluster_x = 1;
+  launch_config.cluster_y = launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+  launch_config.programmatic_stream_serialization = 0;
+  void* kernel_params[abi::kSM120ParameterCount]{};
+  abi::pack_sm120_kernel_params(&device_params, kernel_params);
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr),
+    "launch_cubin_kernel(transition_mlp_w_norm_sm120)");
+}
+
 KernelSpec make_kernel_spec(embedded::CubinImage const& image)
 {
   return KernelSpec{
@@ -433,7 +509,11 @@ embedded::CubinImage const& find_embedded_cubin(
     embedded::CubinImage const& image = registry.images[index];
     if (
       cubin_supports_sm(image.cubin, target_sm) && image.cubin.launch_abi != nullptr
-      && std::strcmp(image.cubin.launch_abi, target_sm == 90 ? kSM90LaunchAbi : sm100_launch_abi(width, activation))
+      && std::strcmp(
+           image.cubin.launch_abi,
+           target_sm == 90      ? kSM90LaunchAbi
+             : target_sm == 120 ? kSM120LaunchAbi
+                                : sm100_launch_abi(width, activation))
         == 0
       && image.is_bfloat16 == is_bfloat16 && image.width == width && image.hidden == hidden
       && image.is_silu_gate == is_silu_gate && image.is_persistent == persistent)
@@ -495,7 +575,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       + std::to_string(device_sm));
   }
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (config.cubin.kernel_sm == 100)
+  if (config.cubin.kernel_sm == 120)
+    launch_sm120(loaded, config, params, context, dynamic_smem_bytes(config));
+  else if (config.cubin.kernel_sm == 100)
     launch_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
   else
     launch_sm90(loaded, config, params, context, dynamic_smem_bytes(config));

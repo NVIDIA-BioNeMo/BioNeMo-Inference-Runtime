@@ -36,6 +36,7 @@ SM100_LAUNCH_ABI = "transition_mlp_w_norm_sm100_v1"
 SM100_OUTPUT_LAUNCH_ABI = "transition_mlp_w_norm_sm100_output_v2"
 #: The ReLU whose GEMM2 runs in fp16 (``_config.F16_WIDTHS``): its pack holds W2 in fp16.
 SM100_F16_LAUNCH_ABI = "transition_mlp_w_norm_sm100_f16_v1"
+SM120_LAUNCH_ABI = "transition_mlp_w_norm_sm120_v1"
 
 
 class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
@@ -61,12 +62,16 @@ class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
         persistent: bool = False,
     ) -> None:
         activations = getattr(launcher, "Activation", None)
-        abi_attribute = "SM100_LAUNCH_ABI" if target_sm in (100, 103, 107) else "LAUNCH_ABI"
-        expected_abi = SM100_LAUNCH_ABI if target_sm in (100, 103, 107) else LAUNCH_ABI
-        if target_sm in (100, 103, 107) and activation == "silu_gate" and width <= 128:
-            abi_attribute, expected_abi = "SM100_OUTPUT_LAUNCH_ABI", SM100_OUTPUT_LAUNCH_ABI
-        if target_sm in (100, 103, 107) and f16_gemm2(width, activation, "sm100"):
-            abi_attribute, expected_abi = "SM100_F16_LAUNCH_ABI", SM100_F16_LAUNCH_ABI
+        if target_sm == 120:
+            abi_attribute, expected_abi = "SM120_LAUNCH_ABI", SM120_LAUNCH_ABI
+        elif target_sm in (100, 103, 107):
+            abi_attribute, expected_abi = "SM100_LAUNCH_ABI", SM100_LAUNCH_ABI
+            if activation == "silu_gate" and width <= 128:
+                abi_attribute, expected_abi = "SM100_OUTPUT_LAUNCH_ABI", SM100_OUTPUT_LAUNCH_ABI
+            if f16_gemm2(width, activation, "sm100"):
+                abi_attribute, expected_abi = "SM100_F16_LAUNCH_ABI", SM100_F16_LAUNCH_ABI
+        else:
+            abi_attribute, expected_abi = "LAUNCH_ABI", LAUNCH_ABI
         if activations is None or getattr(launcher, abi_attribute, None) != expected_abi:
             raise CuTeDSLKernelVariantUnavailable(
                 f"this fused transition CUBIN library predates launch ABI {expected_abi}"

@@ -113,9 +113,9 @@ rest of the table works and is not part of that set.
 Precompiled CuTeDSL kernels cover Ampere through Hopper, Blackwell datacenter
 GPUs (SM100 and SM103), and Vera Rubin (SM107) across every fused family, plus
 SM120 and SM121 for pair-weighted averaging, AdaLN, and gated sigmoid.
-SM120 supports native TriMul KF when the installed wheel includes the
-`sm_120a` images for all three stages. The kernel table below lists the
-exact SMs per kernel.
+SM120 supports native TriMul KF and transition with LayerNorm when the
+installed wheel includes their `sm_120a` images. The kernel table below
+lists the exact SMs per kernel.
 
 On SM90, pair-weighted averaging runs Hopper TMA + WGMMA kernels at `D=32` and
 `D=8` and fuses at every size in bf16 and fp16. On a 96 GB H100, that fused
@@ -146,17 +146,17 @@ On **SM121**, triangle attention and both dual GEMMs use cuEquivariance.
 The PyTorch backend still *runs* on any of these SKUs; the table below lists
 which fused kernels apply.
 
-| Architecture       | Compute capability | Datacenter / client GPUs     | Optimized kernels                                                                                                                                                                     |
-| ------------------ | ------------------ | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Ampere**         | SM80               | A100, A30                    | CuTeDSL CUBIN                                                                                                                                                                         |
-| **Ampere (GA10x)** | SM86               | A10, A16, A40, RTX A6000     | CuTeDSL CUBIN                                                                                                                                                                         |
-| **Ada Lovelace**   | SM89               | L40, L40S                    | CuTeDSL CUBIN                                                                                                                                                                         |
-| **Hopper**         | SM90               | H100, H200, GH200            | CuTeDSL CUBIN; ClaudeKit CUDA (BF16 D=32 triangle attention ≥ 23M scores)                                                                                                             |
-| **Blackwell**      | SM100              | B100, B200, GB200            | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                         |
-| **Blackwell**      | SM103              | B300, GB300                  | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                         |
-| **Blackwell**      | SM120              | RTX 5090, RTX 6000 Blackwell | CuTeDSL CUBIN (triangle attention D=16/32/64/128, pairwise attention D=24/32/48/64, TriMul KF, window attention, PWA, AdaLN, gated sigmoid); cuEquivariance (dual GEMM); Triton (OPM) |
-| **Blackwell**      | SM121              | DGX Spark (GB10)             | CuTeDSL CUBIN (PWA, AdaLN, gated sigmoid); cuEquivariance (triangle attention, dual GEMM); Triton (OPM)                                                                               |
-| **Rubin**          | SM107              | Vera Rubin                   | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                         |
+| Architecture       | Compute capability | Datacenter / client GPUs     | Optimized kernels                                                                                                                                                                                                |
+| ------------------ | ------------------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Ampere**         | SM80               | A100, A30                    | CuTeDSL CUBIN                                                                                                                                                                                                    |
+| **Ampere (GA10x)** | SM86               | A10, A16, A40, RTX A6000     | CuTeDSL CUBIN                                                                                                                                                                                                    |
+| **Ada Lovelace**   | SM89               | L40, L40S                    | CuTeDSL CUBIN                                                                                                                                                                                                    |
+| **Hopper**         | SM90               | H100, H200, GH200            | CuTeDSL CUBIN; ClaudeKit CUDA (BF16 D=32 triangle attention ≥ 23M scores)                                                                                                                                        |
+| **Blackwell**      | SM100              | B100, B200, GB200            | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                                                    |
+| **Blackwell**      | SM103              | B300, GB300                  | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                                                    |
+| **Blackwell**      | SM120              | RTX 5090, RTX 6000 Blackwell | CuTeDSL CUBIN (triangle attention D=16/32/64/128, pairwise attention D=24/32/48/64, TriMul KF, window attention, transition with LayerNorm, PWA, AdaLN, gated sigmoid); cuEquivariance (dual GEMM); Triton (OPM) |
+| **Blackwell**      | SM121              | DGX Spark (GB10)             | CuTeDSL CUBIN (PWA, AdaLN, gated sigmoid); cuEquivariance (triangle attention, dual GEMM); Triton (OPM)                                                                                                          |
+| **Rubin**          | SM107              | Vera Rubin                   | CuTeDSL CUBIN (all fused families; cuEquivariance for triangle head dims outside 32, 64, 128)                                                                                                                    |
 
 Check the device:
 
@@ -214,7 +214,7 @@ and `bionemo_ir._torch.custom_ops`). Layers wrap the same ops:
 | AdaLN (LayerNorm/RMSNorm + sigmoid) | Diffusion adaptive normalization              | CuTeDSL → CUBIN                                                 | 80, 86, 89, 90, 100, 103, 107, 120, 121            | [`get_adaln_layernorm_sigmoid_op`](../../bionemo_ir/_torch/custom_ops/adaln_layernorm_sigmoid/ops.py)                                                                                       |
 | Fused LN + proj + moveaxis/pad      | Pair-bias LayerNorm + linear + layout         | Triton                                                          | all CUDA                                           | [`LNProjMoveaxisPad`](../../bionemo_ir/_torch/custom_ops/fused_ln_proj_moveaxis_pad.py) / [`fused_ln_proj_moveaxis_pad`](../../bionemo_ir/dsl_kernels/triton/fused_ln_proj_moveaxis_pad.py) |
 | Transition MLP                      | SwiGLU / ReLU transition, hidden kept on chip | CuTeDSL → CUBIN (bf16)                                          | 80, 86, 89, 90, 100, 103, 107                      | [`get_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp/ops.py)                                                                                                         |
-| Transition with LayerNorm           | ReLU and SwiGLU transitions, C 64 to 384      | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107                                  | [`get_transition_mlp_w_norm_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp_w_norm/ops.py)                                                                                           |
+| Transition with LayerNorm           | ReLU and SwiGLU transitions, C 64 to 384      | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107, 120                             | [`get_transition_mlp_w_norm_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp_w_norm/ops.py)                                                                                           |
 | Conditioned transition MLP          | Atom AdaLN + 2-/3-way SwiGLU + gate           | CuTeDSL → CUBIN (bf16); else AdaLN + transition MLP             | 100, 103, 107                                      | [`get_conditioned_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/conditioned_transition_mlp/ops.py)                                                                                 |
 | Fused SwiGLU                        | Transition / FFN                              | Triton                                                          | all CUDA                                           | [`FusedSwiGLU`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py) / [`fused_swiglu`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py)                                                |
 
@@ -285,7 +285,9 @@ than the unfused path would. Other shapes, other GPUs, and inputs the op
 declines (such as strided ones) take the LayerNorm followed by the transition
 MLP where it ships for the call, else by the layer's own linears. On SM90, the
 transition MLP ships only for ReLU at 256 → 512 and for SwiGLU at 128 → 256
-without the residual.
+without the residual. SM120 supports the seven `(C, H)` widths when the
+installed wheel includes the `sm_120a` images; a wheel without those images
+falls back.
 
 SM107 (Vera Rubin) ships precompiled `sm_107a` CUBINs for both dual GEMMs on
 the SM100 tcgen05 kernels. Its tables keep SM103's anchors, gates, and

@@ -210,6 +210,62 @@ static_assert(sizeof(CUtensorMap) == 128);
 static_assert(alignof(CUtensorMap) >= 64);
 static_assert(sizeof(cute_tensor_s0_d0_t) == 8);
 
+/* SM120 ABI transition_mlp_w_norm_sm120_v1, read from EIATTR_KPARAM_INFO:
+ *
+ *   ord  0  0x000  0x80  x_tma         CUtensorMap          bf16 [rows, C], box [64, BM]
+ *   ord  1  0x080  0x04  x_coord       CoordTensorS1        rows
+ *   ord  2  0x0c0  0x80  output_tma    CUtensorMap          bf16 [rows, C], box [64, BM]
+ *   ord  3  0x140  0x04  output_coord  CoordTensorS1        rows
+ *   ord  4  0x180  0x80  w1_tma        CUtensorMap          bf16 [blocks * H, C], box [64, 64]
+ *   ord  5  0x200  0x80  w2_tma        CUtensorMap          bf16 [C, H], box [64, 64]
+ *   ord  6  0x280  0x08  vec           cute_tensor_s0_d0_t  fp32 [blocks * H + C], static extent
+ *   ord  7  0x288  0x08  mask          std::uint64_t        bf16 [rows] pointer, or 0
+ *   ord  8  0x290  0x04  rows          std::int32_t
+ *   ord  9  0x294  0x04  num_tiles     std::int32_t         ceil(rows / BM)
+ *   ord 10  0x298  0x04  eps           float
+ *   ord 11  0x29c  0x04  residual      std::int32_t         0 or 1
+ *
+ * Static weight coordinates and warp-level mma.sync carry no runtime slots. Every TMA slot carries
+ * CuTe DSL 4.8's tagged Blackwell atom (finalize_sm100_tma_atom).
+ */
+struct SM120Params
+{
+  CUtensorMap x_tma;
+  CoordTensorS1 x_coord;
+  CUtensorMap output_tma;
+  CoordTensorS1 output_coord;
+  CUtensorMap w1_tma;
+  CUtensorMap w2_tma;
+  cute_tensor_s0_d0_t vec;
+  std::uint64_t mask;
+  std::int32_t rows;
+  std::int32_t num_tiles;
+  float eps;
+  std::int32_t residual;
+};
+
+inline constexpr std::size_t kSM120ParameterCount = 12;
+
+inline void pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120ParameterCount])
+{
+  kernel_params[0] = &params->x_tma;
+  kernel_params[1] = &params->x_coord;
+  kernel_params[2] = &params->output_tma;
+  kernel_params[3] = &params->output_coord;
+  kernel_params[4] = &params->w1_tma;
+  kernel_params[5] = &params->w2_tma;
+  kernel_params[6] = &params->vec;
+  kernel_params[7] = &params->mask;
+  kernel_params[8] = &params->rows;
+  kernel_params[9] = &params->num_tiles;
+  kernel_params[10] = &params->eps;
+  kernel_params[11] = &params->residual;
+}
+
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(sizeof(SM120Params::mask) == 8 && sizeof(SM120Params::rows) == 4 && sizeof(SM120Params::num_tiles) == 4);
+static_assert(sizeof(SM120Params::eps) == 4 && sizeof(SM120Params::residual) == 4);
+
 } // namespace bioir::cutedsl::transition_mlp_w_norm::abi
 
 namespace bioir::cutedsl::transition_mlp_w_norm

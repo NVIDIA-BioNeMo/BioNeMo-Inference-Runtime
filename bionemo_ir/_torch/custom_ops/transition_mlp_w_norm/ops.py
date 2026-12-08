@@ -235,7 +235,7 @@ def pack_weights(
     width, hidden = w2.shape
     if kernel_abi is None:
         kernel_abi = _config.KERNEL_ABIS.get(_device_sm(w1.device), "sm90") if w1.is_cuda else "sm90"
-    widths = SM100_WIDTHS if kernel_abi == "sm100" else IMAGE_LAYOUT
+    widths = SM100_WIDTHS if kernel_abi in ("sm100", "sm120") else IMAGE_LAYOUT
     if (
         kernel_abi not in _config.KERNEL_ABIS.values()
         or activation not in widths
@@ -296,6 +296,8 @@ def pack_weights(
             w2_image = w2_half.view(_SUPPORTED_DTYPE)
         image = torch.cat([folded.reshape(-1), w2_image.reshape(-1)]).contiguous()
         folded_bias = _sm100_bias_order(folded_bias, hidden, activation)
+    elif kernel_abi == "sm120":
+        image = torch.cat([folded.reshape(-1), w2.to(_SUPPORTED_DTYPE).reshape(-1)]).contiguous()
     else:
         image = _weight_image(folded, w2.to(_SUPPORTED_DTYPE), activation)
     vec = torch.cat([folded_bias, bias2]).contiguous()

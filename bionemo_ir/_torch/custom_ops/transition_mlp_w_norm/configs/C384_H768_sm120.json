@@ -1,0 +1,14 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "act=relu": {
+      "layouts": [
+        {
+          "waves": 1.0,
+          "tile_wgs": 1,
+          "split": 1
+        }
+      ]
+    }
+  }
+}

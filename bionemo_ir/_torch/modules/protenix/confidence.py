@@ -23,6 +23,7 @@ from bionemo_ir._torch.graph_optimization import GraphRegion, eager_graphs
 from bionemo_ir._torch.layers.linear import Linear
 from bionemo_ir._torch.layers.token_padding import pad_trunk_tokens, unpad_trunk_tokens
 from bionemo_ir._torch.layers.transformers.pairformer import PairformerModule
+from bionemo_ir._torch.layers.triangle_nodes import set_trimul_token_padding
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, CONFIDENCE_PAIR_PROJECTION, iter_chunks
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.dsl_kernels.triton.distance_embedding import project_distance_bins
@@ -77,6 +78,7 @@ class ProtenixConfidenceHead(nn.Module):
         self.pairformer_dtype = config.pairformer_config.torch_dtype
         self.enable_token_pad = config.pairformer_config.enable_token_pad
         self.token_pad_spec = config.token_pad_spec
+        set_trimul_token_padding(self, self.enable_token_pad)
 
         self.linear_no_bias_pae = Linear(self.c_z, self.b_pae, bias=False, dtype=self.dtype, skip_create_weights=skip)
         self.linear_no_bias_pde = Linear(self.c_z, self.b_pde, bias=False, dtype=self.dtype, skip_create_weights=skip)

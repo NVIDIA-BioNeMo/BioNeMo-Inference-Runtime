@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from bionemo_ir._torch.layers.token_padding import pad_feature_dict, pad_trunk_tokens
+from bionemo_ir._torch.layers.triangle_nodes import TriangleMultiplicationNode
 from bionemo_ir._torch.modules.boltz.trunk import Trunk
 from bionemo_ir._torch.modules.openfold3.confidence import PairformerEmbedding
 from bionemo_ir._torch.modules.protenix import ProtenixConfidenceHead
@@ -258,8 +259,9 @@ def test_protenix_confidence_pairformer_runs_on_padded_tokens(pairformer_dtype: 
     # fp32 GEMMs over the padded shapes round differently (TF32 in the dev container).
     tolerance = {"rtol": 1e-3, "atol": 2e-3}
     if pairformer_dtype == "bfloat16":
-        # One bf16 rounding flip moves a logit by up to a bf16 ulp, 7.8e-3 near 1.
-        tolerance = {"rtol": 1.6e-2, "atol": 1.6e-2}
+        # The padded pass runs the TriMul KF chain while the unpadded pass falls back
+        # to the regular TriMul path, which adds ~2-3 bf16 ulps of rounding difference.
+        tolerance = {"rtol": 3e-2, "atol": 3e-2}
     for key, expected in unpadded.items():
         assert padded[key].shape == expected.shape, key
         torch.testing.assert_close(padded[key], expected, **tolerance, msg=key)
@@ -306,3 +308,48 @@ def test_openfold3_confidence_pairformer_runs_on_padded_tokens(apply_per_sample:
     for actual, expected in zip(padded, unpadded, strict=True):
         assert actual.shape == expected.shape
         torch.testing.assert_close(actual, expected, rtol=1e-3, atol=2e-3)
+
+
+@requires_cuda
+@pytest.mark.parametrize("enable_token_pad", [True, False])
+def test_protenix_confidence_propagates_trimul_token_padding(enable_token_pad: bool) -> None:
+    pairformer = _pairformer_config("bfloat16").copy_and_validate(enable_token_pad=enable_token_pad)
+    config = ConfidenceHeadConfig(
+        c_s=C_S,
+        c_z=C_Z,
+        c_s_inputs=C_S_INPUTS,
+        max_atoms_per_token=ATOMS_PER_TOKEN,
+        pairformer_config=pairformer,
+    )
+    head = ProtenixConfidenceHead(config)
+    trimuls = [m for m in head.modules() if isinstance(m, TriangleMultiplicationNode)]
+    assert trimuls
+    assert all(m.pad_tokens is enable_token_pad for m in trimuls)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("enable_token_pad", "with_spec", "expected"),
+    [
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+)
+def test_openfold3_confidence_propagates_trimul_token_padding(
+    enable_token_pad: bool, with_spec: bool, expected: bool
+) -> None:
+    pairformer = _pairformer_config("bfloat16").copy_and_validate(enable_token_pad=enable_token_pad)
+    embedding = PairformerEmbedding(
+        pairformer=pairformer,
+        c_s_input=C_S_INPUTS,
+        c_z=C_Z,
+        min_bin=3.25,
+        max_bin=50.75,
+        no_bin=39,
+        inf=1e9,
+        token_pad_spec=AuxiliaryHeadsConfig().token_pad_spec if with_spec else None,
+    )
+    trimuls = [m for m in embedding.modules() if isinstance(m, TriangleMultiplicationNode)]
+    assert trimuls
+    assert all(m.pad_tokens is expected for m in trimuls)

@@ -28,6 +28,7 @@ from bionemo_ir._torch.graph_optimization import GraphRegion, eager_graphs
 from bionemo_ir._torch.layers.linear import Linear
 from bionemo_ir._torch.layers.token_padding import pad_trunk_tokens, unpad_trunk_tokens
 from bionemo_ir._torch.layers.transformers.pairformer import PairformerModule
+from bionemo_ir._torch.layers.triangle_nodes import set_trimul_token_padding
 from bionemo_ir._torch.modules.openfold3.utils.atomize_utils import (
     broadcast_token_feat_to_atoms,
     get_token_frame_mask,
@@ -217,6 +218,7 @@ class PairformerEmbedding(nn.Module):
         self.pairformer_stack = PairformerModule(config=pairformer)
         self.pairformer_graph = GraphRegion(self, "pairformer_stack", graph_policy)
         self.token_pad_spec = token_pad_spec if pairformer.enable_token_pad else None
+        set_trimul_token_padding(self.pairformer_stack, self.token_pad_spec is not None)
         triangle_attention_chunk_policy = CHUNK_REGISTRY[CONFIDENCE_TRIANGLE_ATTENTION]
         for layer in self.pairformer_stack.layers:
             # Confidence retains several O(N²) tensors here. Bound the fused

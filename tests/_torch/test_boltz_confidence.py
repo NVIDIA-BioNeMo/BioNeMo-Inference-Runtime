@@ -16,8 +16,14 @@
 import pytest
 import torch
 
-from bionemo_ir._torch.modules.boltz.confidence import Boltz1ConfidenceHeads, Boltz2ConfidenceModule
+from bionemo_ir._torch.layers.triangle_nodes import TriangleMultiplicationNode
+from bionemo_ir._torch.modules.boltz.confidence import (
+    Boltz1ConfidenceHeads,
+    Boltz1ConfidenceModule,
+    Boltz2ConfidenceModule,
+)
 from bionemo_ir._torch.modules.boltz.confidence_utils import compute_contact_prob, repeat_with_multiplicity
+from bionemo_ir.models.boltz1.config import Boltz1Config
 from bionemo_ir.models.boltz1.config import ConfidenceHeadsConfig as Boltz1ConfidenceHeadsConfig
 from bionemo_ir.models.boltz2.config import ConfidenceModuleConfig
 from bionemo_ir.models.boltz2.const import contact_conditioning_info
@@ -179,6 +185,61 @@ def test_pairformer_runs_on_padded_tokens_and_matches_the_unpadded_run():
     assert tokens_seen == [8, 8, N_TOKENS, N_TOKENS]
     for key in ("pde", "pae", "plddt", "ptm", "iptm", "complex_plddt", "complex_pde"):
         torch.testing.assert_close(padded[key], unpadded[key], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("enable_token_pad", [True, False])
+def test_confidence_modules_propagate_trimul_token_padding(enable_token_pad: bool) -> None:
+    """Boltz1 and Boltz2 confidence modules propagate ``enable_token_pad`` to their TriMul nodes."""
+    b2_config = ConfidenceModuleConfig().copy_and_validate(
+        token_s=TOKEN_S,
+        token_z=TOKEN_Z,
+        num_dist_bins=NUM_DIST_BINS,
+    )
+    b2_config.pairformer = b2_config.pairformer.copy_and_validate(
+        token_s=TOKEN_S,
+        token_z=TOKEN_Z,
+        num_blocks=1,
+        num_heads=2,
+        pairwise_num_heads=2,
+        pairwise_head_width=8,
+        enable_token_pad=enable_token_pad,
+    )
+    b2_config.confidence_heads = b2_config.confidence_heads.copy_and_validate(token_s=TOKEN_S, token_z=TOKEN_Z)
+    b2_config.graph_optimization_config = None
+    b2_module = Boltz2ConfidenceModule(b2_config, dtype=torch.bfloat16)
+    b2_trimuls = [m for m in b2_module.modules() if isinstance(m, TriangleMultiplicationNode)]
+    assert b2_trimuls
+    assert all(m.pad_tokens is enable_token_pad for m in b2_trimuls)
+
+    b1_config = Boltz1Config().confidence_module.model_copy(deep=True)
+    b1_config.token_s = TOKEN_S
+    b1_config.token_z = TOKEN_Z
+    b1_config.num_dist_bins = NUM_DIST_BINS
+    b1_config.dtype = "bfloat16"
+    b1_config.pairformer = b1_config.pairformer.copy_and_validate(
+        token_s=TOKEN_S,
+        token_z=TOKEN_Z,
+        num_blocks=1,
+        num_heads=2,
+        pairwise_num_heads=2,
+        pairwise_head_width=8,
+        dtype="bfloat16",
+        enable_token_pad=enable_token_pad,
+    )
+    b1_config.msa_module = b1_config.msa_module.copy_and_validate(
+        msa_blocks=1,
+        msa_s=16,
+        token_s=TOKEN_S,
+        token_z=TOKEN_Z,
+        pairwise_num_heads=2,
+        pairwise_head_width=8,
+        dtype="bfloat16",
+    )
+    b1_config.heads = b1_config.heads.copy_and_validate(token_s=TOKEN_S, token_z=TOKEN_Z, compute_pae=False)
+    b1_module = Boltz1ConfidenceModule(b1_config)
+    b1_trimuls = [m for m in b1_module.modules() if isinstance(m, TriangleMultiplicationNode)]
+    assert b1_trimuls
+    assert all(m.pad_tokens is enable_token_pad for m in b1_trimuls)
 
 
 def test_prob_contact_weights_the_pde_aggregate():

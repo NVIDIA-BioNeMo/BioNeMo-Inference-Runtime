@@ -40,6 +40,7 @@ from bionemo_ir._torch.utils import (
 )
 from bionemo_ir.configs import PairformerConfig
 from bionemo_ir.models.openfold3.config import AuxiliaryHeadsConfig
+from tests._torch import run_post_load_weights
 
 
 class _FakePairformer(nn.Module):
@@ -197,6 +198,7 @@ def test_auxiliary_heads_cpu_offload_matches_real_pairformer(monkeypatch: pytest
     with torch.no_grad():
         for parameter in module.parameters():
             parameter.normal_(mean=0.0, std=0.1)
+    run_post_load_weights(module)
 
     token_mask = torch.ones(batch_size, 1, tokens, device=device)
     batch = {

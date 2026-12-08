@@ -30,6 +30,7 @@ from bionemo_ir._torch.layers.token_padding import (
     round_up_tokens,
     unpad_trunk_tokens,
 )
+from bionemo_ir._torch.layers.triangle_nodes import set_trimul_token_padding
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir._torch.utils.confidence import compact_inference, pair_expectations
 from bionemo_ir.configs import BaseConfig
@@ -421,6 +422,8 @@ class Boltz2ConfidenceModule(nn.Module):
         self.pairformer_graph = GraphRegion(self, "pairformer_stack", config.graph_optimization_config)
         self.enable_token_pad = config.pairformer.enable_token_pad
         self.token_pad_spec = config.token_pad_spec
+        # forward() pads tokens before pairformer_stack runs.
+        set_trimul_token_padding(self, self.enable_token_pad)
 
         self.return_latent_feats = config.return_latent_feats
 
@@ -934,6 +937,8 @@ class Boltz1ConfidenceModule(nn.Module):
 
         self.msa_module = MSAModule(self.msa_module_config)
         self.pairformer_module = PairformerModule(self.pairformer_config)
+        # forward() pads tokens before msa_module and pairformer_module run.
+        set_trimul_token_padding(self, self.enable_token_pad)
 
         self.final_s_norm = nn.LayerNorm(self.token_s, dtype=self.config.torch_dtype, eps=self.config.norm_epsilon)
         self.final_z_norm = nn.LayerNorm(self.token_z, dtype=self.config.torch_dtype, eps=self.config.norm_epsilon)

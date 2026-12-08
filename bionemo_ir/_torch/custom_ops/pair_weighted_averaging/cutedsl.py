@@ -52,7 +52,7 @@ _TORCH_TO_DTYPE_STR = {
 }
 
 _CompileKey = tuple[int, tuple[object, ...], str, str | None, torch.dtype]
-_TMA_ABIS = ("sm90", "sm100")
+_TMA_ABIS = ("sm90", "sm100", "sm120")
 # From this many tokens an SM90 launch covers a bounded block of MSA rows. Over hundreds of waves, the CTAs that
 # share a w or v tile drift apart, and L2 evicts the shared tile between their reads; each launch starts them
 # together again.
@@ -180,6 +180,14 @@ def _kernel_operand(t: torch.Tensor, tma: bool) -> torch.Tensor:
     if _tma_value_ready(t) if tma else t.stride(-1) == 1:
         return t
     return _pitched_empty(*t.shape, dtype=t.dtype, device=t.device).copy_(t)
+
+
+def _contiguous_aligned(t: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous, 16-byte-aligned tensor matching ``t``."""
+    t = t.contiguous()
+    if t.data_ptr() % 16:
+        return t.clone()
+    return t
 
 
 def transposed_value_buffer(
@@ -374,7 +382,7 @@ class PairWeightedAveragingCuTe(CuteKernelCache):
         # A kernel that loads v^T takes [B, S, H*D, N]; the transposed view of a v^T producer's buffer needs no copy.
         v = _kernel_operand(v.transpose(-1, -2) if selected.transposed_v else v, tma)
         g = _kernel_operand(g, tma)
-        w, weight = w.contiguous(), weight.contiguous()
+        w, weight = _contiguous_aligned(w), _contiguous_aligned(weight)
         if selected.writes_gated_value:
             return self._launch_gated_value(executable, w, v, g, weight)
         output = torch.empty(B, S, I, weight.shape[0], dtype=dtype, device=w.device)

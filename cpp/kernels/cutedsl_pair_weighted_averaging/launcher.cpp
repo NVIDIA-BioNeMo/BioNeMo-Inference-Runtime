@@ -40,9 +40,11 @@ namespace
 constexpr char kSM80LaunchAbi[] = "pair_weighted_averaging_sm80";
 constexpr char kSM90LaunchAbi[] = "pair_weighted_averaging_sm90";
 constexpr char kSM100LaunchAbi[] = "pair_weighted_averaging_sm100";
+constexpr char kSM120LaunchAbi[] = "pair_weighted_averaging_sm120";
 constexpr std::int32_t kSM80KernelSM = 80;
 constexpr std::int32_t kSM90KernelSM = 90;
 constexpr std::int32_t kSM100KernelSM = 100;
+constexpr std::int32_t kSM120KernelSM = 120;
 /* SM103 and SM107 run the SM100 kernels, each built for its own architecture. */
 constexpr std::int32_t kSM103TargetSM = 103;
 constexpr std::int32_t kSM107TargetSM = 107;
@@ -52,6 +54,9 @@ constexpr std::int32_t kSM90D8Variant = 1;
 /* The two tcgen05 kernels share kSM100LaunchAbi the same way. */
 constexpr std::int32_t kSM100D32Variant = 0;
 constexpr std::int32_t kSM100D8Variant = 1;
+/* The two SM120 1-CTA TMA + warp-MMA kernels share kSM120LaunchAbi the same way. */
+constexpr std::int32_t kSM120D32Variant = 0;
+constexpr std::int32_t kSM120D8Variant = 1;
 constexpr std::int32_t kH = 8;
 constexpr std::int32_t kSM90D8HeadDim = 8;
 constexpr std::int32_t kSM100D32HeadDim = 32;
@@ -165,6 +170,7 @@ struct SM100MapRanks
 };
 
 constexpr SM100MapRanks kSM100D8Maps{4, 5, 2, 4, 0};
+constexpr SM100MapRanks kSM120Maps{4, 4, 2, 4, 4};
 
 bool has_map_ranks(embedded::SM100LaunchInfo const& launch, SM100MapRanks const& ranks)
 {
@@ -259,6 +265,19 @@ bool has_valid_sm100_launch(embedded::CubinImage const& image)
   return false;
 }
 
+/* The SM120 1-CTA TMA + warp-MMA kernels carry their five tensor maps in image.sm100 with a 1x1x1 cluster. */
+bool has_valid_sm120_launch(embedded::CubinImage const& image)
+{
+  embedded::SM100LaunchInfo const& launch = image.sm100;
+  bool const valid_variant = (image.kernel_variant == kSM120D32Variant && image.D == kSM100D32HeadDim)
+    || (image.kernel_variant == kSM120D8Variant && image.D == kSM100D8HeadDim);
+  return equal_c_strings(image.cubin.launch_abi, kSM120LaunchAbi) && image.cubin.target_sm == kSM120KernelSM
+    && valid_variant && launch.enabled && !image.sm90.enabled && image.cluster_i == 1 && image.cluster_s == 1
+    && launch.block_dims[0] == image.num_threads && launch.block_dims[1] == 1 && launch.block_dims[2] == 1
+    && launch.cluster_dims[0] == 1 && launch.cluster_dims[1] == 1 && launch.cluster_dims[2] == 1
+    && has_map_ranks(launch, kSM120Maps);
+}
+
 bool has_valid_launch_abi(embedded::CubinImage const& image)
 {
   /* The registry flags exactly the SM100 images, whose clusters stay within the portable 8 CTAs all the same. */
@@ -284,6 +303,8 @@ bool has_valid_launch_abi(embedded::CubinImage const& image)
   }
   if (image.cubin.kernel_sm == kSM100KernelSM)
     return has_valid_sm100_launch(image);
+  if (image.cubin.kernel_sm == kSM120KernelSM)
+    return has_valid_sm120_launch(image);
   return false;
 }
 
@@ -1023,6 +1044,43 @@ void launch_sm100(
     launch_sm100_d32(loaded, config, params, smem_bytes);
 }
 
+/* Both SM120 1-CTA TMA + warp-MMA kernels (D=32 and D=8) load w, v, g, Wo and store output through five tensor maps
+ * on the standard 3D grid (ceil_div(I, TILE_I), B, ceil_div(S, TILE_S)).
+ */
+void launch_sm120(
+  cubin_kernel_t loaded, KernelConfig const& config, LaunchParams const& params, std::uint32_t smem_bytes)
+{
+  embedded::CubinImage const& image = *config.embedded_image;
+  embedded::SM100LaunchInfo const& metadata = image.sm100;
+  if (!metadata.enabled)
+    throw std::invalid_argument("pair_weighted_averaging CUBIN is missing its SM120 launch metadata");
+  CUtensorMapDataType const dtype = tma_data_type(dtype_is_bfloat16(config.dtype));
+  std::int32_t const B = params.w.shape[0];
+  std::int32_t const I = params.w.shape[2];
+  std::int32_t const S = params.v.shape[1];
+  std::int32_t const N = params.v.shape[2];
+
+  abi::SM120Params device_params{};
+  encode_tma_atom(device_params.w_tma, metadata.w, dtype, make_w_tma_source(params.w, N), "w");
+  encode_tma_atom(device_params.v_tma, metadata.v, dtype, make_tma_bias_source(params.v), "v");
+  encode_tma_atom(device_params.g_tma, metadata.g, dtype, make_tma_bias_source(params.g), "g");
+  encode_tma_atom(device_params.wo_tma, metadata.wo, dtype, make_tma_tensor2_source(params.weight, false), "weight");
+  encode_tma_atom(device_params.output_tma, metadata.output, dtype, make_tma_bias_source(params.output), "output");
+  device_params.w_coord = CoordTensorS3{{I, N, B}};
+  device_params.v_coord = CoordTensorS3{{N, S, B}};
+  device_params.g_coord = CoordTensorS3{{I, S, B}};
+  device_params.output_coord = device_params.g_coord;
+
+  void* kernel_params[abi::kSM120ParameterCount]{};
+  abi::pack_sm120_kernel_params(&device_params, kernel_params);
+  static_assert(sizeof(kernel_params) / sizeof(kernel_params[0]) == 9);
+
+  cubin_launch_config_t const launch_config = make_launch_config(image, params, smem_bytes);
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr),
+    "launch_cubin_kernel(pair_weighted_averaging_sm120)");
+}
+
 bool is_preload_compatible(embedded::CubinImage const& image, std::int32_t device_sm)
 {
   return image.cubin.target_sm == device_sm && cubin_supports_sm(image.cubin, device_sm) && has_valid_launch_abi(image)
@@ -1080,7 +1138,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
   validate_operand_devices(params, cuda_device_for_context(context));
 
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (config.cubin.kernel_sm == kSM100KernelSM)
+  if (config.cubin.kernel_sm == kSM120KernelSM)
+    launch_sm120(loaded, config, params, config.cubin.dynamic_smem_bytes);
+  else if (config.cubin.kernel_sm == kSM100KernelSM)
     launch_sm100(loaded, config, params, context, config.cubin.dynamic_smem_bytes);
   else if (config.cubin.kernel_sm == kSM90KernelSM)
     launch_sm90(loaded, config, params, config.cubin.dynamic_smem_bytes);

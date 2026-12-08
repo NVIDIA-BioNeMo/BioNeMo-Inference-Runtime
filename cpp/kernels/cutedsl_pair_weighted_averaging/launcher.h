@@ -315,9 +315,52 @@ inline void pack_sm100_d8_kernel_params(SM100D8Params* params, void* kernel_para
   kernel_params[11] = &params->output;
 }
 
+/* SM120 device ABI from EIATTR_KPARAM_INFO (launch ABI pair_weighted_averaging_sm120, kernel_variant 0 and 1).
+ * Both the D=32 and D=8 single-CTA TMA + warp-MMA kernels share the same nine-parameter bank:
+ *
+ *   ord  0  0x000  0x80  w_tma         non-executable TMA load atom
+ *   ord  1  0x080  0x0c  w_coord       CoordTensorS3 {I, N, B}
+ *   ord  2  0x0c0  0x80  v_tma         non-executable TMA load atom
+ *   ord  3  0x140  0x0c  v_coord       CoordTensorS3 {N, S, B}
+ *   ord  4  0x180  0x80  g_tma         non-executable TMA load atom
+ *   ord  5  0x200  0x0c  g_coord       CoordTensorS3 {I, S, B}
+ *   ord  6  0x240  0x80  wo_tma        static extents: no coordinate tensor
+ *   ord  7  0x2c0  0x80  output_tma    non-executable TMA store atom
+ *   ord  8  0x340  0x0c  output_coord  CoordTensorS3 {I, S, B}
+ */
+inline constexpr std::size_t kSM120ParameterCount = 9;
+
+struct SM120Params
+{
+  CUtensorMap w_tma;
+  CoordTensorS3 w_coord;
+  CUtensorMap v_tma;
+  CoordTensorS3 v_coord;
+  CUtensorMap g_tma;
+  CoordTensorS3 g_coord;
+  CUtensorMap wo_tma;
+  CUtensorMap output_tma;
+  CoordTensorS3 output_coord;
+};
+
+inline void pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120ParameterCount])
+{
+  kernel_params[0] = &params->w_tma;
+  kernel_params[1] = &params->w_coord;
+  kernel_params[2] = &params->v_tma;
+  kernel_params[3] = &params->v_coord;
+  kernel_params[4] = &params->g_tma;
+  kernel_params[5] = &params->g_coord;
+  kernel_params[6] = &params->wo_tma;
+  kernel_params[7] = &params->output_tma;
+  kernel_params[8] = &params->output_coord;
+}
+
 static_assert(kSM100D8ParameterCount == 12);
+static_assert(kSM120ParameterCount == 9);
 static_assert(std::is_standard_layout_v<SM100D32Params>);
 static_assert(std::is_standard_layout_v<SM100D8Params>);
+static_assert(std::is_standard_layout_v<SM120Params>);
 
 } // namespace bioir::cutedsl::pair_weighted_averaging::abi
 

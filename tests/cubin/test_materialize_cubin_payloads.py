@@ -1278,6 +1278,46 @@ def test_pair_weighted_averaging_sm100_rejects_a_map_of_another_rank(
         materializer.verify_packs([(family, index)])
 
 
+def test_pair_weighted_averaging_sm120_registry_renders_five_maps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM120 PWA renders all five single-CTA tensor maps in sm100_launch and rejects clusters."""
+    family = "pair_weighted_averaging"
+    make_metadata = _metadata
+    sm120_ranks = {"w": 4, "v": 4, "g": 4, "wo": 2, "output": 4}
+
+    def with_sm120_pwa(fam: str, dtype: str, kernel_sm: int) -> dict:
+        metadata = make_metadata(fam, dtype, kernel_sm)
+        if fam == family and kernel_sm == 120:
+            metadata["non_portable_cluster_size_allowed"] = False
+            metadata["sm100_launch"] = {
+                "block_dims": [metadata["num_threads"], 1, 1],
+                "cluster_dims": [1, 1, 1],
+                "cluster_scheduling_policy": "default",
+                "tma_descriptors": {name: _tma_descriptor(dtype, rank) for name, rank in sm120_ranks.items()},
+            }
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_sm120_pwa)
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi="pair_weighted_averaging_sm120")
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+
+    assert '"pair_weighted_averaging_sm120"' in source
+    assert _sm100_ranks(source) == [4, 4, 2, 4, 4]
+    assert "      {},\n" not in source
+
+    def with_cluster(fam: str, dtype: str, kernel_sm: int) -> dict:
+        metadata = with_sm120_pwa(fam, dtype, kernel_sm)
+        metadata["sm100_launch"]["cluster_dims"] = [2, 1, 1]
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_cluster)
+    bad_index = _write_case(tmp_path / "bad_cluster", family, kernel_sm=120, launch_abi="pair_weighted_averaging_sm120")
+    with pytest.raises(materializer.MaterializationError, match="single-CTA SM120"):
+        materializer.verify_packs([(family, bad_index)])
+
+
 @pytest.mark.parametrize("family", ["pairwise_attention", "triangle_attention"])
 def test_sm100_registry_renders_tma_metadata(tmp_path: Path, family: str) -> None:
     index = _write_case(tmp_path / "source", family, kernel_sm=100)

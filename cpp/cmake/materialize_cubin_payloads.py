@@ -378,6 +378,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             clusters=True,
             ranks=(4, 5),
             optional=(("wo", 2), ("g", (4, 5)), ("output", 4)),
+            sm120=(("w", 4), ("v", 4), ("g", 4), ("wo", 2), ("output", 4)),
         ),
     ),
     "pairwise_attention": _ATTENTION_SPEC,

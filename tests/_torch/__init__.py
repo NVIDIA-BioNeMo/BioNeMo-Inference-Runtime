@@ -107,7 +107,7 @@ _CUTEDSL_OP_SUPPORTED_SM: "dict[str, tuple[int, ...]]" = {
     "dual_gemm_x0_x1": (80, 86, 89, 90, 100, 103, 107),
     "dual_gemm_x_x": (80, 86, 89, 90, 100, 103, 107),
     "outer_product_mean": (80, 86, 89, 90, 100, 103),
-    "pair_weighted_averaging": (80, 90, 100, 103),
+    "pair_weighted_averaging": (80, 90, 100, 103, 107, 120, 121),
     "pairwise_attention": (80, 86, 89, 90, 100, 103, 107, 120),
     "triangle_attention": (80, 86, 89, 90, 100, 103, 107, 120),
     "transition_mlp": (80, 86, 89, 90, 100, 103),

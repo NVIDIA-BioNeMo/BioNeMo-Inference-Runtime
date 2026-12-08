@@ -541,11 +541,12 @@ def test_pair_weighted_averaging_other_sms_keep_the_default_limits(sm):
     assert max_fused_tokens(32, 64, sm_version=sm) == 1536
 
 
-@pytest.mark.parametrize("sm", [90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [90, 100, 103, 107, 120])
 def test_pair_weighted_averaging_fuses_at_any_size_on_hopper_and_blackwell(sm: int) -> None:
-    """SM90, SM100, SM103 and SM107 run every shape fused in both dtypes, so none has a token limit.
+    """SM90, SM100, SM103, SM107 and SM120 run every shape fused in both dtypes, so none has a token limit.
 
-    The fused layer beats eager at every size eager fits on H100, B200 and Vera Rubin. SM103 runs the SM100 tables.
+    The fused layer beats eager at every size eager fits on H100, B200, Vera Rubin and RTX PRO 6000. SM103 runs the
+    SM100 tables.
     """
     for D, c_m in _PWA_DIMS:
         for dtype_str in ("bf16", "fp16"):
@@ -569,12 +570,21 @@ def test_pwa_sm90_d8_cluster_grows_with_tokens(c_m: int, dtype_str: str) -> None
 
 @pytest.mark.parametrize("sm", [120, 121])
 def test_pair_weighted_averaging_sm120_d32_reaches_the_measured_anchor(sm):
-    """The N=2048 D=32 entries record a win, so the limit has to let that anchor be selected."""
-    assert max_fused_tokens(32, 64, sm_version=sm) == 2048
-    assert is_profitable_pwa_shape(8, 32, 64, 2048, sm_version=sm)
-    assert not is_profitable_pwa_shape(8, 32, 64, 2049, sm_version=sm)
-    for c_m in (64, 128):
-        assert max_fused_tokens(8, c_m, sm_version=sm) == 2048
+    """SM120 runs native TMA kernels without a token cap; SM121 keeps the SM80 2048 limit."""
+    if sm == 120:
+        for D, c_m in _PWA_DIMS:
+            for dtype_str in ("bf16", "fp16"):
+                assert max_fused_tokens(D, c_m, sm_version=120, dtype_str=dtype_str) is None
+                assert is_profitable_pwa_shape(8, D, c_m, 10240, sm_version=120, dtype_str=dtype_str)
+                sel = _select_pwa_config_selection_bucket(120, 1024, 1024, 512, dtype_str, H=8, D=D, c_m=c_m)[0]
+                assert sel.kernel_abi == "sm120"
+                assert sel.kernel_variant == ("d8" if D == 8 else None)
+    else:
+        assert max_fused_tokens(32, 64, sm_version=sm) == 2048
+        assert is_profitable_pwa_shape(8, 32, 64, 2048, sm_version=sm)
+        assert not is_profitable_pwa_shape(8, 32, 64, 2049, sm_version=sm)
+        for c_m in (64, 128):
+            assert max_fused_tokens(8, c_m, sm_version=sm) == 2048
 
 
 # (tokens, MSA rows) -> (TILE_I, TILE_S, num_threads) where the Vera Rubin sweep replaced the SM100 tile.
@@ -1122,3 +1132,72 @@ def test_tma_value_copy_pads_the_pitch() -> None:
     assert torch.equal(copied, vt) and copied.stride(-2) == 40
     if copied.data_ptr() % 16 == 0:
         assert pwa_cutedsl._tma_value_ready(copied)
+
+
+@pytest.mark.parametrize("D,c_m", _PWA_DIMS, ids=_PWA_DIM_IDS)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_pwa_sm120_large_value_negative_gate_precision_contract(
+    D: int,
+    c_m: int,
+    dtype: torch.dtype,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the documented packed tanh.approx gate bound for large |o| + negative g and a g=0 control."""
+    skip_if_no_cutedsl("pair_weighted_averaging")
+    if SM_VERSION != 120:
+        pytest.skip("SM120 packed tanh.approx gate precision contract")
+    _configure_pwa_mode("source", monkeypatch)
+
+    B, H, S, N = 1, 8, 8, 64
+    hd = H * D
+    op = get_pair_weighted_averaging_op(dtype, H=H, D=D, c_m=c_m)
+    assert isinstance(op, PairWeightedAveragingCuTe)
+    w = torch.zeros(B, H, N, N, device="cuda", dtype=dtype)
+    w[..., 0] = 1.0
+    v = torch.zeros(B, S, N, hd, device="cuda", dtype=dtype)
+    v[:, :, 0, 0] = 1024.0
+    wo = torch.zeros(c_m, hd, device="cuda", dtype=dtype)
+    wo[:, 0] = 1.0
+    assert op.is_supported(w, v, wo)
+
+    # g = 0 control: sigmoid(0) == 0.5 -> exact output is 512.0 across all columns.
+    g_zero = torch.zeros(B, S, N, hd, device="cuda", dtype=dtype)
+    out_zero = op(w, v, g_zero, wo)
+    torch.testing.assert_close(
+        out_zero.float(), torch.full_like(out_zero, 512.0, dtype=torch.float32), atol=1.0, rtol=0
+    )
+
+    # Large |o| = 1024 with negative gate g = -10: documented 16-bit tanh.approx quantization bound
+    # scales as ~|o| * 2^-12 (~0.25) for FP16 and ~|o| * 2^-8 (~4.0) for BF16 per gated channel.
+    g_neg = torch.full((B, S, N, hd), -10.0, device="cuda", dtype=dtype)
+    out_neg = op(w, v, g_neg, wo)
+    exact_neg = 1024.0 * float(torch.sigmoid(torch.tensor(-10.0, dtype=torch.float64)))
+    max_err = (out_neg.float() - exact_neg).abs().max().item()
+    bound = 1024.0 * (2.0**-11 if dtype == torch.float16 else 2.0**-7)
+    assert max_err <= bound, f"D={D} c_m={c_m} dtype={dtype}: max_err={max_err} > bound={bound}"
+
+
+@pytest.mark.parametrize("D,c_m", [(32, 64), (8, 64)], ids=["d32-cm64", "d8-cm64"])
+def test_pwa_misaligned_contiguous_w_and_weight_align_cleanly(D: int, c_m: int) -> None:
+    """Contiguous w and weight slices with data_ptr % 16 != 0 realign cleanly instead of failing TMA setup."""
+    skip_if_no_cutedsl("pair_weighted_averaging")
+    dtype = torch.bfloat16
+    B, H, S, N = 1, 8, 8, 64
+    hd = H * D
+    torch.manual_seed(11)
+
+    w_buf = torch.randn(B * H * N * N + 1, device="cuda", dtype=dtype) * 0.1
+    w_unaligned = w_buf[1:].view(B, H, N, N)
+    assert w_unaligned.is_contiguous() and w_unaligned.data_ptr() % 16 != 0
+
+    wo_buf = torch.randn(c_m * hd + 1, device="cuda", dtype=dtype) * (hd**-0.5)
+    wo_unaligned = wo_buf[1:].view(c_m, hd)
+    assert wo_unaligned.is_contiguous() and wo_unaligned.data_ptr() % 16 != 0
+
+    v = torch.randn(B, S, N, hd, device="cuda", dtype=dtype) * 0.2
+    g = torch.randn(B, S, N, hd, device="cuda", dtype=dtype) * 0.2
+
+    op = get_pair_weighted_averaging_op(dtype, H=H, D=D, c_m=c_m)
+    out = op(w_unaligned, v, g, wo_unaligned)
+    ref = pwa_ops._invoke_vanilla_pwa(w_unaligned, v, g, wo_unaligned)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)

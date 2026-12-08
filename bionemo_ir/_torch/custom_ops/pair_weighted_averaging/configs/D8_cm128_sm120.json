@@ -1,6 +1,10 @@
 {
-  "kernel_abi": "sm80",
-  "max_fused_tokens": 2048,
+  "kernel_abi": "sm120",
+  "kernel_variant": "d8",
+  "max_fused_tokens": {
+    "bf16": null,
+    "fp16": null
+  },
   "dims": {
     "H": 8,
     "D": 8,
@@ -8,213 +12,539 @@
   },
   "configs": {
     "N=256|S=512|dt=bf16": {
-      "label": "TS2 TI64 TJ64 ns3 nsw3 KO32 nt64 av21 ap12",
-      "tf_s": 58.6,
-      "speedup_vs_eager": 2.15,
-      "pseudo_seqlen": 362.0,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 78.1,
+      "speedup_vs_eager": 3.546,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 2,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
-          1,
+          4,
           2,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
         "num_stages": 3,
-        "num_stages_w": 3,
-        "num_threads": 64,
-        "swizzle": true
-      }
-    },
-    "N=384|S=512|dt=bf16": {
-      "label": "TS2 TI64 TJ64 ns3 nsw4 KO32 nt64 av21 ap12",
-      "tf_s": 64.0,
-      "speedup_vs_eager": 2.298,
-      "pseudo_seqlen": 443.4,
-      "params": {
-        "ab_dtype": "bf16",
-        "D": 8,
-        "H": 8,
-        "KO_TILE": 32,
-        "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 2,
-        "atom_p": [
-          1,
-          2,
-          1
-        ],
-        "atom_v": [
-          2,
-          1,
-          1
-        ],
-        "c_m": 128,
-        "num_stages": 3,
-        "num_stages_w": 4,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
       }
     },
     "N=512|S=512|dt=bf16": {
-      "label": "TS2 TI64 TJ64 ns3 nsw3 KO32 nt64 av21 ap12",
-      "tf_s": 71.6,
-      "speedup_vs_eager": 2.474,
-      "pseudo_seqlen": 512.0,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 95.5,
+      "speedup_vs_eager": 4.183,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 2,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
-          1,
+          4,
           2,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
         "num_stages": 3,
-        "num_stages_w": 3,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=768|S=512|dt=bf16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "params": {
+        "ab_dtype": "bf16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
       }
     },
     "N=1024|S=512|dt=bf16": {
-      "label": "TS4 TI64 TJ64 ns5 nsw3 KO32 nt64 av21 ap21",
-      "tf_s": 88.6,
-      "speedup_vs_eager": 2.404,
-      "pseudo_seqlen": 724.1,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 109.2,
+      "speedup_vs_eager": 2.762,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 4,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
+          4,
           2,
-          1,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
-        "num_stages": 5,
-        "num_stages_w": 3,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
       }
     },
     "N=1024|S=2048|dt=bf16": {
-      "label": "TS4 TI64 TJ64 ns5 nsw4 KO32 nt64 av21 ap12",
-      "tf_s": 91.1,
-      "speedup_vs_eager": 2.54,
-      "pseudo_seqlen": 1448.2,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 104.6,
+      "speedup_vs_eager": 2.702,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 4,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
-          1,
+          4,
           2,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
-        "num_stages": 5,
-        "num_stages_w": 4,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
       }
     },
     "N=2048|S=512|dt=bf16": {
-      "label": "TS4 TI64 TJ64 ns5 nsw3 KO32 nt64 av21 ap21",
-      "tf_s": 97.9,
-      "speedup_vs_eager": 1.73,
-      "pseudo_seqlen": 1024.0,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 107.3,
+      "speedup_vs_eager": 1.887,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 4,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
+          4,
           2,
-          1,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
-        "num_stages": 5,
-        "num_stages_w": 3,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
       }
     },
     "N=2048|S=2048|dt=bf16": {
-      "label": "TS4 TI64 TJ64 ns5 nsw4 KO32 nt64 av21 ap21",
-      "tf_s": 98.8,
-      "speedup_vs_eager": 1.751,
-      "pseudo_seqlen": 2048.0,
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 109.2,
+      "speedup_vs_eager": 1.936,
       "params": {
         "ab_dtype": "bf16",
         "D": 8,
         "H": 8,
-        "KO_TILE": 32,
+        "KO_TILE": 64,
         "TILE_I": 64,
-        "TILE_J": 64,
-        "TILE_S": 4,
+        "TILE_J": 32,
+        "TILE_S": 8,
         "atom_p": [
+          4,
           2,
-          1,
           1
         ],
         "atom_v": [
-          2,
           1,
+          2,
           1
         ],
         "c_m": 128,
-        "num_stages": 5,
-        "num_stages_w": 4,
-        "num_threads": 64,
-        "swizzle": true
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=3072|S=1024|dt=bf16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 106.0,
+      "speedup_vs_eager": 1.58,
+      "params": {
+        "ab_dtype": "bf16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=4096|S=512|dt=bf16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 100.2,
+      "speedup_vs_eager": 1.327,
+      "params": {
+        "ab_dtype": "bf16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=256|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 66.8,
+      "speedup_vs_eager": 2.381,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=512|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 93.9,
+      "speedup_vs_eager": 2.982,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=768|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=1024|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 103.0,
+      "speedup_vs_eager": 2.464,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=1024|S=2048|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 99.4,
+      "speedup_vs_eager": 2.424,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=2048|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 101.2,
+      "speedup_vs_eager": 1.629,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=2048|S=2048|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi16",
+      "tf_s": 103.0,
+      "speedup_vs_eager": 1.675,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 16
+      }
+    },
+    "N=3072|S=1024|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 99.8,
+      "speedup_vs_eager": 1.321,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
+      }
+    },
+    "N=4096|S=512|dt=fp16": {
+      "label": "sm120 d8 TI64 TS8 TJ32 ns3 nt256 av12 ap42 gi8",
+      "tf_s": 93.6,
+      "speedup_vs_eager": 1.031,
+      "params": {
+        "ab_dtype": "fp16",
+        "D": 8,
+        "H": 8,
+        "KO_TILE": 64,
+        "TILE_I": 64,
+        "TILE_J": 32,
+        "TILE_S": 8,
+        "atom_p": [
+          4,
+          2,
+          1
+        ],
+        "atom_v": [
+          1,
+          2,
+          1
+        ],
+        "c_m": 128,
+        "num_stages": 3,
+        "num_stages_w": 2,
+        "num_threads": 256,
+        "swizzle": true,
+        "group_i": 8
       }
     }
   }

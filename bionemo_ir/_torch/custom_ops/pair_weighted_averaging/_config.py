@@ -162,6 +162,7 @@ class PWAConfigParams:
     num_stages_w: int = 2
     swizzle: bool = True
     cluster: tuple[int, int] = (1, 1)
+    group_i: int = 8
 
     @classmethod
     def from_dict(cls, params: Mapping[str, object]) -> PWAConfigParams:
@@ -202,6 +203,7 @@ class PWAConfigParams:
             self.num_stages_w,
             self.swizzle,
             self.cluster,
+            self.group_i,
         )
 
     def config_key(self) -> tuple[object, ...]:

@@ -377,6 +377,8 @@ class DiffusionModule(nn.Module):
                 - token_trans_bias: (B, N, token_transformer_heads), or instead
                   prepared_token_trans_bias: its per-layer layout from the token
                   transformer's prepare_pair_biases
+                - prepared_token_conditioning_weights: optional packed token AdaLN
+                  and gate weights from the token transformer's conditioning_weights
                 - atom_dec_bias: (B, N, atom_decoder_heads)
                 - prepared_atom_enc_bias / prepared_atom_dec_bias: optional
                   per-layer layouts from the atom encoder's and decoder's
@@ -438,6 +440,9 @@ class DiffusionModule(nn.Module):
             token_kwargs = {"z": diffusion_conditioning_kwargs["token_trans_bias"].unsqueeze(1)}
         else:
             token_kwargs = {"z": None, "prepared_pair_biases": prepared_token_bias}
+        prepared_token_cond_weights = diffusion_conditioning_kwargs.get("prepared_token_conditioning_weights")
+        if prepared_token_cond_weights is not None:
+            token_kwargs["prepared_conditioning_weights"] = prepared_token_cond_weights
         a = a + self.s_to_a_linear(s.to(self.dtype))
 
         # Token transformer doesn't need query to keys, it's self-attention on token level.
@@ -1234,7 +1239,9 @@ class BoltzDiffusionSampler(nn.Module):
         batch, device = noised_atom_coords.shape[0], noised_atom_coords.device
 
         if isinstance(sigma, float):
-            sigma = torch.full((batch, multiplicity), sigma, device=device)
+            # One noise scalar serves every diffusion sample; keep multiplicity=1 so
+            # single conditioning and token conditioning project once and broadcast.
+            sigma = torch.full((batch, 1), sigma, device=device)
 
         padded_sigma = rearrange(sigma, "b m -> b m 1 1")
         r_noisy = self.c_in(padded_sigma) * noised_atom_coords
@@ -1431,6 +1438,9 @@ class BoltzDiffusionSampler(nn.Module):
             network_condition_kwargs = dict(network_condition_kwargs)
             token_bias = network_condition_kwargs.pop("token_trans_bias").unsqueeze(1)
             network_condition_kwargs["prepared_token_trans_bias"] = token_transformer.prepare_pair_biases(token_bias)
+            token_cond_weights = token_transformer.conditioning_weights()
+            if token_cond_weights is not None:
+                network_condition_kwargs["prepared_token_conditioning_weights"] = token_cond_weights
         # The atom biases and the atom mask are step-invariant too: lay the
         # biases out once and add their key mask once.
         atom_encoder = getattr(self.diffusion_module, "atom_attention_encoder", None)

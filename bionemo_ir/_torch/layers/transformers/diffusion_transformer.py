@@ -317,150 +317,6 @@ class _WindowAttentionLayers:
             layer.pair_bias_attn.disable_window_attention()
 
 
-class BoltzDiffusionTransformer(_WindowAttentionLayers, nn.Module):
-    def __init__(self, config: BaseConfig):
-        """
-        Args:
-            config: bionemo_ir.configs.modules.DiffusionTransformerConfig
-                The configuration of the token transformer module.
-        """
-        super().__init__()
-        self.config = config
-        self.layers = nn.ModuleList()
-        self.version = config.version
-        self.num_blocks = config.num_blocks
-        self.pairwise_attention_backend = config.pairwise_attention_backend
-        self.mask_inf = config.mask_inf
-        for i in range(config.num_blocks):
-            self.layers.append(
-                DiffusionTransformerLayer(
-                    layer_idx=i,
-                    num_heads=config.num_heads,
-                    dim=config.dim,
-                    dim_single_cond=config.dim_single_cond,
-                    dim_pairwise=config.dim_pairwise,
-                    post_layer_norm=config.post_layer_norm,
-                    bias_proj=False,
-                    dtype=config.torch_dtype,
-                    eps=config.norm_epsilon,
-                    inf=config.mask_inf,
-                    attention_initial_norm=config.attention_initial_norm,
-                    skip_create_weights=config.skip_create_weights,
-                    attn_output_gate=getattr(config, "attn_output_gate", True),
-                    transition_expansion_factor=getattr(config, "transition_expansion_factor", 2),
-                    attn_backend=config.pairwise_attention_backend,
-                )
-            )
-
-    def load_weights(self, weights: dict):
-        loaded_weight = recursive_calling_load_weights(self, weights)
-        # Every entry of ``weights`` must have been consumed.
-        not_loaded_weights = set(weights.keys()) - loaded_weight
-        if not_loaded_weights:
-            raise ValueError(f"The following weights are not loaded: {not_loaded_weights}")
-
-    def _pad_bias(self, z: torch.Tensor) -> torch.Tensor:
-        """Pad Sk and lay out z for efficient per-layer slicing by CuTeDSL.
-
-        For CuTeDSL the kernel requires Sk to be aligned to 128 bits
-        (multiple of 8 for bf16/fp16).  We also move the layer dim L to the
-        front so that ``z[i]`` returns a contiguous ``[*, H, Sq, Sk_padded]``
-        slice — avoiding a ``contiguous()`` copy inside each layer's forward.
-
-        Input ``z`` has shape ``[*, H, Sq, Sk, L]`` after moveaxis.
-        CuTeDSL returns ``[L, *, H, Sq, Sk_padded]`` (contiguous).
-        Other backends return ``[*, H, Sq, Sk, L]`` (contiguous, no pad).
-        """
-        if self.pairwise_attention_backend != "CuTeDSL":
-            return z.contiguous()
-        Sk = z.shape[-2]
-        align = 8
-        Sk_padded = ((Sk + align - 1) // align) * align
-        if Sk_padded != Sk:
-            z = F.pad(z, (0, 0, 0, Sk_padded - Sk))
-        # Move L (layer index, last dim) to front: [*, H, Sq, Sk_padded, L] → [L, *, H, Sq, Sk_padded]
-        return z.movedim(-1, 0).contiguous()
-
-    def prepare_pair_biases(
-        self,
-        z: torch.Tensor,
-        mask: torch.Tensor | None = None,
-        attn_metadata: AttentionMetadata | None = None,
-    ) -> list[torch.Tensor]:
-        """Lay out a step-invariant ``[*, N, N, L*heads]`` bias once, as :meth:`forward` does per call.
-
-        Args:
-            z: The step-invariant bias.
-            mask: The sequence-local mask :meth:`forward` would receive. Each bias
-                then carries its key mask, and :meth:`forward` takes them with
-                ``mask=None``.
-            attn_metadata: Sequence-local metadata, required with ``mask``.
-
-        Returns:
-            One bias per layer: a contiguous ``[*, heads, N, N_padded]`` for
-            CuTeDSL, otherwise a ``[*, heads, N, N]`` view.
-        """
-        L = self.num_blocks
-        N, M, D = z.shape[-3:]
-        z = z.view(*z.shape[:-3], N, M, L, D // L)  # [*, N, N, L, heads]
-        z = self._pad_bias(torch.moveaxis(z, -1, -4))  # [*, heads, N, N, L]
-        # CuTeDSL: z is [L, *, H, Sq, Sk_padded] -> z[i] is contiguous
-        # Others:  z is [*, H, Sq, Sk, L]        -> z[..., i]
-        biases = list(z.unbind(0)) if self.pairwise_attention_backend == "CuTeDSL" else list(z.unbind(-1))
-        return _add_key_masks(self.layers, biases, mask, attn_metadata)
-
-    def prepare_transition_conds(self, s: torch.Tensor) -> list[torch.Tensor | None] | None:
-        """Each layer's fused transition table of a step-invariant ``s``
-        (:meth:`ConditionedTransitionBlock.fused_condition`), for :meth:`forward`; ``None`` where no layer has the
-        fused kernel, or ``s`` holds more than one batch item, which the table's row broadcast cannot follow."""
-        if s.shape[0] != 1:
-            return None
-        conds = [layer.transition.fused_condition(s) for layer in self.layers]
-        return conds if any(cond is not None for cond in conds) else None
-
-    def forward(
-        self,
-        a: torch.Tensor = None,
-        s: torch.Tensor = None,
-        z: torch.Tensor | None = None,
-        mask: torch.Tensor | None = None,
-        attn_metadata: AttentionMetadata | None = None,
-        precomputed_single_masks: PrecomputedSingleMasks | None = None,
-        buffers: PreallocatedBuffers | None = None,
-        prepared_pair_biases: list[torch.Tensor] | None = None,
-        prepared_transition_conds: list[torch.Tensor | None] | None = None,
-        **kwargs,
-    ) -> torch.Tensor:
-        """Apply every layer; ``prepared_pair_biases`` from :meth:`prepare_pair_biases` replaces ``z``, and
-        ``prepared_transition_conds`` from :meth:`prepare_transition_conds` runs each transition as one kernel."""
-        biases = prepared_pair_biases if prepared_pair_biases is not None else self.prepare_pair_biases(z)
-        if len(biases) != len(self.layers):
-            raise ValueError("Prepared pair bias count must match transformer depth")
-
-        if precomputed_single_masks is None and mask is not None:
-            query_to_keys = attn_metadata.query_to_keys if attn_metadata else None
-            precomputed_single_masks = precompute_single_masks(
-                self.pairwise_attention_backend, mask, inf=self.mask_inf, query_to_keys=query_to_keys
-            )
-
-        if buffers is None and self.pairwise_attention_backend == "CuTeDSL":
-            buffers = {}
-
-        conds = prepared_transition_conds or [None] * len(self.layers)
-        for layer, bias, cond in zip(self.layers, biases, conds, strict=True):
-            a = layer(
-                a,
-                s,
-                bias,
-                mask,
-                attn_metadata,
-                precomputed_single_masks=precomputed_single_masks,
-                buffers=buffers,
-                transition_cond=cond,
-            )
-        return a
-
-
 class TokenLayerConditioning(NamedTuple):
     """One token layer's AdaLN halves and output-gate logits, projected for all layers at once."""
 
@@ -581,6 +437,165 @@ class _TokenConditioningLayers:
                 )
             )
         return conditioning
+
+
+class BoltzDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLayers, nn.Module):
+    def __init__(self, config: BaseConfig):
+        """
+        Args:
+            config: bionemo_ir.configs.modules.DiffusionTransformerConfig
+                The configuration of the token transformer module.
+        """
+        super().__init__()
+        self.config = config
+        self.layers = nn.ModuleList()
+        self.version = config.version
+        self.num_blocks = config.num_blocks
+        self.pairwise_attention_backend = config.pairwise_attention_backend
+        self.mask_inf = config.mask_inf
+        for i in range(config.num_blocks):
+            self.layers.append(
+                DiffusionTransformerLayer(
+                    layer_idx=i,
+                    num_heads=config.num_heads,
+                    dim=config.dim,
+                    dim_single_cond=config.dim_single_cond,
+                    dim_pairwise=config.dim_pairwise,
+                    post_layer_norm=config.post_layer_norm,
+                    bias_proj=False,
+                    dtype=config.torch_dtype,
+                    eps=config.norm_epsilon,
+                    inf=config.mask_inf,
+                    attention_initial_norm=config.attention_initial_norm,
+                    skip_create_weights=config.skip_create_weights,
+                    attn_output_gate=getattr(config, "attn_output_gate", True),
+                    transition_expansion_factor=getattr(config, "transition_expansion_factor", 2),
+                    attn_backend=config.pairwise_attention_backend,
+                )
+            )
+
+    def load_weights(self, weights: dict):
+        loaded_weight = recursive_calling_load_weights(self, weights)
+        # Every entry of ``weights`` must have been consumed.
+        not_loaded_weights = set(weights.keys()) - loaded_weight
+        if not_loaded_weights:
+            raise ValueError(f"The following weights are not loaded: {not_loaded_weights}")
+
+    def _pad_bias(self, z: torch.Tensor) -> torch.Tensor:
+        """Pad Sk and lay out z for efficient per-layer slicing by CuTeDSL.
+
+        For CuTeDSL the kernel requires Sk to be aligned to 128 bits
+        (multiple of 8 for bf16/fp16).  We also move the layer dim L to the
+        front so that ``z[i]`` returns a contiguous ``[*, H, Sq, Sk_padded]``
+        slice — avoiding a ``contiguous()`` copy inside each layer's forward.
+
+        Input ``z`` has shape ``[*, H, Sq, Sk, L]`` after moveaxis.
+        CuTeDSL returns ``[L, *, H, Sq, Sk_padded]`` (contiguous).
+        Other backends return ``[*, H, Sq, Sk, L]`` (contiguous, no pad).
+        """
+        if self.pairwise_attention_backend != "CuTeDSL":
+            return z.contiguous()
+        Sk = z.shape[-2]
+        align = 8
+        Sk_padded = ((Sk + align - 1) // align) * align
+        if Sk_padded != Sk:
+            z = F.pad(z, (0, 0, 0, Sk_padded - Sk))
+        # Move L (layer index, last dim) to front: [*, H, Sq, Sk_padded, L] → [L, *, H, Sq, Sk_padded]
+        return z.movedim(-1, 0).contiguous()
+
+    def prepare_pair_biases(
+        self,
+        z: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        attn_metadata: AttentionMetadata | None = None,
+    ) -> list[torch.Tensor]:
+        """Lay out a step-invariant ``[*, N, N, L*heads]`` bias once, as :meth:`forward` does per call.
+
+        Args:
+            z: The step-invariant bias.
+            mask: The sequence-local mask :meth:`forward` would receive. Each bias
+                then carries its key mask, and :meth:`forward` takes them with
+                ``mask=None``.
+            attn_metadata: Sequence-local metadata, required with ``mask``.
+
+        Returns:
+            One bias per layer: a contiguous ``[*, heads, N, N_padded]`` for
+            CuTeDSL, otherwise a ``[*, heads, N, N]`` view.
+        """
+        L = self.num_blocks
+        N, M, D = z.shape[-3:]
+        z = z.view(*z.shape[:-3], N, M, L, D // L)  # [*, N, N, L, heads]
+        z = self._pad_bias(torch.moveaxis(z, -1, -4))  # [*, heads, N, N, L]
+        # CuTeDSL: z is [L, *, H, Sq, Sk_padded] -> z[i] is contiguous
+        # Others:  z is [*, H, Sq, Sk, L]        -> z[..., i]
+        biases = list(z.unbind(0)) if self.pairwise_attention_backend == "CuTeDSL" else list(z.unbind(-1))
+        return _add_key_masks(self.layers, biases, mask, attn_metadata)
+
+    def prepare_transition_conds(self, s: torch.Tensor) -> list[torch.Tensor | None] | None:
+        """Each layer's fused transition table of a step-invariant ``s``
+        (:meth:`ConditionedTransitionBlock.fused_condition`), for :meth:`forward`; ``None`` where no layer has the
+        fused kernel, or ``s`` holds more than one batch item, which the table's row broadcast cannot follow."""
+        if s.shape[0] != 1:
+            return None
+        conds = [layer.transition.fused_condition(s) for layer in self.layers]
+        return conds if any(cond is not None for cond in conds) else None
+
+    def forward(
+        self,
+        a: torch.Tensor = None,
+        s: torch.Tensor = None,
+        z: torch.Tensor | None = None,
+        mask: torch.Tensor | None = None,
+        attn_metadata: AttentionMetadata | None = None,
+        precomputed_single_masks: PrecomputedSingleMasks | None = None,
+        buffers: PreallocatedBuffers | None = None,
+        prepared_pair_biases: list[torch.Tensor] | None = None,
+        prepared_transition_conds: list[torch.Tensor | None] | None = None,
+        prepared_conditioning_weights: tuple[torch.Tensor, ...] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        """Apply every layer.
+
+        ``prepared_pair_biases`` from :meth:`prepare_pair_biases` replaces ``z``,
+        ``prepared_transition_conds`` from :meth:`prepare_transition_conds` runs each
+        transition as one kernel, and ``prepared_conditioning_weights`` from
+        :meth:`conditioning_weights` batches token-path AdaLN and gate projections.
+        """
+        biases = prepared_pair_biases if prepared_pair_biases is not None else self.prepare_pair_biases(z)
+        if len(biases) != len(self.layers):
+            raise ValueError("Prepared pair bias count must match transformer depth")
+
+        if precomputed_single_masks is None and mask is not None:
+            query_to_keys = attn_metadata.query_to_keys if attn_metadata else None
+            precomputed_single_masks = precompute_single_masks(
+                self.pairwise_attention_backend, mask, inf=self.mask_inf, query_to_keys=query_to_keys
+            )
+
+        if buffers is None and self.pairwise_attention_backend == "CuTeDSL":
+            buffers = {}
+
+        local = attn_metadata is not None and attn_metadata.query_to_keys is not None
+        token_conditioning = None
+        if not local and prepared_transition_conds is None and s is not None:
+            token_conditioning = self.prepare_token_conditioning(s, prepared_conditioning_weights)
+        if token_conditioning is not None:
+            for layer, bias, conditioning in zip(self.layers, biases, token_conditioning, strict=True):
+                a = _conditioned_token_layer(layer, a, s, bias, mask, buffers, conditioning, precomputed_single_masks)
+            return a
+
+        conds = prepared_transition_conds or [None] * len(self.layers)
+        for layer, bias, cond in zip(self.layers, biases, conds, strict=True):
+            a = layer(
+                a,
+                s,
+                bias,
+                mask,
+                attn_metadata,
+                precomputed_single_masks=precomputed_single_masks,
+                buffers=buffers,
+                transition_cond=cond,
+            )
+        return a
 
 
 class OpenFold3DiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLayers, nn.Module):

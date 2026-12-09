@@ -1,24 +1,84 @@
 {
-  "executables": {},
+  "executables": {
+    "e05714959544f0a893ee1fe4b23309a5af9c31c5bc3d0d3c909205f22bb059c7": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 82944,
+      "image_sha256": "28bb13019edbcade50fd6bfcd389701d9a841b88cbecd6609ac1ed6aa1614d31",
+      "image_size": 33856,
+      "kernel_sm": 120,
+      "kernel_symbol": "966eb1b00f698ab0b3443bbd914d3221ce2fb8095879ac49f51a0f7b6a88943b",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage1_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "e6d654708e8d5d0db5957754c95cde571bc5305a6c4e0a8ea491e215d3b310ec": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 82944,
+      "image_sha256": "1df34e81b7a7fdf004d4cbf1d1638f84c1eb153746c5d63602b6b87fd911a28b",
+      "image_size": 39400,
+      "kernel_sm": 120,
+      "kernel_symbol": "5a7fe0d0f19786711fed72af504e972f1f2df79a2ac15c1c5edf02b5dd0b20a8",
+      "launch_abi": "conditioned_transition_mlp_sm120_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "e8d07c2d57fd46b4efdc679e31c25170a7baa8b1b0781a8694db8be78755d847": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "d435223f06ddd7b32c499dd14840b0a800bf52c2f426f19ab980b240b142d6f4",
+      "image_size": 202112,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_103a",
+      "target_sm": 103
+    },
+    "ea7c6dc3b35f62019e804e59639ce3510ad5f3e8fa825f908d1ff878f4fecdbe": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "c5e676588bacdb57d13ea12ec840beacc6be4af3196d77051ef45af60736e492",
+      "image_size": 211328,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_103a",
+      "target_sm": 103
+    },
+    "ea8fdc8b4ecb392c71e37be18288bf778d758ee3e95b0429b1913852ed974c60": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 82944,
+      "image_sha256": "ab4cbf07a62ddd341b40f1c6233fba83e993c935263dc830c64d7760a958a290",
+      "image_size": 32680,
+      "kernel_sm": 120,
+      "kernel_symbol": "832a3b77cd052bdb2dc93aa37fff26194f8c85a54fe97b41df8b851ea059ee11",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage2_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    }
+  },
   "kernel_symbols": {},
   "sm90_launches": {},
   "variants": [
     {
-      "executable": "114063e2fa410235a936c2dd65c16db820df66774104757702ad5cb9b645933f",
+      "executable": "2c918bdc1fb32736e749b1ff913f60cf6409a7e8674b43ecf00c52544faab99c",
       "runtime_metadata": {
+        "blocks_per_sm": 2,
         "cond_stage": false,
         "hidden": 256,
+        "is_persistent": true,
         "is_three_way": false,
-        "num_threads": 512,
+        "num_threads": 256,
         "samples": 0,
         "sm100_launch": {
           "block_dims": [
-            512,
+            256,
             1,
             1
           ],
           "cluster_dims": [
-            2,
+            1,
             1,
             1
           ],
@@ -27,7 +87,7 @@
             "output": {
               "box_dims": [
                 64,
-                128
+                64
               ],
               "data_type": "bfloat16",
               "element_strides": [
@@ -47,27 +107,21 @@
             "w1": {
               "box_dims": [
                 64,
-                64,
-                1,
-                1
+                64
               ],
               "data_type": "bfloat16",
               "element_strides": [
                 1,
-                1,
-                1,
                 1
               ],
               "global_dim_order": [
-                3,
-                0,
                 1,
-                2
+                0
               ],
               "interleave": "none",
               "l2_promotion": "128b",
               "oob_fill": "none",
-              "rank": 4,
+              "rank": 2,
               "swizzle": "128b"
             },
             "w2": {
@@ -93,7 +147,7 @@
             "x": {
               "box_dims": [
                 64,
-                128
+                64
               ],
               "data_type": "bfloat16",
               "element_strides": [
@@ -112,17 +166,23 @@
             }
           }
         },
+        "stage": 0,
         "tile_atoms": 0,
-        "tile_m": 256,
+        "tile_k": 0,
+        "tile_m": 64,
+        "tile_n": 0,
+        "variant": 2,
         "width": 128
       },
-      "variant_id": "977b5967c70882179cfa"
+      "variant_id": "e0a6f34e446a5bda36b0"
     },
     {
-      "executable": "481b5279dc60df8cbcbc8409cae8b8af2461dc73f66ea16fe4f81f2d59bc05f3",
+      "executable": "4f8cec235486341a52329266336afa4d611b6c7839c4d4c402fe1260fae4e500",
       "runtime_metadata": {
-        "cond_stage": true,
+        "blocks_per_sm": 1,
+        "cond_stage": false,
         "hidden": 256,
+        "is_persistent": false,
         "is_three_way": false,
         "num_threads": 512,
         "samples": 5,
@@ -233,20 +293,26 @@
             }
           }
         },
+        "stage": 0,
         "tile_atoms": 48,
+        "tile_k": 0,
         "tile_m": 256,
+        "tile_n": 0,
+        "variant": 0,
         "width": 128
       },
-      "variant_id": "9aec10f350b32ebad693"
+      "variant_id": "e616857242b00617b04c"
     },
     {
-      "executable": "e8d07c2d57fd46b4efdc679e31c25170a7baa8b1b0781a8694db8be78755d847",
+      "executable": "3b6023fb8f588350c8e81840b1d8b262ebd43e23b354289bccf6383af4cf2c2b",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "cond_stage": false,
         "hidden": 256,
+        "is_persistent": false,
         "is_three_way": true,
         "num_threads": 512,
-        "samples": 0,
+        "samples": 5,
         "sm100_launch": {
           "block_dims": [
             512,
@@ -263,21 +329,24 @@
             "output": {
               "box_dims": [
                 64,
-                128
+                24,
+                1
               ],
               "data_type": "bfloat16",
               "element_strides": [
+                1,
                 1,
                 1
               ],
               "global_dim_order": [
                 1,
-                0
+                0,
+                2
               ],
               "interleave": "none",
               "l2_promotion": "128b",
               "oob_fill": "none",
-              "rank": 2,
+              "rank": 3,
               "swizzle": "128b"
             },
             "w1": {
@@ -329,30 +398,37 @@
             "x": {
               "box_dims": [
                 64,
-                128
+                24,
+                1
               ],
               "data_type": "bfloat16",
               "element_strides": [
+                1,
                 1,
                 1
               ],
               "global_dim_order": [
                 1,
-                0
+                0,
+                2
               ],
               "interleave": "none",
               "l2_promotion": "128b",
               "oob_fill": "none",
-              "rank": 2,
+              "rank": 3,
               "swizzle": "128b"
             }
           }
         },
-        "tile_atoms": 0,
+        "stage": 0,
+        "tile_atoms": 48,
+        "tile_k": 0,
         "tile_m": 256,
+        "tile_n": 0,
+        "variant": 0,
         "width": 128
       },
-      "variant_id": "9f44f165d4ded52933fe"
+      "variant_id": "edd9842226d0be26237e"
     }
   ]
 }

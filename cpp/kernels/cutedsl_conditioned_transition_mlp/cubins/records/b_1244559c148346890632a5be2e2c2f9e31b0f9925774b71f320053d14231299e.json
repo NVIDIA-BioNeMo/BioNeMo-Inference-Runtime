@@ -1,0 +1,66 @@
+{
+  "executables": {
+    "b24433fdf27c4570bab4edec1979a0647035bc4e5a8093ce738f329dd6556dee": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 41984,
+      "image_sha256": "6b8b0135d12e0caab59c4f3bd9d1418a49779932bd8f05f404e87c4eb29b548d",
+      "image_size": 28552,
+      "kernel_sm": 120,
+      "kernel_symbol": "19fc92a967424d3a8b64c84534042106d4663c44a30ccfe791466cc61ace8971",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage1_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "bbe69bc711437e38c64efa2c4218cb15d700ac3722d53bbb999dbe99e872ca6e": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 0,
+      "image_sha256": "a0e0f7741636889749935e6fb849c42f7fa7eb92be473ac142979ea0dca7d831",
+      "image_size": 19928,
+      "kernel_sm": 120,
+      "kernel_symbol": "bafcdd07a767fec4c6ffa68702c2fec17e9f20b9860ce0bd5c17776c952fa81d",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage0_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "bcb623ea79d4bebd8560df0b468fe40247b211240ba5b4c5fef0529484c39940": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 222208,
+      "image_sha256": "fd0bc2781dadae29fb47c81d899338b34078f17b2710407fcfb612c1e55379da",
+      "image_size": 202104,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_107a",
+      "target_sm": 107
+    },
+    "bcbb50ff02743a219b3ab25fbac6cab6c6afb0965a47d8b46c341212090c974a": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 74752,
+      "image_sha256": "4b45c19670c4f2761082fe9a301212f8e64d12f53d1c60a5fd3702be817d7950",
+      "image_size": 30392,
+      "kernel_sm": 120,
+      "kernel_symbol": "6d448ce7b5fd8f4558b033ce70940c9a40a57ec86d39d3efd36aa55c5fc152cb",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage1_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "bf3bcb8a147978f421b96c835a0b166d5be821d15e34fecb75d6ae2872fa92da": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 0,
+      "image_sha256": "fc9c46de4f80ba7de1b54f08815a6a67dfdf658003f572bbc4fff127bfd8e695",
+      "image_size": 18384,
+      "kernel_sm": 120,
+      "kernel_symbol": "bafcdd07a767fec4c6ffa68702c2fec17e9f20b9860ce0bd5c17776c952fa81d",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage0_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    }
+  },
+  "kernel_symbols": {
+    "b5bebe2288bf7056a1bbfd40854bcec1fb88abe2c5af8f39a2646eb9fc643eb1": "k4148342e9ed695dbee10ff70e70a4c8deeee395c58290341e7c071ad672baf99____________________________________________________________________________________________________________________________",
+    "bafcdd07a767fec4c6ffa68702c2fec17e9f20b9860ce0bd5c17776c952fa81d": "kcfb7b5fa6be14350036af296392d422c26204b88a97615158c958cb4634ce6c5____________________________________________________________________________________________________________________________"
+  },
+  "sm90_launches": {},
+  "variants": []
+}

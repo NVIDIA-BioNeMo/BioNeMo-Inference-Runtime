@@ -1,0 +1,18 @@
+{
+  "executables": {
+    "0731e178d6af58c3d8fa67e3a9bd49e33b8de22e3a4f6c20b5cd3f5a24094a2a": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 50176,
+      "image_sha256": "ce02b0b288eb1b88057a0f4754d31950c20e373a324be161f2e3fe9e910ea62c",
+      "image_size": 30032,
+      "kernel_sm": 120,
+      "kernel_symbol": "6d448ce7b5fd8f4558b033ce70940c9a40a57ec86d39d3efd36aa55c5fc152cb",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage1_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    }
+  },
+  "kernel_symbols": {},
+  "sm90_launches": {},
+  "variants": []
+}

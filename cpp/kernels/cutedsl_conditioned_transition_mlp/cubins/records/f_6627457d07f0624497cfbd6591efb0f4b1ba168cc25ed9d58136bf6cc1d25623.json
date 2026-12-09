@@ -1,0 +1,377 @@
+{
+  "executables": {
+    "fb3fed739879b382e200cce8c873d9c301e5b475049c284785f711c569f97f0a": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "ec31de03fb0cd9fc4c350871bbfeaf1af80aec6af292531ce2b6a1d221ec12e5",
+      "image_size": 216000,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_103a",
+      "target_sm": 103
+    },
+    "fe2f95fdc36331d74cf77b111ac19104c68ecbc2a6bb564756fb7bb3e09e41f3": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "8a528d9cd646f3904042e06ea6c3b9e7c195e33f3f8b12c120db074069bbfd94",
+      "image_size": 225984,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_103a",
+      "target_sm": 103
+    }
+  },
+  "kernel_symbols": {},
+  "sm90_launches": {},
+  "variants": [
+    {
+      "executable": "ea8fdc8b4ecb392c71e37be18288bf778d758ee3e95b0429b1913852ed974c60",
+      "runtime_metadata": {
+        "blocks_per_sm": 1,
+        "cond_stage": false,
+        "hidden": 1536,
+        "is_persistent": true,
+        "is_three_way": false,
+        "num_threads": 256,
+        "samples": 0,
+        "sm100_launch": {
+          "block_dims": [
+            256,
+            1,
+            1
+          ],
+          "cluster_dims": [
+            1,
+            1,
+            1
+          ],
+          "cluster_scheduling_policy": "default",
+          "tma_descriptors": {
+            "output": {
+              "box_dims": [
+                64,
+                128
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "w2": {
+              "box_dims": [
+                64,
+                128
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "x": {
+              "box_dims": [
+                64,
+                128
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            }
+          }
+        },
+        "stage": 3,
+        "tile_atoms": 0,
+        "tile_k": 64,
+        "tile_m": 128,
+        "tile_n": 128,
+        "variant": 2,
+        "width": 768
+      },
+      "variant_id": "f81cf3973de00a8bd1dd"
+    },
+    {
+      "executable": "7b7fc8db6bc83d39ad9799d8e117c96f6b1d720a26430ddefba1a39e2e723d2b",
+      "runtime_metadata": {
+        "blocks_per_sm": 1,
+        "cond_stage": false,
+        "hidden": 256,
+        "is_persistent": false,
+        "is_three_way": false,
+        "num_threads": 512,
+        "samples": 0,
+        "sm100_launch": {
+          "block_dims": [
+            512,
+            1,
+            1
+          ],
+          "cluster_dims": [
+            2,
+            1,
+            1
+          ],
+          "cluster_scheduling_policy": "default",
+          "tma_descriptors": {
+            "output": {
+              "box_dims": [
+                64,
+                128
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "w1": {
+              "box_dims": [
+                64,
+                64,
+                1,
+                1
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1,
+                1,
+                1
+              ],
+              "global_dim_order": [
+                3,
+                0,
+                1,
+                2
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 4,
+              "swizzle": "128b"
+            },
+            "w2": {
+              "box_dims": [
+                64,
+                64
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "x": {
+              "box_dims": [
+                64,
+                128
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            }
+          }
+        },
+        "stage": 0,
+        "tile_atoms": 0,
+        "tile_k": 0,
+        "tile_m": 256,
+        "tile_n": 0,
+        "variant": 0,
+        "width": 128
+      },
+      "variant_id": "fa1f64427aeb76730592"
+    },
+    {
+      "executable": "bcbb50ff02743a219b3ab25fbac6cab6c6afb0965a47d8b46c341212090c974a",
+      "runtime_metadata": {
+        "blocks_per_sm": 1,
+        "cond_stage": false,
+        "hidden": 1536,
+        "is_persistent": true,
+        "is_three_way": true,
+        "num_threads": 256,
+        "samples": 0,
+        "sm100_launch": {
+          "block_dims": [
+            256,
+            1,
+            1
+          ],
+          "cluster_dims": [
+            1,
+            1,
+            1
+          ],
+          "cluster_scheduling_policy": "default",
+          "tma_descriptors": {
+            "output": {
+              "box_dims": [
+                64,
+                64
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "w1": {
+              "box_dims": [
+                64,
+                64
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            },
+            "x": {
+              "box_dims": [
+                64,
+                64
+              ],
+              "data_type": "bfloat16",
+              "element_strides": [
+                1,
+                1
+              ],
+              "global_dim_order": [
+                1,
+                0
+              ],
+              "interleave": "none",
+              "l2_promotion": "128b",
+              "oob_fill": "none",
+              "rank": 2,
+              "swizzle": "128b"
+            }
+          }
+        },
+        "stage": 2,
+        "tile_atoms": 0,
+        "tile_k": 64,
+        "tile_m": 64,
+        "tile_n": 64,
+        "variant": 0,
+        "width": 768
+      },
+      "variant_id": "fb58a55a73cb8e2b8dd4"
+    },
+    {
+      "executable": "4c291327702eedb2bdb73cd0a4314796d9447381d2c249065ae781059c541ac5",
+      "runtime_metadata": {
+        "blocks_per_sm": 3,
+        "cond_stage": false,
+        "hidden": 1536,
+        "is_persistent": false,
+        "is_three_way": false,
+        "num_threads": 256,
+        "samples": 0,
+        "sm100_launch": {
+          "block_dims": [
+            256,
+            1,
+            1
+          ],
+          "cluster_dims": [
+            1,
+            1,
+            1
+          ],
+          "cluster_scheduling_policy": "default",
+          "tma_descriptors": {}
+        },
+        "stage": 1,
+        "tile_atoms": 8,
+        "tile_k": 0,
+        "tile_m": 8,
+        "tile_n": 0,
+        "variant": 0,
+        "width": 768
+      },
+      "variant_id": "fe249a02c27d0078c882"
+    }
+  ]
+}

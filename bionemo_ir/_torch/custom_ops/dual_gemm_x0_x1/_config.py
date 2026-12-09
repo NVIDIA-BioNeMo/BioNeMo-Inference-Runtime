@@ -38,9 +38,9 @@ _CONFIGS_DIR = os.path.join(os.path.dirname(__file__), "configs")
 # N/K/SM are in the filename; keys are ``S=<anchor>[|b=<0|1>]``.
 _VARIANT_KEY_RE = re.compile(r"^S=(?P<s>\d+)(?:\|b=(?P<b>[01]))?$")
 
-# SM80/86/89 use Ampere split-K, SM90 Hopper ping-pong, and SM100/103/107 Blackwell 2-SM UMMA. SM107 (Vera Rubin)
+# SM80/86/89/120 use Ampere split-K, SM90 Hopper ping-pong, and SM100/103/107 Blackwell 2-SM UMMA. SM107 (Vera Rubin)
 # keeps SM103's tiles: a sweep on Rubin found none that is 2% faster without slowing another shape.
-_TUNED_SMS: tuple[int, ...] = (80, 86, 89, 90, 100, 103, 107)
+_TUNED_SMS: tuple[int, ...] = (80, 86, 89, 90, 100, 103, 107, 120)
 _FALLBACK_SM: int = 80
 
 
@@ -129,6 +129,7 @@ def _build_kernel_config(
     full_params["ab_dtype"] = dtype_str
     is_sm90 = kernel_abi == "sm90"
     is_sm100 = kernel_abi == "sm100"
+    is_sm120 = kernel_abi == "sm120"
     kernel_params = dict(full_params)
     if N is not None:
         kernel_params["n"] = int(N)
@@ -141,7 +142,7 @@ def _build_kernel_config(
     kernel_config = _kernel_config_dataclass(kernel_cls).from_dict(kernel_params)
 
     def factory():
-        if is_sm100:
+        if is_sm100 or is_sm120:
             # The mask is a nullable pointer, not a compile-time operand.
             return kernel_cls(config=kernel_config, has_bias=has_bias, has_residual=fused_residual)
         if is_sm90:
@@ -165,6 +166,11 @@ def _build_kernel_config(
         if is_sm90 or is_sm100:
             # Hopper and Blackwell derive their stage counts from shared-memory capacity.
             return True
+        if is_sm120:
+            vector_elements = 128 // ct_dtype.width
+            return (
+                (K % vector_elements == 0) and (K1 is None or K1 % vector_elements == 0) and (N % vector_elements == 0)
+            )
         if asymmetric:
             vector_elements = 128 // ct_dtype.width
             if K % vector_elements != 0 or N % vector_elements != 0:
@@ -188,7 +194,7 @@ def _build_kernel_config(
         )
 
     return DualGemmX0X1KernelConfig(
-        arch=kernel_abi if is_sm90 or is_sm100 else "sm80",
+        arch=kernel_abi if is_sm90 or is_sm100 or is_sm120 else "sm80",
         kernel_factory=factory,
         can_implement=can_implement,
         tile_params=full_params,
@@ -344,7 +350,7 @@ def supports_fused_residual(sm_version: int, K: int, N: int, K1: int | None = No
     """Whether this shape has a tuned mask-residual epilogue."""
     if sm_version not in _TUNED_SMS:
         return False
-    return config_kernel_abi(sm_version, K, N, K1) in ("sm80", "sm90", "sm100")
+    return config_kernel_abi(sm_version, K, N, K1) in ("sm80", "sm90", "sm100", "sm120")
 
 
 def get_kernel_config(
@@ -375,12 +381,14 @@ def get_kernel_config(
         raise ValueError(f"K={K} and K0={K0} must match")
     bundle = load_bundle(sm_version, K, N, K1)
     bucket, chosen_key, tile_params = _nearest_variant(bundle.configs, S, has_bias)
+    kernel_variant = tile_params.pop("kernel_variant", bundle.kernel_variant)
     implementation = load_source_module(__package__).source_implementation(
         bundle.kernel_abi,
         tile_params,
-        bundle.kernel_variant,
+        kernel_variant,
         fused_residual=fused_residual,
     )
+    effective_abi = "sm120" if (bundle.kernel_abi == "sm120" or kernel_variant == "sm120_tma") else bundle.kernel_abi
     kernel_cls = resolve_implementation(implementation)
     return _build_kernel_config(
         kernel_cls,
@@ -390,7 +398,7 @@ def get_kernel_config(
         chosen_key=chosen_key,
         bucket=bucket,
         sm_version=sm_version,
-        kernel_abi=bundle.kernel_abi,
+        kernel_abi=effective_abi,
         asymmetric=K1 is not None and K1 != K,
         has_mask=has_mask,
         fused_residual=fused_residual,

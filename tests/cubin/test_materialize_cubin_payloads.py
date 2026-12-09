@@ -189,6 +189,13 @@ _SM120_TMA = {
     "trimul_kf_k2": {"a": 3, "b": 3, "prod": 3},
     "trimul_kf_k3": {"prod": 3, "x": 3, "w_out": 2, "w_gate": 2, "output": 3},
 }
+_SM120_DUAL_GEMM_TMA = {
+    "dual_gemm_x_x": ("dual_gemm_x_x_sm120_mask_ptr_v1", {"x": 2, "w0": 2, "w1": 2, "output": 2}),
+    "dual_gemm_x0_x1": (
+        "dual_gemm_x0_x1_sm120_residual_mask_ptr_v1",
+        {"x0": 2, "x1": 2, "w0": 2, "w1": 2, "residual": 2, "output": 2},
+    ),
+}
 
 
 def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
@@ -411,6 +418,24 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
             concrete.update(tile_k=32, stages=4, warp_m=2, warp_n=2, epi_n=32, epi_stages=2)
     elif kernel_sm == 120 and family in ("pairwise_attention", "triangle_attention"):
         concrete["sm100_launch"] = _sm100_launch(family, dtype)
+    elif kernel_sm == 120 and family in _SM120_DUAL_GEMM_TMA:
+        _, tma_ranks = _SM120_DUAL_GEMM_TMA[family]
+        concrete.update(
+            blocks_per_sm=1,
+            epi_n=64,
+            epi_stages=1,
+            group_m=4,
+            persistent=False,
+            alias_sc=False,
+            sm100_launch={
+                "block_dims": [concrete["num_threads"], 1, 1],
+                "cluster_dims": [1, 1, 1],
+                "cluster_scheduling_policy": "default",
+                "tma_descriptors": {name: _tma_descriptor(dtype, r) for name, r in tma_ranks.items()},
+            },
+        )
+        if family == "dual_gemm_x0_x1":
+            concrete.update(tile_k=64, fused_residual=True)
     return common | concrete
 
 
@@ -458,6 +483,7 @@ def _write_case(
     indexed_image: bytes | None = None,
     kernel_sm: int = 80,
     target_sm: int | None = None,
+    dtype: str | None = None,
     launch_abi: str | None = None,
     archive_name: str | None = None,
     member_type: bytes = tarfile.REGTYPE,
@@ -472,7 +498,8 @@ def _write_case(
     if target_sm is None:
         target_sm = kernel_sm if kernel_sm in {90, 100, 120} else 80
     target_arch = f"sm_{target_sm}a" if target_sm in {90, 100, 103, 120} else "sm_80"
-    dtype = "fp32" if family == "adaln_layernorm_sigmoid" else "bf16" if family in _BF16_ONLY_FAMILIES else "fp16"
+    if dtype is None:
+        dtype = "fp32" if family == "adaln_layernorm_sigmoid" else "bf16" if family in _BF16_ONLY_FAMILIES else "fp16"
     identity_spec = {"family_case": family, "kernel_sm": kernel_sm}
     canonical = {
         "registry_version": 2,
@@ -837,6 +864,55 @@ def test_sm120_trimul_rejects_cluster_pair(tmp_path: Path, monkeypatch: pytest.M
     index = _write_case(tmp_path, family, kernel_sm=120)
     with pytest.raises(materializer.MaterializationError, match="single-CTA SM120"):
         materializer.verify_packs([(family, index)])
+
+
+@pytest.mark.parametrize("family", sorted(_SM120_DUAL_GEMM_TMA))
+@pytest.mark.parametrize("dtype", ["fp16", "bf16"])
+def test_sm120_dual_gemm_registry_uses_its_native_abi(tmp_path: Path, family: str, dtype: str) -> None:
+    abi, tma_ranks = _SM120_DUAL_GEMM_TMA[family]
+    index = _write_case(tmp_path / "source", family, dtype=dtype, kernel_sm=120, target_sm=120, launch_abi=abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+    expected_dtype = "CU_TENSOR_MAP_DATA_TYPE_BFLOAT16" if dtype == "bf16" else "CU_TENSOR_MAP_DATA_TYPE_FLOAT16"
+    assert f'"{abi}"' in source
+    assert source.count(expected_dtype) == len(tma_ranks)
+
+
+@pytest.mark.parametrize("family", sorted(_SM120_DUAL_GEMM_TMA))
+def test_sm120_dual_gemm_rejects_cluster_pair(tmp_path: Path, family: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_metadata = _metadata
+
+    def with_pair(fam: str, dtype: str, kernel_sm: int) -> dict:
+        metadata = make_metadata(fam, dtype, kernel_sm)
+        metadata["sm100_launch"]["cluster_dims"] = [2, 1, 1]
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_pair)
+    abi, _ = _SM120_DUAL_GEMM_TMA[family]
+    index = _write_case(tmp_path, family, kernel_sm=120, target_sm=120, launch_abi=abi)
+    with pytest.raises(materializer.MaterializationError, match="single-CTA SM120"):
+        materializer.verify_packs([(family, index)])
+
+
+@pytest.mark.parametrize("tile_k", [None, 0], ids=["missing", "zero"])
+def test_sm120_dual_gemm_x0_x1_rejects_non_positive_tile_k(
+    tmp_path: Path, tile_k: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_metadata = _metadata
+
+    def with_bad_tile_k(fam: str, dtype: str, kernel_sm: int) -> dict:
+        metadata = make_metadata(fam, dtype, kernel_sm)
+        if tile_k is None:
+            metadata.pop("tile_k", None)
+        else:
+            metadata["tile_k"] = tile_k
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_bad_tile_k)
+    abi, _ = _SM120_DUAL_GEMM_TMA["dual_gemm_x0_x1"]
+    index = _write_case(tmp_path, "dual_gemm_x0_x1", kernel_sm=120, target_sm=120, launch_abi=abi)
+    with pytest.raises(materializer.MaterializationError, match="tile_k"):
+        materializer.verify_packs([("dual_gemm_x0_x1", index)])
 
 
 def test_window_attention_sm90_registry_has_no_tma_metadata(tmp_path: Path) -> None:

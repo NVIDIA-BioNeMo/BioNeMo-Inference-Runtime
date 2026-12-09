@@ -76,14 +76,23 @@ class DualGemmX0X1CubinExecutable(CuTeDSLKernelLibraryExecutable):
         self._kernel_library = kernel_library
         self._launcher = launcher
         self._config = config
-        self._is_sm90 = int(config.spec.kernel_sm) == 90
-        # Blackwell images read the mask through a nullable pointer.
-        self._is_sm100 = int(config.spec.kernel_sm) == 100
+        kernel_sm = int(config.spec.kernel_sm)
+        self._is_sm90 = kernel_sm == 90
+        # Blackwell images (SM100 and SM120) read the mask through a nullable pointer.
+        self._is_sm100 = kernel_sm == 100
+        self._is_sm120 = kernel_sm == 120
+        self._uses_nullable_mask = self._is_sm100 or self._is_sm120
+        self._kernel_abi = f"sm{kernel_sm}" if kernel_sm in (90, 100, 120) else "sm80"
         self._fused_residual = bool(fused_residual)
+
+    @property
+    def kernel_abi(self) -> str:
+        """Return the resolved CUBIN kernel ABI (supports hybrid SM120 bundles)."""
+        return self._kernel_abi
 
     def __call__(self, *args: Any) -> None:
         actual_seqlen = None
-        if self._is_sm90 or self._is_sm100 or self._fused_residual:
+        if self._is_sm90 or self._uses_nullable_mask or self._fused_residual:
             expected = "(X0, X1, W0, W1, bias0, bias1, actual_seqlen, residual, out, I_dim)"
             if len(args) != 10:
                 raise CuTeDSLKernelVariantUnavailable(
@@ -92,7 +101,7 @@ class DualGemmX0X1CubinExecutable(CuTeDSLKernelLibraryExecutable):
             X0, X1, W0, W1, bias0, bias1, actual_seqlen, residual, out, i_dim = args
             operands_match = (
                 self._fused_residual == (residual is not None)
-                if self._is_sm100
+                if self._uses_nullable_mask
                 else self._fused_residual == (actual_seqlen is not None and residual is not None)
             )
             if not operands_match:
@@ -122,7 +131,7 @@ class DualGemmX0X1CubinExecutable(CuTeDSLKernelLibraryExecutable):
         if has_bias:
             params.bias0 = tensor_s1_d0(self._kernel_library, bias0)
             params.bias1 = tensor_s1_d0(self._kernel_library, bias1)
-        if self._is_sm100:
+        if self._uses_nullable_mask:
             if actual_seqlen is not None:
                 params.actual_seqlen = tensor_s1_d0(self._kernel_library, actual_seqlen)
             if self._fused_residual:

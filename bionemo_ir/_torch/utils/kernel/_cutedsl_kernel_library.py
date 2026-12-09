@@ -146,6 +146,10 @@ def populate_compiled_cache_from_library[ExecutableT](
 
 
 _TVM_FFI_DEVICES: dict[int, Any] = {}
+_tvm_ffi_device: Callable[[str, int], Any] | None = None
+_tvm_ffi_use_raw_stream: Callable[[Any, int], Any] | None = None
+_cuda_current_device = torch.cuda.current_device
+_cuda_get_raw_stream: Callable[[int], int] | None = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 
 
 def launch_compiled_kernel(executable: Any, *args: Any) -> Any:
@@ -154,17 +158,27 @@ def launch_compiled_kernel(executable: Any, *args: Any) -> Any:
         return executable(*args)
 
     # Keep TVM-FFI optional for source-free distributions. It is imported only
-    # when the cache entry came from the development-time compile path.
-    import tvm_ffi
+    # once when the cache entry came from the development-time compile path.
+    global _tvm_ffi_device, _tvm_ffi_use_raw_stream
+    use_raw_stream = _tvm_ffi_use_raw_stream
+    if use_raw_stream is None:
+        import tvm_ffi
+
+        _tvm_ffi_device = tvm_ffi.device
+        _tvm_ffi_use_raw_stream = use_raw_stream = tvm_ffi.use_raw_stream
 
     # ``tvm_ffi.use_torch_stream()`` rebuilds a torch Stream and parses its device
     # name on every call, most of a small launch's host time. The raw handle is
     # also the capture stream under CUDA-graph capture.
-    device_index = torch.cuda.current_device()
+    get_raw_stream = _cuda_get_raw_stream
+    if get_raw_stream is None:
+        raise RuntimeError("CUDA support in PyTorch is required to launch compiled CuTeDSL kernels")
+    device_index = _cuda_current_device()
     device = _TVM_FFI_DEVICES.get(device_index)
     if device is None:
-        device = _TVM_FFI_DEVICES.setdefault(device_index, tvm_ffi.device("cuda", device_index))
-    with tvm_ffi.use_raw_stream(device, torch._C._cuda_getCurrentRawStream(device_index)):
+        assert _tvm_ffi_device is not None
+        device = _TVM_FFI_DEVICES.setdefault(device_index, _tvm_ffi_device("cuda", device_index))
+    with use_raw_stream(device, get_raw_stream(device_index)):
         return executable(*args)
 
 

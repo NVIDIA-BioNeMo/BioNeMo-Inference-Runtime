@@ -132,7 +132,10 @@ def test_x_x_arbitrary_mask_graph_refreshes_values() -> None:
     assert torch.count_nonzero(output.movedim(0, -1)[~mask]) == 0
 
 
-@pytest.mark.parametrize(("selected_sm", "device_sm"), [(80, 90), (90, 90), (100, 100), (103, 103), (107, 107)])
+@pytest.mark.parametrize(
+    ("selected_sm", "device_sm"),
+    [(80, 90), (90, 90), (100, 100), (103, 103), (107, 107), (120, 120)],
+)
 def test_x_x_nullable_mask_reuses_one_source_kernel(
     monkeypatch: pytest.MonkeyPatch, selected_sm: int, device_sm: int
 ) -> None:
@@ -730,6 +733,61 @@ def test_x_x_disk_cache_key_separates_kernels_and_tiles() -> None:
     assert key != backend._disk_cache_key(variant, _fake_source(_ResidentKernel, cluster_n=2))
 
 
+def test_x_x_disk_cache_key_separates_persistent_num_sms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persistent SM120 source kernels bake ``num_sms`` into their host grid, so cache keys must separate SKUs."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    backend = DualGemmXxCuTe()
+    variant = dual_gemm_x_x_cutedsl._DualGemmXxVariant(torch.bfloat16, 128, 256, 512, True, False, False, "sigmoid")
+
+    k82 = SimpleNamespace(
+        kernel=SimpleNamespace(persistent=True, num_sms=82),
+        config=SimpleNamespace(tile_params={"persistent": True}),
+    )
+    k188 = SimpleNamespace(
+        kernel=SimpleNamespace(persistent=True, num_sms=188),
+        config=SimpleNamespace(tile_params={"persistent": True}),
+    )
+    assert backend._disk_cache_key(variant, k82) != backend._disk_cache_key(variant, k188)
+
+
+def test_x_x_realigns_misaligned_bias_and_actual_seqlen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Misaligned contiguous ``bias0``/``bias1``/``actual_seqlen`` slices must be realigned to 16 bytes."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    backend = DualGemmXxCuTe()
+    captured: dict[str, torch.Tensor] = {}
+
+    def fake_launch(_exe, *, x, w0, w1, bias0, bias1, actual_seqlen, output, i_dim, is_sm90):
+        del x, w0, w1, output, i_dim, is_sm90
+        captured["bias0"] = bias0
+        captured["bias1"] = bias1
+        captured["actual_seqlen"] = actual_seqlen
+
+    monkeypatch.setattr(DualGemmXxCuTe, "_compiled_cache", {})
+    monkeypatch.setattr(backend, "_can_use_fast_dispatch", lambda: False)
+    monkeypatch.setattr(backend, "_uses_resident_kernel", lambda *_args: False)
+    monkeypatch.setattr(backend, "_kernel_is_sm90", lambda *_args: False)
+    monkeypatch.setattr(backend, "_get_executable", lambda *_args: object())
+    monkeypatch.setattr(
+        dual_gemm_x_x_cutedsl,
+        "load_source_module",
+        lambda _pkg: SimpleNamespace(launch_dual_gemm_x_x_source=fake_launch),
+    )
+
+    x = torch.randn(2, 16, 128, dtype=torch.bfloat16)
+    w0 = torch.randn(128, 128, dtype=torch.bfloat16)
+    w1 = torch.randn(128, 128, dtype=torch.bfloat16)
+    b0_buf = torch.randn(129, dtype=torch.bfloat16)
+    b1_buf = torch.randn(129, dtype=torch.bfloat16)
+    seq_buf = torch.tensor([0, 16, 12], dtype=torch.int32)
+    b0_bad, b1_bad, seq_bad = b0_buf[1:], b1_buf[1:], seq_buf[1:]
+    assert b0_bad.data_ptr() % 16 != 0 and b1_bad.data_ptr() % 16 != 0 and seq_bad.data_ptr() % 16 != 0
+
+    backend(x, w0, w1, bias0=b0_bad, bias1=b1_bad, actual_seqlen=seq_bad)
+    assert captured["bias0"].data_ptr() % 16 == 0 and torch.equal(captured["bias0"], b0_bad)
+    assert captured["bias1"].data_ptr() % 16 == 0 and torch.equal(captured["bias1"], b1_bad)
+    assert captured["actual_seqlen"].data_ptr() % 16 == 0 and torch.equal(captured["actual_seqlen"], seq_bad)
+
+
 def test_x_x_retuned_tile_compiles_instead_of_loading_the_old_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
     """A config-only retune with unchanged sources must not load the kernel cached for the old tile."""
     backend = DualGemmXxCuTe()
@@ -825,16 +883,15 @@ def test_x_x_min_rows_rejects_a_non_count(tmp_path: Path, declared: int | bool |
         dual_gemm_x_x_config._declared_min_rows(str(path))
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 def test_x_x_token_swiglu_min_rows_ships_only_on_blackwell(sm: int) -> None:
-    """Only the SM100 family measured the dual GEMM losing to the unfused path on small token MLPs; SM107 keeps SM103's
-    threshold."""
+    """Only Blackwell datacenter targets measured the dual GEMM losing to the unfused path on small token MLPs."""
     min_rows = dual_gemm_x_x_config.get_min_rows(sm, 768, 1536)
     assert (min_rows > 0) == (sm in (100, 103, 107))
 
 
 def test_x_x_min_rows_is_zero_off_the_tuned_targets(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dual_gemm_x_x_ops, "get_sm_version", lambda: 120)
+    monkeypatch.setattr(dual_gemm_x_x_ops, "get_sm_version", lambda: 121)
     assert get_cute_dual_gemm_x_x_min_rows(K=768, N=1536) == 0
 
 
@@ -987,14 +1044,14 @@ def test_x0_x1_protenix_plain_shape_uses_only_shipped_abi():
     assert op is _invoke_cuequiv_dual_gemm_x0_x1
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 def test_x_x_z12_shape_dispatches_cute_on_tuned_sms(monkeypatch: pytest.MonkeyPatch, sm: int) -> None:
     monkeypatch.setattr(dual_gemm_x_x_ops, "get_sm_version", lambda: sm)
     op = get_dual_gemm_x_x_op(torch.bfloat16, N=512, K=512, gate="sigmoid")
     assert op.__name__ == "_invoke_cute_dual_gemm_x_x"
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 @pytest.mark.parametrize(
     ("N", "K0", "K1", "expected"),
     [
@@ -1017,7 +1074,7 @@ def test_x0_x1_plain_calls_fallback_on_residual_only_sms(
     assert get_dual_gemm_x0_x1_op(torch.bfloat16, N=N, K0=K0, K1=K1) is expected
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 @pytest.mark.parametrize(
     ("N", "K0", "K1"),
     [(256, 256, 196), (256, 256, 200), (384, 384, 196), (384, 384, 200)],
@@ -1033,7 +1090,7 @@ def test_x0_x1_removed_trimul_shapes_dispatch_vanilla(
     assert get_dual_gemm_x0_x1_op(torch.bfloat16, N=N, K0=K0, K1=K1) is _invoke_vanilla_dual_gemm_x0_x1
 
 
-@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107])
+@pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 107, 120])
 def test_x0_x1_residual_dispatches_cute_on_tuned_sms(monkeypatch: pytest.MonkeyPatch, sm: int) -> None:
     monkeypatch.setattr(dual_gemm_x0_x1_ops, "get_sm_version", lambda: sm)
     op = get_cute_dual_gemm_x0_x1_residual_op(torch.bfloat16, N=384, K0=384, K1=256)
@@ -1041,7 +1098,7 @@ def test_x0_x1_residual_dispatches_cute_on_tuned_sms(monkeypatch: pytest.MonkeyP
 
 
 def test_x0_x1_residual_rejects_unshipped_sm(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dual_gemm_x0_x1_ops, "get_sm_version", lambda: 120)
+    monkeypatch.setattr(dual_gemm_x0_x1_ops, "get_sm_version", lambda: 121)
     assert get_cute_dual_gemm_x0_x1_residual_op(torch.bfloat16, N=384, K0=384, K1=256) is None
 
 
@@ -1119,7 +1176,7 @@ def test_dual_gemm_library_probe_reads_the_launcher(monkeypatch: pytest.MonkeyPa
     ("sm", "N", "K0", "K1", "transpose_out"),
     [
         (90, 384, 384, 256, True),
-        (120, 256, 128, 64, False),
+        (121, 256, 128, 64, False),
     ],
     ids=["transposed-cute-shape", "cuequiv-fallback-shape"],
 )
@@ -1177,7 +1234,7 @@ def test_x0_x1_asymmetric_sm90_uses_hopper_kernel(K: int, K1: int, N: int):
 )
 def test_x0_x1_selector_rejects_unshipped_targets(monkeypatch, N: int, K: int, expected):
     """Off the tuned SMs the CuTe path is never selected, whatever the shape."""
-    monkeypatch.setattr(dual_gemm_x0_x1_ops, "get_sm_version", lambda: 120)
+    monkeypatch.setattr(dual_gemm_x0_x1_ops, "get_sm_version", lambda: 121)
     assert get_dual_gemm_x0_x1_op(torch.bfloat16, N=N, K=K) is expected
 
 
@@ -1190,7 +1247,7 @@ def test_x0_x1_selector_rejects_unshipped_targets(monkeypatch, N: int, K: int, e
 )
 def test_x_x_selector_rejects_unshipped_targets(monkeypatch, N: int, K: int, expected):
     """Off the tuned SMs the CuTe path is never selected, whatever the shape."""
-    monkeypatch.setattr(dual_gemm_x_x_ops, "get_sm_version", lambda: 120)
+    monkeypatch.setattr(dual_gemm_x_x_ops, "get_sm_version", lambda: 121)
     assert get_dual_gemm_x_x_op(torch.bfloat16, N=N, K=K) is expected
 
 
@@ -1390,3 +1447,20 @@ def test_x0_x1_dual_gemm_large_anchor():
     out = DualGemmX0X1CuTe()(X0, X1, W0, W1)
 
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_x_x_handles_misaligned_contiguous_slice():
+    """Contiguous offset views with non-16-byte-aligned base pointers must succeed on TMA."""
+    skip_if_no_cutedsl("dual_gemm_x_x")
+    torch.manual_seed(0)
+    M, K, N = 64, 128, 128
+    dtype = torch.bfloat16
+    buf = torch.randn(M * K + 1, dtype=dtype, device="cuda")
+    x = buf[1:].view(M, K)
+    w0 = torch.randn(N, K, dtype=dtype, device="cuda")
+    w1 = torch.randn(N, K, dtype=dtype, device="cuda")
+    assert x.is_contiguous() and x.data_ptr() % 16 != 0
+
+    out = DualGemmXxCuTe()(x, w0, w1)
+    ref = _ref_x_x_dual_gemm(x, w0, w1)
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)

@@ -350,7 +350,103 @@ inline std::size_t pack_sm100_kernel_params(
   return count;
 }
 
+/* CuTe's FastDivmodDivisor: quotient is (mulhi(a, multiplier) + a) >> shift_right_1 >> shift_right_2. */
+struct FastDivmod
+{
+  std::int32_t divisor;
+  std::uint32_t multiplier;
+  std::uint8_t shift_right_1;
+  std::uint8_t shift_right_2;
+};
+
+/* Native SM120 1-CTA TMA warp-MMA device ABI (dual_gemm_x0_x1_sm120_residual_mask_ptr_v1).
+ * Warp MMA and static shared-memory layouts erase during CuTeDSL 4.8 lowering.
+ * Every TMA operand lowers to a tagged non-executable atom plus coordinate
+ * extents ({M} for x0/x1, {N} for w0/w1 with static K0/K1, {M, N} for residual
+ * and output). Optional biases appear when has_bias is true; actual_seqlen
+ * carries a nullable pointer.
+ */
+struct SM120Params
+{
+  CUtensorMap x0_tma;
+  CoordTensorS1 x0_coord;
+  CUtensorMap x1_tma;
+  CoordTensorS1 x1_coord;
+  CUtensorMap w0_tma;
+  CoordTensorS1 w0_coord;
+  CUtensorMap w1_tma;
+  CoordTensorS1 w1_coord;
+  CUtensorMap residual_tma;
+  CoordTensorS2 residual_coord;
+  CUtensorMap output_tma;
+  CoordTensorS2 output_coord;
+  cute_tensor_s1_d0_t bias0;
+  cute_tensor_s1_d0_t bias1;
+  cute_tensor_s1_d0_t actual_seqlen;
+  std::int32_t M;
+  std::int32_t N;
+  std::int32_t k0_blocks;
+  std::int32_t k1_blocks;
+  std::int32_t tiles_m;
+  std::int32_t total_tiles;
+  FastDivmod fdm_n;
+  FastDivmod fdm_group_size;
+  FastDivmod fdm_tail_gm;
+  FastDivmod fdm_i_dim;
+};
+
+constexpr std::size_t sm120_parameter_count(bool has_bias, bool has_residual)
+{
+  return 21U + (has_residual ? 2U : 0U) + (has_bias ? 2U : 0U);
+}
+
+inline constexpr std::size_t kSM120MaxParameterCount = sm120_parameter_count(true, true);
+
+inline std::size_t pack_sm120_kernel_params(
+  SM120Params* params, bool has_bias, bool has_residual, void* kernel_params[kSM120MaxParameterCount])
+{
+  std::size_t count = 0;
+  kernel_params[count++] = &params->x0_tma;
+  kernel_params[count++] = &params->x0_coord;
+  kernel_params[count++] = &params->x1_tma;
+  kernel_params[count++] = &params->x1_coord;
+  kernel_params[count++] = &params->w0_tma;
+  kernel_params[count++] = &params->w0_coord;
+  kernel_params[count++] = &params->w1_tma;
+  kernel_params[count++] = &params->w1_coord;
+  if (has_residual)
+  {
+    kernel_params[count++] = &params->residual_tma;
+    kernel_params[count++] = &params->residual_coord;
+  }
+  kernel_params[count++] = &params->output_tma;
+  kernel_params[count++] = &params->output_coord;
+  if (has_bias)
+  {
+    kernel_params[count++] = &params->bias0;
+    kernel_params[count++] = &params->bias1;
+  }
+  kernel_params[count++] = &params->actual_seqlen;
+  kernel_params[count++] = &params->M;
+  kernel_params[count++] = &params->N;
+  kernel_params[count++] = &params->k0_blocks;
+  kernel_params[count++] = &params->k1_blocks;
+  kernel_params[count++] = &params->tiles_m;
+  kernel_params[count++] = &params->total_tiles;
+  kernel_params[count++] = &params->fdm_n;
+  kernel_params[count++] = &params->fdm_group_size;
+  kernel_params[count++] = &params->fdm_tail_gm;
+  kernel_params[count++] = &params->fdm_i_dim;
+  return count;
+}
+
 static_assert(std::is_standard_layout_v<SM100Params>);
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(sm120_parameter_count(true, true) == kSM120MaxParameterCount);
+static_assert(sizeof(FastDivmod) == 12 && alignof(FastDivmod) == 4);
+static_assert(
+  offsetof(FastDivmod, divisor) == 0 && offsetof(FastDivmod, multiplier) == 4
+  && offsetof(FastDivmod, shift_right_1) == 8 && offsetof(FastDivmod, shift_right_2) == 9);
 static_assert(sizeof(SM100TiledMmaDescriptor) == 64, "unexpected dual-GEMM x0_x1 SM100 tiled-MMA width");
 static_assert(sizeof(CoordTensorS1) == 0x04, "dual-GEMM x0_x1 SM100 inputs carry one dynamic extent");
 static_assert(sizeof(SM100Params::static_bias0) == 0x08, "unexpected dual-GEMM x0_x1 SM100 static bias width");

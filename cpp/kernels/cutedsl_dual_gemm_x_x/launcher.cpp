@@ -26,8 +26,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace bioir::cutedsl::dual_gemm_x_x
 {
@@ -44,6 +47,8 @@ constexpr char kSM90ResidentLaunchAbi[] = "dual_gemm_x_x_sm90_resident_mask_ptr_
 constexpr char kSM100LaunchAbi[] = "dual_gemm_x_x_sm100_mask_ptr_v1";
 /* Resident weights on the static column-owning grid (2, ceil(N / 128), Z). */
 constexpr char kSM100ResidentLaunchAbi[] = "dual_gemm_x_x_sm100_resident_mask_ptr_v1";
+/* Native SM120 1-CTA TMA warp-MMA with FastDivmod divisors and a nullable mask pointer. */
+constexpr char kSM120LaunchAbi[] = "dual_gemm_x_x_sm120_mask_ptr_v1";
 constexpr std::int64_t kElementsPer16Bytes = 8;
 constexpr std::uint32_t kSM100MmaPairCtas = 2;
 
@@ -55,7 +60,8 @@ bool uses_dynamic_mask(embedded::CubinImage const& image)
         || std::strcmp(image.cubin.launch_abi, kSM90DynamicMaskLaunchAbi) == 0
         || std::strcmp(image.cubin.launch_abi, kSM90ResidentLaunchAbi) == 0
         || std::strcmp(image.cubin.launch_abi, kSM100LaunchAbi) == 0
-        || std::strcmp(image.cubin.launch_abi, kSM100ResidentLaunchAbi) == 0);
+        || std::strcmp(image.cubin.launch_abi, kSM100ResidentLaunchAbi) == 0
+        || std::strcmp(image.cubin.launch_abi, kSM120LaunchAbi) == 0);
 }
 
 bool uses_resident_grid(embedded::CubinImage const& image)
@@ -197,6 +203,65 @@ void validate_sm100_metadata(KernelConfig const& config, embedded::CubinImage co
   validate_tma_metadata(sm100.output, expected_dtype, config.transpose_out, "output");
 }
 
+void validate_sm120_metadata(KernelConfig const& config, embedded::CubinImage const& image)
+{
+  embedded::SM100LaunchInfo const& sm120 = image.sm100;
+  if (!sm120.enabled)
+    throw std::invalid_argument("native SM120 dual_gemm_x_x CUBIN has no host launch metadata");
+  if (sm120.block_dims[0] != image.num_threads || sm120.block_dims[1] != 1 || sm120.block_dims[2] != 1)
+    throw std::invalid_argument("native SM120 block metadata disagrees with the generated launch geometry");
+  if (sm120.cluster_dims[0] != 1 || sm120.cluster_dims[1] != 1 || sm120.cluster_dims[2] != 1)
+    throw std::invalid_argument("native SM120 dual_gemm_x_x CUBIN requires cluster dimensions [1, 1, 1]");
+  if (image.blocks_per_sm == 0 || image.group_m == 0)
+    throw std::invalid_argument("native SM120 dual_gemm_x_x CUBIN requires positive blocks_per_sm and group_m");
+  CUtensorMapDataType const expected_dtype = tma_data_type(config.dtype == DType::kBFloat16);
+  validate_tma_metadata(sm120.x, expected_dtype, false, "x");
+  validate_tma_metadata(sm120.w0, expected_dtype, false, "w0");
+  validate_tma_metadata(sm120.w1, expected_dtype, false, "w1");
+  validate_tma_metadata(sm120.output, expected_dtype, config.transpose_out, "output");
+}
+
+abi::FastDivmod make_fast_divmod(std::uint64_t divisor_u64)
+{
+  if (divisor_u64 == 0 || divisor_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+    throw std::invalid_argument("dual_gemm_x_x SM120 fast-divmod divisor must be a positive int32");
+  std::uint32_t const value = static_cast<std::uint32_t>(divisor_u64);
+  std::uint32_t log2 = 0;
+  std::uint64_t power_of_two = 1;
+  while (power_of_two < value)
+  {
+    power_of_two <<= 1;
+    ++log2;
+  }
+  std::uint64_t const multiplier = ((power_of_two - value) << 32) / value + 1;
+  if (multiplier > std::numeric_limits<std::uint32_t>::max())
+    throw std::overflow_error("dual_gemm_x_x SM120 fast-divmod multiplier overflow");
+  std::uint8_t const shift_right_1 = static_cast<std::uint8_t>(std::min(log2, 1U));
+  return abi::FastDivmod{
+    static_cast<std::int32_t>(value),
+    static_cast<std::uint32_t>(multiplier),
+    shift_right_1,
+    static_cast<std::uint8_t>(log2 - shift_right_1),
+  };
+}
+
+void ensure_sm120_smem_carveout(CUcontext context, CUfunction function)
+{
+  static std::mutex mutex;
+  static std::set<std::pair<std::uintptr_t, std::uintptr_t>> configured;
+  std::pair<std::uintptr_t, std::uintptr_t> const key{
+    reinterpret_cast<std::uintptr_t>(context),
+    reinterpret_cast<std::uintptr_t>(function),
+  };
+  std::lock_guard<std::mutex> lock(mutex);
+  if (configured.find(key) != configured.end())
+    return;
+  check_cuda_driver(
+    cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100),
+    "cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT)");
+  configured.insert(key);
+}
+
 void validate_config(KernelConfig const& config)
 {
   if (config.embedded_image == nullptr)
@@ -263,10 +328,11 @@ void validate_config(KernelConfig const& config)
   bool const is_sm80 = config.cubin.kernel_sm == 80;
   bool const is_sm90 = config.cubin.kernel_sm == 90;
   bool const is_sm100 = config.cubin.kernel_sm == 100;
-  if (!is_sm80 && !is_sm90 && !is_sm100)
+  bool const is_sm120 = config.cubin.kernel_sm == 120;
+  if (!is_sm80 && !is_sm90 && !is_sm100 && !is_sm120)
     throw std::invalid_argument("dual_gemm_x_x CUBIN has no registered kernel-SM launcher");
   bool const is_blackwell_target = config.target_sm == 100 || config.target_sm == 103 || config.target_sm == 107;
-  if ((config.target_sm == 90) != is_sm90 || is_blackwell_target != is_sm100)
+  if ((config.target_sm == 90) != is_sm90 || is_blackwell_target != is_sm100 || (is_sm120 && config.target_sm != 120))
     throw std::invalid_argument("dual_gemm_x_x target SM and kernel SM are inconsistent");
 
   char const* expected_abi = is_sm80 ? (uses_dynamic_mask(config) ? kSM80DynamicMaskLaunchAbi : kSM80LaunchAbi)
@@ -275,11 +341,13 @@ void validate_config(KernelConfig const& config)
     expected_abi = kSM90ResidentLaunchAbi;
   if (is_sm100)
     expected_abi = uses_sm100_resident_grid(image) ? kSM100ResidentLaunchAbi : kSM100LaunchAbi;
+  if (is_sm120)
+    expected_abi = kSM120LaunchAbi;
   if (!equal_c_strings(config.cubin.launch_abi, expected_abi))
     throw std::invalid_argument("dual_gemm_x_x CUBIN has an incompatible launch ABI");
   if (config.cubin.non_portable_cluster_size_allowed != (is_sm90 || is_sm100))
     throw std::invalid_argument("dual_gemm_x_x CUBIN has inconsistent cluster function metadata");
-  if (image.sm90.enabled != is_sm90 || image.sm100.enabled != is_sm100)
+  if (image.sm90.enabled != is_sm90 || image.sm100.enabled != (is_sm100 || is_sm120))
     throw std::invalid_argument("dual_gemm_x_x CUBIN carries launch metadata for another kernel SM");
 
   if (is_sm80)
@@ -293,9 +361,13 @@ void validate_config(KernelConfig const& config)
   {
     validate_sm90_metadata(config, image);
   }
-  else
+  else if (is_sm100)
   {
     validate_sm100_metadata(config, image);
+  }
+  else
+  {
+    validate_sm120_metadata(config, image);
   }
 }
 
@@ -742,6 +814,109 @@ void launch_sm100(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(dual_gemm_x_x_sm100)");
 }
 
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelConfig const& config,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  embedded::CubinImage const& image = *config.embedded_image;
+  embedded::SM100LaunchInfo const& metadata = image.sm100;
+  CUtensorMapDataType const expected_dtype = tma_data_type(config.dtype == DType::kBFloat16);
+
+  abi::SM120Params device_params{};
+  auto const encode
+    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  {
+    encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    finalize_sm100_tma_atom(descriptor);
+  };
+  encode(device_params.x_tma, metadata.x, make_tma_tensor2_source(params.x, false), "x");
+  encode(device_params.w0_tma, metadata.w0, make_tma_tensor2_source(params.w0, false), "w0");
+  encode(device_params.w1_tma, metadata.w1, make_tma_tensor2_source(params.w1, false), "w1");
+  encode(
+    device_params.output_tma, metadata.output, make_tma_tensor2_source(params.output, config.transpose_out), "output");
+
+  device_params.x_coord = make_tensor2_s1_coord(params.x);
+  device_params.w0_coord = make_tensor2_s1_coord(params.w0);
+  device_params.w1_coord = make_tensor2_s1_coord(params.w1);
+  device_params.output_coord = make_tensor2_s2_coord(params.output);
+  if (config.has_bias)
+  {
+    device_params.bias0 = make_tensor1_descriptor(params.bias0);
+    device_params.bias1 = make_tensor1_descriptor(params.bias1);
+  }
+  std::int32_t const M = params.x.shape[0];
+  std::int32_t const K = params.x.shape[1];
+  std::int32_t const N = params.output.shape[1];
+  std::uint64_t const i_dim_u64 = static_cast<std::uint64_t>(std::max<std::int32_t>(params.i_dim, 1));
+  device_params.actual_seqlen.data = static_cast<CUdeviceptr>(params.actual_seqlen.data);
+  device_params.actual_seqlen.dynamic_shapes[0]
+    = static_cast<std::int32_t>(ceil_div(static_cast<std::uint64_t>(M), i_dim_u64));
+
+  std::uint64_t const tiles_m = ceil_div(static_cast<std::uint64_t>(M), image.tile_m);
+  std::uint64_t const tiles_n = ceil_div(static_cast<std::uint64_t>(N), image.tile_n);
+  std::uint64_t const total_tiles = checked_multiply(tiles_m, tiles_n, "dual_gemm_x_x SM120 total tiles");
+  std::uint64_t const k_blocks = ceil_div(static_cast<std::uint64_t>(K), image.tile_k);
+  if (
+    tiles_m > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+    || total_tiles > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+    || k_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+  {
+    throw std::overflow_error("dual_gemm_x_x SM120 tile count overflow");
+  }
+  device_params.M = M;
+  device_params.N = N;
+  device_params.tiles_m = static_cast<std::int32_t>(tiles_m);
+  device_params.total_tiles = static_cast<std::int32_t>(total_tiles);
+  device_params.k_blocks = static_cast<std::int32_t>(k_blocks);
+
+  std::uint64_t const group_m = std::max<std::uint64_t>(1, image.group_m);
+  std::uint64_t const tail_rem = tiles_m % group_m;
+  device_params.fdm_n = make_fast_divmod(std::max<std::uint64_t>(tiles_n, 1));
+  device_params.fdm_group_size = make_fast_divmod(
+    std::max<std::uint64_t>(checked_multiply(group_m, tiles_n, "dual_gemm_x_x SM120 group size"), 1));
+  device_params.fdm_tail_gm = make_fast_divmod(std::max<std::uint64_t>(tail_rem, 1));
+  device_params.fdm_i_dim = make_fast_divmod(i_dim_u64);
+
+  if (image.blocks_per_sm >= 2)
+    ensure_sm120_smem_carveout(context, loaded.function);
+
+  cubin_launch_config_t launch_config{};
+  if (image.persistent)
+  {
+    std::int32_t const sms = cuda_multiprocessor_count_for_context(context);
+    if (sms <= 0)
+      throw std::invalid_argument("current CUDA device has no active multiprocessors");
+    std::uint64_t const max_ctas
+      = checked_multiply(static_cast<std::uint64_t>(sms), image.blocks_per_sm, "dual_gemm_x_x SM120 persistent grid");
+    launch_config.grid_x = checked_u32(std::min(total_tiles, max_ctas), "dual_gemm_x_x SM120 grid.x");
+  }
+  else
+  {
+    launch_config.grid_x = checked_u32(total_tiles, "dual_gemm_x_x SM120 grid.x");
+  }
+  launch_config.grid_y = 1;
+  launch_config.grid_z = 1;
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.cluster_x = 1;
+  launch_config.cluster_y = 1;
+  launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+
+  void* kernel_params[abi::kSM120MaxParameterCount]{};
+  std::size_t const parameter_count = abi::pack_sm120_kernel_params(&device_params, config.has_bias, kernel_params);
+  if (parameter_count != abi::sm120_parameter_count(config.has_bias))
+    throw std::logic_error("dual_gemm_x_x SM120 parameter packer produced the wrong ABI count");
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(dual_gemm_x_x_sm120)");
+}
+
 EmbeddedSelection find_embedded_cubin(
   std::int32_t target_sm,
   std::int32_t K,
@@ -875,6 +1050,11 @@ void launch(KernelConfig const& config, LaunchParams const& params)
   if (config.cubin.kernel_sm == 100)
   {
     launch_sm100(loaded, config, params, context, smem_bytes);
+    return;
+  }
+  if (config.cubin.kernel_sm == 120)
+  {
+    launch_sm120(loaded, config, params, context, smem_bytes);
     return;
   }
   throw std::invalid_argument("dual_gemm_x_x config has no registered SM launcher");

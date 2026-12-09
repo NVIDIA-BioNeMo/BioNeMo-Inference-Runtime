@@ -407,6 +407,13 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("tile_k", _POSITIVE, "std::uint32_t tile_k;", suffix="U"),
             _Field("num_threads", _POSITIVE, "std::uint32_t num_threads;", suffix="U"),
             _Field("raster_factor", _COUNT, "std::uint32_t raster_factor;", suffix="U"),
+            # Native SM120 1-CTA TMA launch fields; pre-SM120 and SM80-ABI images carry defaults.
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("epi_n", _COUNT, "std::uint32_t epi_n;", suffix="U", default=0),
+            _Field("epi_stages", _COUNT, "std::uint32_t epi_stages;", suffix="U", default=0),
+            _Field("group_m", _POSITIVE, "std::uint32_t group_m;", suffix="U", default=1),
+            _Field("persistent", _BOOL, "bool persistent;", default=False),
+            _Field("alias_sc", _BOOL, "bool alias_sc;", default=False),
         ),
         runtime_key=(
             "K",
@@ -420,7 +427,13 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
         ),
         alias=_AliasSpec(("N", "bucket"), ("std::int32_t N;", "std::int32_t bucket;")),
         sm90=_Sm90Spec("enabled", ("x0", "x1", "w0", "w1", "output"), rank=2, epi_tile=True),
-        sm100=_Sm100Spec("enabled", ("x", "w0", "w1", "output"), rank=2, clusters=True),
+        sm100=_Sm100Spec(
+            "enabled",
+            ("x", "w0", "w1", "output"),
+            rank=2,
+            clusters=True,
+            sm120=(("x", 2), ("w0", 2), ("w1", 2), ("output", 2)),
+        ),
     ),
     "dual_gemm_x0_x1": _FamilySpec(
         fields=(
@@ -435,11 +448,25 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("tile_n", _POSITIVE, "std::uint32_t tile_n;", suffix="U"),
             _Field("num_threads", _POSITIVE, "std::uint32_t num_threads;", suffix="U"),
             _Field("raster_factor", _COUNT, "std::uint32_t raster_factor;", suffix="U"),
+            # Native SM120 1-CTA TMA launch fields; pre-SM120 and SM80-ABI images carry defaults.
+            _Field("tile_k", _COUNT, "std::uint32_t tile_k;", suffix="U", default=0),
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("epi_n", _COUNT, "std::uint32_t epi_n;", suffix="U", default=0),
+            _Field("epi_stages", _COUNT, "std::uint32_t epi_stages;", suffix="U", default=0),
+            _Field("group_m", _POSITIVE, "std::uint32_t group_m;", suffix="U", default=1),
+            _Field("persistent", _BOOL, "bool persistent;", default=False),
+            _Field("alias_sc", _BOOL, "bool alias_sc;", default=False),
         ),
         runtime_key=("K", "K1", "N", "bucket", "is_bfloat16", "has_bias", "fused_residual"),
         sm90=_Sm90Spec("is_native", ("x0", "x1", "w0", "w1", "output"), rank=2, epi_tile=True),
         # Blackwell ships only the fused-residual ABI, so every image carries the residual map.
-        sm100=_Sm100Spec("enabled", ("x0", "x1", "w0", "w1", "residual", "output"), rank=2, clusters=True),
+        sm100=_Sm100Spec(
+            "enabled",
+            ("x0", "x1", "w0", "w1", "residual", "output"),
+            rank=2,
+            clusters=True,
+            sm120=(("x0", 2), ("x1", 2), ("w0", 2), ("w1", 2), ("residual", 2), ("output", 2)),
+        ),
     ),
     "transition_mlp": _FamilySpec(
         fields=(
@@ -1226,6 +1253,8 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
         )
     if "num_threads" in metadata and cast(int, metadata["num_threads"]) > 1024:
         _fail(f"{where}.num_threads exceeds 1024")
+    if family == "dual_gemm_x0_x1" and variant.kernel_sm == 120 and cast(int, metadata["tile_k"]) < 1:
+        _fail(f"{where}.tile_k must be >= 1 for an SM120 kernel ABI")
 
 
 def _runtime_keys(family: str, variant: VariantRecord) -> tuple[tuple[object, ...], ...]:

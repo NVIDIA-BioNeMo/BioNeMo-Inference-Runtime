@@ -32,11 +32,12 @@ from tests._torch import SM_VERSION, cutedsl_test_modes, require_cubin_library, 
 
 _SOURCE_MODULE = "bionemo_ir._torch.custom_ops.dual_gemm_x0_x1._source"
 _MODES = cutedsl_test_modes(_SOURCE_MODULE)
-# Configs select Ampere split-K, Hopper ping-pong, or Blackwell 2-SM UMMA by
-# device, and every one of these SMs ships only the fused-residual CUBINs.
-_CUBIN_SMS = (80, 86, 89, 90, 100, 103, 107)
+# Configs select Ampere split-K, Hopper ping-pong, Blackwell 2-SM UMMA, or
+# SM120 1-CTA TMA by device, and every one of these SMs ships only the
+# fused-residual CUBINs.
+_CUBIN_SMS = (80, 86, 89, 90, 100, 103, 107, 120)
 _RESIDUAL_ONLY_SMS = _CUBIN_SMS
-_BLACKWELL_SMS = (100, 103, 107)
+_BLACKWELL_SMS = (100, 103, 107, 120)
 _OP = "dual_gemm_x0_x1"
 _MODE_CACHES: dict[str, dict] = {"source": {}, "cubin": {}}
 
@@ -718,3 +719,226 @@ def test_blackwell_source_and_cubin_agree_bitwise(has_bias, masked, K0, K1, N, m
         assert isinstance(op._last_exe, DualGemmX0X1CubinExecutable)
 
     torch.testing.assert_close(cubin, source, atol=0.0, rtol=0.0)
+
+
+def test_sm120_cubin_adapter_allows_nullable_mask(monkeypatch):
+    """SM120 CUBIN adapter must accept ``actual_seqlen=None`` when ``fused_residual=True``."""
+    from types import SimpleNamespace
+
+    from bionemo_ir._torch.custom_ops.dual_gemm_x0_x1 import _cubin as x0_x1_cubin
+
+    captured: dict[str, object] = {}
+
+    class _FakeLaunchParams:
+        def __init__(self):
+            self.actual_seqlen = None
+            self.residual = None
+            self.i_dim = 0
+
+    class _FakeLauncher:
+        DType = SimpleNamespace(FLOAT16="fp16", BFLOAT16="bf16")
+        LaunchParams = _FakeLaunchParams
+
+        def make_kernel_config(self, *_args, **_kwargs):
+            return SimpleNamespace(has_bias=False, spec=SimpleNamespace(kernel_sm=120))
+
+        def launch(self, _config, params):
+            captured["params"] = params
+
+    fake_library = SimpleNamespace(
+        Tensor1View=lambda ptr, shape, strides, dev: ("t1", ptr, shape, strides, dev),
+        Tensor2View=lambda ptr, shape, strides, dev: ("t2", ptr, shape, strides, dev),
+    )
+    monkeypatch.setattr(x0_x1_cubin, "current_stream_handle", lambda _t: 0)
+
+    exe = DualGemmX0X1CubinExecutable(
+        fake_library,
+        _FakeLauncher(),
+        target_sm=120,
+        K=128,
+        N=128,
+        bucket=128,
+        dtype=torch.bfloat16,
+        has_bias=False,
+        fused_residual=True,
+    )
+    x0 = torch.empty((16, 128), dtype=torch.bfloat16)
+    x1 = torch.empty((16, 128), dtype=torch.bfloat16)
+    w0 = torch.empty((128, 128), dtype=torch.bfloat16)
+    w1 = torch.empty((128, 128), dtype=torch.bfloat16)
+    residual = torch.empty((16, 128), dtype=torch.bfloat16)
+    out = torch.empty((16, 128), dtype=torch.bfloat16)
+
+    exe(x0, x1, w0, w1, None, None, None, residual, out, 16)
+    assert captured["params"].actual_seqlen is None
+    assert captured["params"].residual is not None
+    assert captured["params"].i_dim == 16
+
+
+def test_fast_hit_does_not_corrupt_slow_path_variant_dispatch(monkeypatch):
+    """Interleaved fast-cache hit on variant A must not return A's exe on variant B slow miss."""
+    skip_if_no_cutedsl(_OP)
+    _configure_mode("source", monkeypatch)
+    torch.manual_seed(0)
+    op = DualGemmX0X1CuTe()
+    dtype = torch.bfloat16
+
+    # Variant A (no bias, M=64) and Variant B (bias, M=64 -> fast cache, then M=65 -> slow miss).
+    x0_a = torch.randn(64, 128, dtype=dtype, device="cuda")
+    x1_a = torch.randn(64, 128, dtype=dtype, device="cuda")
+    w0 = torch.randn(128, 128, dtype=dtype, device="cuda")
+    w1 = torch.randn(128, 128, dtype=dtype, device="cuda")
+    b0 = torch.randn(128, dtype=dtype, device="cuda")
+    b1 = torch.randn(128, dtype=dtype, device="cuda")
+
+    op(x0_a, x1_a, w0, w1)  # populate A
+    op(x0_a, x1_a, w0, w1, b0, b1)  # populate B (_last_variant = B)
+    op(x0_a, x1_a, w0, w1)  # fast hit on A (_last_exe = exe_A, _last_variant still B)
+
+    x0_b2 = torch.randn(65, 128, dtype=dtype, device="cuda")
+    x1_b2 = torch.randn(65, 128, dtype=dtype, device="cuda")
+    out_b2 = op(x0_b2, x1_b2, w0, w1, b0, b1)
+    ref_b2 = _reference(x0_b2, x1_b2, w0, w1, b0, b1)
+    torch.testing.assert_close(out_b2.float(), ref_b2.float(), atol=2e-2, rtol=2e-2)
+
+
+def test_sm120_hybrid_residual_needs_no_mask_on_sm80_bucket(monkeypatch):
+    """SM120 fused-residual calls must support ``actual_seqlen=None`` at bucket 384."""
+    skip_if_no_cutedsl(_OP)
+    if SM_VERSION != 120:
+        pytest.skip(f"SM120 fused-residual check requires SM120 (current SM{SM_VERSION})")
+    _configure_mode("source", monkeypatch)
+    torch.manual_seed(7)
+    S, K, N = 384, 128, 128
+    dtype = torch.bfloat16
+    x0 = torch.randn(1, S, S, K, dtype=dtype, device="cuda")
+    x1 = torch.randn(1, S, S, K, dtype=dtype, device="cuda")
+    w0 = torch.randn(N, K, dtype=dtype, device="cuda")
+    w1 = torch.randn(N, K, dtype=dtype, device="cuda")
+    residual = torch.randn(1, S, S, N, dtype=dtype, device="cuda")
+
+    op = DualGemmX0X1CuTe()
+    actual = op(x0, x1, w0, w1, residual=residual)
+    expected = residual.float() + _reference(x0, x1, w0, w1, None, None).float()
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+def test_rejects_misaligned_base_pointer():
+    """Contiguous offset views with non-16-byte-aligned base addresses must raise ValueError."""
+    skip_if_no_cutedsl(_OP)
+    dtype = torch.bfloat16
+    M, K, N = 16, 128, 128
+    buf = torch.randn(M * K + 1, dtype=dtype, device="cuda")
+    x0_bad = buf[1:].view(M, K)
+    x1 = torch.randn(M, K, dtype=dtype, device="cuda")
+    w0 = torch.randn(N, K, dtype=dtype, device="cuda")
+    w1 = torch.randn(N, K, dtype=dtype, device="cuda")
+    assert x0_bad.is_contiguous() and x0_bad.data_ptr() % 16 != 0
+
+    op = DualGemmX0X1CuTe()
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        op(x0_bad, x1, w0, w1)
+
+
+def test_rejects_misaligned_bias_pointer():
+    """Contiguous offset bias views with non-16-byte-aligned base addresses must raise ValueError."""
+    skip_if_no_cutedsl(_OP)
+    dtype = torch.bfloat16
+    M, K, N = 16, 128, 128
+    x0 = torch.randn(M, K, dtype=dtype, device="cuda")
+    x1 = torch.randn(M, K, dtype=dtype, device="cuda")
+    w0 = torch.randn(N, K, dtype=dtype, device="cuda")
+    w1 = torch.randn(N, K, dtype=dtype, device="cuda")
+    b0_buf = torch.randn(N + 1, dtype=dtype, device="cuda")
+    b1 = torch.randn(N, dtype=dtype, device="cuda")
+    b0_bad = b0_buf[1:]
+    assert b0_bad.is_contiguous() and b0_bad.data_ptr() % 16 != 0
+
+    op = DualGemmX0X1CuTe()
+    with pytest.raises(ValueError, match="bias0 must be 16-byte aligned"):
+        op(x0, x1, w0, w1, bias0=b0_bad, bias1=b1)
+
+
+def test_sm120_hybrid_mask_without_residual_on_sm80_bucket(monkeypatch):
+    """SM120 bundles must support ``residual=None`` with ``actual_seqlen`` at bucket 384."""
+    skip_if_no_cutedsl(_OP)
+    if SM_VERSION != 120:
+        pytest.skip(f"SM120 masked non-residual check requires SM120 (current SM{SM_VERSION})")
+    _configure_mode("source", monkeypatch)
+    torch.manual_seed(11)
+    S, K, N = 384, 128, 128
+    dtype = torch.bfloat16
+    x0 = torch.randn(1, S, S, K, dtype=dtype, device="cuda")
+    x1 = torch.randn(1, S, S, K, dtype=dtype, device="cuda")
+    w0 = torch.randn(N, K, dtype=dtype, device="cuda")
+    w1 = torch.randn(N, K, dtype=dtype, device="cuda")
+    actual_seqlen = torch.full((S,), S // 2, dtype=torch.int32, device="cuda")
+
+    op = DualGemmX0X1CuTe()
+    actual = op(x0, x1, w0, w1, actual_seqlen=actual_seqlen)
+    expected = _reference(x0, x1, w0, w1, None, None).float()
+    row_keep = (torch.arange(S, device="cuda") < (S // 2)).view(1, 1, S, 1)
+    expected = torch.where(row_keep, expected, torch.zeros_like(expected))
+    torch.testing.assert_close(actual.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+def test_x0_x1_sm120_disk_cache_key_separates_persistent_num_sms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persistent SM120 source kernels bake ``num_sms`` into their host grid, so cache keys must separate SKUs."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    backend = DualGemmX0X1CuTe()
+    variant = dg_cutedsl._DualGemmX0X1Variant(torch.bfloat16, 256, 256, 512, True, 256, True)
+    config = SimpleNamespace(arch="sm120", tile_params={"persistent": True})
+    k82 = SimpleNamespace(persistent=True, num_sms=82)
+    k188 = SimpleNamespace(persistent=True, num_sms=188)
+
+    assert backend._disk_cache_key(variant, config, k82) != backend._disk_cache_key(variant, config, k188)
+    assert backend._disk_cache_key(variant, config, k82) == backend._disk_cache_key(variant, config, k82)
+
+
+def test_x0_x1_1d_input_with_actual_seqlen_and_sm120_post_mask(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1-D ``X0``/``X1`` with ``actual_seqlen`` must derive ``i_dim=1`` and apply hybrid SM120 post-masking."""
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 0))
+    backend = DualGemmX0X1CuTe()
+    monkeypatch.setattr(DualGemmX0X1CuTe, "_compiled_cache", {})
+    monkeypatch.setattr(DualGemmX0X1CuTe, "_compiled_arch", {})
+    monkeypatch.setattr(backend, "_kernel_abi", lambda *_args: "sm80")
+    monkeypatch.setattr(backend, "_get_executable", lambda *_args: object())
+    monkeypatch.setattr(
+        dg_cutedsl,
+        "launch_compiled_kernel",
+        lambda _exe, _x0, _x1, _w0, _w1, _b0, _b1, out: out.fill_(3.0),
+    )
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def _as_fake_cuda(t: torch.Tensor) -> torch.Tensor:
+        return t.as_subclass(_FakeCudaTensor)
+
+    x0 = _as_fake_cuda(torch.randn(128, dtype=torch.bfloat16))
+    x1 = _as_fake_cuda(torch.randn(128, dtype=torch.bfloat16))
+    w0 = _as_fake_cuda(torch.randn(128, 128, dtype=torch.bfloat16))
+    w1 = _as_fake_cuda(torch.randn(128, 128, dtype=torch.bfloat16))
+    # Misaligned bias0/bias1 must raise ValueError before kernel dispatch.
+    b_buf = torch.randn(129, dtype=torch.bfloat16)
+    b_bad = _as_fake_cuda(b_buf[1:])
+    b_ok = _as_fake_cuda(torch.randn(128, dtype=torch.bfloat16))
+    assert b_bad.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="bias0 must be 16-byte aligned"):
+        backend(x0, x1, w0, w1, bias0=b_bad, bias1=b_ok)
+    with pytest.raises(ValueError, match="bias1 must be 16-byte aligned"):
+        backend(x0, x1, w0, w1, bias0=b_ok, bias1=b_bad)
+    # Zero length masks the single row to exact 0 via applies_sm120_post_mask.
+    seq_buf = torch.tensor([99, 0], dtype=torch.int32)
+    seq_bad = seq_buf[1:]
+    assert seq_bad.data_ptr() % 16 != 0
+    out = backend(x0, x1, w0, w1, actual_seqlen=seq_bad)
+    assert out.shape == (128,)
+    assert torch.equal(out, torch.zeros_like(out))
+    # Non-zero length keeps the single row.
+    out_kept = backend(x0, x1, w0, w1, actual_seqlen=torch.tensor([1], dtype=torch.int32))
+    assert torch.equal(out_kept, torch.full_like(out_kept, 3.0))

@@ -26,8 +26,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace bioir::cutedsl::dual_gemm_x0_x1
 {
@@ -44,6 +47,8 @@ constexpr char kSM90AsymmetricResidualLaunchAbi[] = "dual_gemm_x0_x1_sm90_asym_r
 /* Blackwell ships only the fused residual; its mask is a nullable pointer. */
 constexpr char kSM100ResidualLaunchAbi[] = "dual_gemm_x0_x1_sm100_residual_mask_ptr_v1";
 constexpr char kSM100ResidentResidualLaunchAbi[] = "dual_gemm_x0_x1_sm100_resident_residual_mask_ptr_v1";
+/* Native SM120 1-CTA TMA warp-MMA ships only the fused residual with a nullable mask pointer. */
+constexpr char kSM120ResidualLaunchAbi[] = "dual_gemm_x0_x1_sm120_residual_mask_ptr_v1";
 constexpr std::uint32_t kSM100MmaPairCtas = 2;
 
 /* Matches the source path's unused I_dim value. */
@@ -59,10 +64,11 @@ bool uses_sm100_resident_grid(embedded::CubinImage const& image)
   return is_launch_abi(image.cubin.launch_abi, kSM100ResidentResidualLaunchAbi);
 }
 
-/* A null Blackwell mask pointer disables the mask; the older ABIs require it with the residual. */
+/* A null Blackwell (SM100/SM120) mask pointer disables the mask; the older ABIs require it with the residual. */
 bool has_mask_operand(KernelConfig const& config, LaunchParams const& params)
 {
-  return config.cubin.kernel_sm == 100 ? params.actual_seqlen.data != 0 : config.fused_residual;
+  return (config.cubin.kernel_sm == 100 || config.cubin.kernel_sm == 120) ? params.actual_seqlen.data != 0
+                                                                          : config.fused_residual;
 }
 
 enum class AsymmetricTmaAtomKind : std::uint8_t
@@ -144,6 +150,7 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
   char const* const abi_name = config.cubin.launch_abi;
   bool const is_sm90 = config.cubin.kernel_sm == 90;
   bool const is_sm100 = config.cubin.kernel_sm == 100;
+  bool const is_sm120 = config.cubin.kernel_sm == 120;
   bool launch_abi_matches = false;
   if (config.cubin.kernel_sm == 80)
     launch_abi_matches = is_launch_abi(abi_name, kSM80LaunchAbi) || is_launch_abi(abi_name, kSM80ResidualLaunchAbi);
@@ -153,9 +160,11 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
   else if (is_sm100)
     launch_abi_matches
       = is_launch_abi(abi_name, kSM100ResidualLaunchAbi) || is_launch_abi(abi_name, kSM100ResidentResidualLaunchAbi);
+  else if (is_sm120)
+    launch_abi_matches = is_launch_abi(abi_name, kSM120ResidualLaunchAbi);
   if (!launch_abi_matches)
     throw std::invalid_argument("dual-GEMM x0_x1 CUBIN has an incompatible launch ABI");
-  bool const residual_launch_abi = is_sm100 || is_launch_abi(abi_name, kSM80ResidualLaunchAbi)
+  bool const residual_launch_abi = is_sm100 || is_sm120 || is_launch_abi(abi_name, kSM80ResidualLaunchAbi)
     || is_launch_abi(abi_name, kSM90ResidualLaunchAbi) || is_launch_abi(abi_name, kSM90AsymmetricResidualLaunchAbi);
   if (residual_launch_abi != config.fused_residual)
     throw std::invalid_argument("dual-GEMM x0_x1 residual flag disagrees with its launch ABI");
@@ -163,7 +172,7 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
     throw std::invalid_argument("dual-GEMM x0_x1 spec disagrees with its CUBIN about the kernel ABI generation");
   bool const is_blackwell_target
     = config.spec.target_sm == 100 || config.spec.target_sm == 103 || config.spec.target_sm == 107;
-  if (is_blackwell_target != is_sm100)
+  if (is_blackwell_target != is_sm100 || (is_sm120 && config.spec.target_sm != 120))
     throw std::invalid_argument("dual-GEMM x0_x1 target SM and kernel SM are inconsistent");
   if (config.cubin.non_portable_cluster_size_allowed != (is_sm90 || is_sm100))
     throw std::invalid_argument("dual-GEMM x0_x1 CUBIN has inconsistent cluster function metadata");
@@ -245,7 +254,7 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
    * wide signature with three independent strides.
    */
   if (
-    !is_sm100 && config.spec.K1 == config.spec.K && config.spec.N == config.spec.K
+    !is_sm100 && !is_sm120 && config.spec.K1 == config.spec.K && config.spec.N == config.spec.K
     && (params.x1.strides[0] != params.x0.strides[0] || params.out.strides[0] != params.x0.strides[0]))
   {
     throw std::invalid_argument("compact dual-GEMM x0_x1 requires x0, x1 and out to share one row stride");
@@ -701,6 +710,176 @@ void launch_sm100(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(dual_gemm_x0_x1_sm100)");
 }
 
+abi::FastDivmod make_fast_divmod(std::uint64_t divisor_u64)
+{
+  if (divisor_u64 == 0 || divisor_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+    throw std::invalid_argument("dual-GEMM x0_x1 SM120 fast-divmod divisor must be a positive int32");
+  std::uint32_t const value = static_cast<std::uint32_t>(divisor_u64);
+  std::uint32_t log2 = 0;
+  std::uint64_t power_of_two = 1;
+  while (power_of_two < value)
+  {
+    power_of_two <<= 1;
+    ++log2;
+  }
+  std::uint64_t const multiplier = ((power_of_two - value) << 32) / value + 1;
+  if (multiplier > std::numeric_limits<std::uint32_t>::max())
+    throw std::overflow_error("dual-GEMM x0_x1 SM120 fast-divmod multiplier overflow");
+  std::uint8_t const shift_right_1 = static_cast<std::uint8_t>(std::min(log2, 1U));
+  return abi::FastDivmod{
+    static_cast<std::int32_t>(value),
+    static_cast<std::uint32_t>(multiplier),
+    shift_right_1,
+    static_cast<std::uint8_t>(log2 - shift_right_1),
+  };
+}
+
+void ensure_sm120_smem_carveout(CUcontext context, CUfunction function)
+{
+  static std::mutex mutex;
+  static std::set<std::pair<std::uintptr_t, std::uintptr_t>> configured;
+  std::pair<std::uintptr_t, std::uintptr_t> const key{
+    reinterpret_cast<std::uintptr_t>(context),
+    reinterpret_cast<std::uintptr_t>(function),
+  };
+  std::lock_guard<std::mutex> lock(mutex);
+  if (configured.find(key) != configured.end())
+    return;
+  check_cuda_driver(
+    cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100),
+    "cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT)");
+  configured.insert(key);
+}
+
+void validate_sm120_metadata(embedded::CubinImage const& image)
+{
+  embedded::SM100LaunchInfo const& sm120 = image.sm100;
+  if (!sm120.enabled)
+    throw std::invalid_argument("native SM120 dual-GEMM x0_x1 CUBIN has no host launch metadata");
+  if (sm120.block_dims[0] != image.num_threads || sm120.block_dims[1] != 1 || sm120.block_dims[2] != 1)
+    throw std::invalid_argument("native SM120 dual-GEMM x0_x1 block metadata disagrees with the launch geometry");
+  if (sm120.cluster_dims[0] != 1 || sm120.cluster_dims[1] != 1 || sm120.cluster_dims[2] != 1)
+    throw std::invalid_argument("native SM120 dual-GEMM x0_x1 CUBIN requires cluster dimensions [1, 1, 1]");
+  if (image.tile_k == 0 || image.blocks_per_sm == 0 || image.group_m == 0)
+    throw std::invalid_argument("native SM120 dual-GEMM x0_x1 CUBIN requires positive tile_k, blocks_per_sm, group_m");
+}
+
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelConfig const& config,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  validate_operand_devices(config, params, cuda_device_for_context(context));
+
+  embedded::CubinImage const& image = *config.embedded_image;
+  validate_sm120_metadata(image);
+  embedded::SM100LaunchInfo const& metadata = image.sm100;
+  CUtensorMapDataType const expected_dtype = tma_data_type(config.dtype == DType::kBFloat16);
+
+  abi::SM120Params device_params{};
+  auto const encode
+    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  {
+    encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    finalize_sm100_tma_atom(descriptor);
+  };
+  encode(device_params.x0_tma, metadata.x0, make_tma_tensor2_source(params.x0, false), "x0");
+  encode(device_params.x1_tma, metadata.x1, make_tma_tensor2_source(params.x1, false), "x1");
+  encode(device_params.w0_tma, metadata.w0, make_tma_tensor2_source(params.w0, false), "w0");
+  encode(device_params.w1_tma, metadata.w1, make_tma_tensor2_source(params.w1, false), "w1");
+  if (config.fused_residual)
+    encode(device_params.residual_tma, metadata.residual, make_tma_tensor2_source(params.residual, false), "residual");
+  encode(device_params.output_tma, metadata.output, make_tma_tensor2_source(params.out, false), "out");
+
+  device_params.x0_coord = make_tensor2_s1_coord(params.x0);
+  device_params.x1_coord = make_tensor2_s1_coord(params.x1);
+  device_params.w0_coord = make_tensor2_s1_coord(params.w0);
+  device_params.w1_coord = make_tensor2_s1_coord(params.w1);
+  if (config.fused_residual)
+    device_params.residual_coord = make_tensor2_s2_coord(params.residual);
+  device_params.output_coord = make_tensor2_s2_coord(params.out);
+  if (config.has_bias)
+  {
+    device_params.bias0 = make_tensor1_descriptor(params.bias0);
+    device_params.bias1 = make_tensor1_descriptor(params.bias1);
+  }
+  std::int32_t const M = params.x0.shape[0];
+  std::int32_t const K = params.x0.shape[1];
+  std::int32_t const K1 = params.x1.shape[1];
+  std::int32_t const N = params.out.shape[1];
+  std::uint64_t const i_dim_u64 = static_cast<std::uint64_t>(std::max<std::int32_t>(params.i_dim, 1));
+  device_params.actual_seqlen.data = static_cast<CUdeviceptr>(params.actual_seqlen.data);
+  device_params.actual_seqlen.dynamic_shapes[0]
+    = static_cast<std::int32_t>(ceil_div_u64(static_cast<std::uint64_t>(M), i_dim_u64, "SM120 mask rows"));
+
+  std::uint64_t const tiles_m = ceil_div_u64(static_cast<std::uint64_t>(M), image.tile_m, "SM120 M tiles");
+  std::uint64_t const tiles_n = ceil_div_u64(static_cast<std::uint64_t>(N), image.tile_n, "SM120 N tiles");
+  std::uint64_t const total_tiles = checked_multiply(tiles_m, tiles_n, "dual-GEMM x0_x1 SM120 total tiles");
+  std::uint64_t const k0_blocks = ceil_div_u64(static_cast<std::uint64_t>(K), image.tile_k, "SM120 K0 blocks");
+  std::uint64_t const k1_blocks = ceil_div_u64(static_cast<std::uint64_t>(K1), image.tile_k, "SM120 K1 blocks");
+  if (
+    tiles_m > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+    || total_tiles > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+    || k0_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())
+    || k1_blocks > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+  {
+    throw std::overflow_error("dual-GEMM x0_x1 SM120 tile count overflow");
+  }
+  device_params.M = M;
+  device_params.N = N;
+  device_params.k0_blocks = static_cast<std::int32_t>(k0_blocks);
+  device_params.k1_blocks = static_cast<std::int32_t>(k1_blocks);
+  device_params.tiles_m = static_cast<std::int32_t>(tiles_m);
+  device_params.total_tiles = static_cast<std::int32_t>(total_tiles);
+
+  std::uint64_t const group_m = std::max<std::uint64_t>(1, image.group_m);
+  std::uint64_t const tail_rem = tiles_m % group_m;
+  device_params.fdm_n = make_fast_divmod(std::max<std::uint64_t>(tiles_n, 1));
+  device_params.fdm_group_size = make_fast_divmod(
+    std::max<std::uint64_t>(checked_multiply(group_m, tiles_n, "dual-GEMM x0_x1 SM120 group size"), 1));
+  device_params.fdm_tail_gm = make_fast_divmod(std::max<std::uint64_t>(tail_rem, 1));
+  device_params.fdm_i_dim = make_fast_divmod(i_dim_u64);
+
+  if (image.blocks_per_sm >= 2)
+    ensure_sm120_smem_carveout(context, loaded.function);
+
+  cubin_launch_config_t launch_config{};
+  if (image.persistent)
+  {
+    std::int32_t const sms = cuda_multiprocessor_count_for_context(context);
+    if (sms <= 0)
+      throw std::invalid_argument("current CUDA device has no active multiprocessors");
+    std::uint64_t const max_ctas
+      = checked_multiply(static_cast<std::uint64_t>(sms), image.blocks_per_sm, "dual-GEMM x0_x1 SM120 persistent grid");
+    launch_config.grid_x = checked_u32(std::min(total_tiles, max_ctas), "dual-GEMM x0_x1 SM120 grid.x");
+  }
+  else
+  {
+    launch_config.grid_x = checked_u32(total_tiles, "dual-GEMM x0_x1 SM120 grid.x");
+  }
+  launch_config.grid_y = 1;
+  launch_config.grid_z = 1;
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.cluster_x = 1;
+  launch_config.cluster_y = 1;
+  launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+
+  void* kernel_params[abi::kSM120MaxParameterCount]{};
+  std::size_t const parameter_count
+    = abi::pack_sm120_kernel_params(&device_params, config.has_bias, config.fused_residual, kernel_params);
+  if (parameter_count != abi::sm120_parameter_count(config.has_bias, config.fused_residual))
+    throw std::logic_error("dual-GEMM x0_x1 SM120 parameter packer produced the wrong ABI count");
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(dual_gemm_x0_x1_sm120)");
+}
+
 KernelSpec make_kernel_spec(embedded::CubinImage const& image)
 {
   return KernelSpec{
@@ -817,7 +996,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
 
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
   std::uint32_t const smem_bytes = dynamic_smem_bytes(config);
-  if (config.spec.kernel_sm == 100)
+  if (config.spec.kernel_sm == 120)
+    launch_sm120(loaded, config, params, context, smem_bytes);
+  else if (config.spec.kernel_sm == 100)
     launch_sm100(loaded, config, params, context, smem_bytes);
   else if (config.spec.kernel_sm == 90)
     launch_sm90(loaded, config, params, context, smem_bytes);

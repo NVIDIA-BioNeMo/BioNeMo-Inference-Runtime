@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -29,7 +28,7 @@ from ._config import _has_direct_config_for_gate, get_min_rows
 from .cutedsl import DualGemmXxCuTe, ships
 
 _GATES = ("sigmoid", "silu")
-_CUTE_SMS = (80, 86, 89, 90, 100, 103, 107)
+_CUTE_SMS = (80, 86, 89, 90, 100, 103, 107, 120)
 _CUEQUIV_FALLBACK_SHAPES = {(128, 128), (256, 128)}
 
 
@@ -117,7 +116,19 @@ def _invoke_cute_dual_gemm_x_x(
     gate: str = "sigmoid",
 ) -> torch.Tensor:
     """Run the source-or-CUBIN CuTe backend."""
-    with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
+    if x.get_device() == torch.cuda.current_device():
+        return _get_cute_dual_gemm_x_x()(
+            x,
+            w1,
+            w2,
+            bias0=bias1,
+            bias1=bias2,
+            mask=mask,
+            transpose_out=transpose_out,
+            actual_seqlen=actual_seqlen,
+            gate=gate,
+        )
+    with torch.cuda.device(x.device):
         return _get_cute_dual_gemm_x_x()(
             x,
             w1,

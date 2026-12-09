@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
@@ -124,7 +123,18 @@ def _invoke_cute_dual_gemm_x0_x1(
             "to the cuEquivariance backend via get_dual_gemm_x0_x1_op for "
             "transposed output."
         )
-    with nullcontext() if x1.get_device() == torch.cuda.current_device() else torch.cuda.device(x1.device):
+    if x1.get_device() == torch.cuda.current_device():
+        return _get_cute_dual_gemm_x0_x1()(
+            x1,
+            x2,
+            w1,
+            w2,
+            bias0=bias1,
+            bias1=bias2,
+            actual_seqlen=actual_seqlen,
+            residual=residual,
+        )
+    with torch.cuda.device(x1.device):
         return _get_cute_dual_gemm_x0_x1()(
             x1,
             x2,

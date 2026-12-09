@@ -1,5 +1,16 @@
 {
   "executables": {
+    "810c6af4dfdd9d36f75bf2f9d9d38bf06d7fa1fb6cff4b5e877224f3db7be862": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 90112,
+      "image_sha256": "9101e84fa901c617edfcf906d9184fc8d8bcdd2768a186c2d79530ae7adf2e60",
+      "image_size": 42144,
+      "kernel_sm": 80,
+      "kernel_symbol": "c746002860d5e44d03ba65167323bf8d86d239431fe5b798a237b351d636b71a",
+      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
+      "target_arch": "sm_86",
+      "target_sm": 86
+    },
     "81ec01200a9fcf4d37b6c4f4b88bbb9dea27fb99f2b9dda92abf1030a45619c0": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 214016,
@@ -23,17 +34,6 @@
       "target_arch": "sm_89",
       "target_sm": 89
     },
-    "829d9628e96d2f89f8db4af95341ca1c9d3e9604b49067eac0f8a6d94e723a39": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 53248,
-      "image_sha256": "44f458473e16fbe2c0045a7c5d2a2145ee37c2d06bc67b2f07425dbae87c417e",
-      "image_size": 28832,
-      "kernel_sm": 80,
-      "kernel_symbol": "c903c15b48a3706db152aa4f02a6bcae98bd8fea2fa7e5381fa0f4fd4bcad2e0",
-      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
-      "target_arch": "sm_80",
-      "target_sm": 80
-    },
     "82f2ff0aff67cf974a0349d717f839078cfcbd80188a571b27fb557d9ad71661": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 214016,
@@ -45,6 +45,17 @@
       "non_portable_cluster_size_allowed": true,
       "target_arch": "sm_100a",
       "target_sm": 100
+    },
+    "831296fc7b6c68301d388bb5dde6056aca5cb554170fce43a1d78c0a67df5f10": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 98304,
+      "image_sha256": "b8a29ee714883403f4da5daeeb033f82ee4c68309033e9d9bb22409c9304a2e6",
+      "image_size": 42144,
+      "kernel_sm": 80,
+      "kernel_symbol": "c903c15b48a3706db152aa4f02a6bcae98bd8fea2fa7e5381fa0f4fd4bcad2e0",
+      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
+      "target_arch": "sm_89",
+      "target_sm": 89
     },
     "834655522efb31855c4237ff73188f6adb6f60995b1d3413a64b0f735340031f": {
       "dtype": "fp16",
@@ -70,17 +81,6 @@
       "target_arch": "sm_107a",
       "target_sm": 107
     },
-    "84847fa6e438af022945f39be8f9df6cf5bbec63e1a6af5269a2d835a039956a": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 81920,
-      "image_sha256": "8201f6234a690e03da5b583aa1504f8ad01b252613e417d6e9d6bd1d57ecb5c9",
-      "image_size": 26784,
-      "kernel_sm": 80,
-      "kernel_symbol": "c903c15b48a3706db152aa4f02a6bcae98bd8fea2fa7e5381fa0f4fd4bcad2e0",
-      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
-      "target_arch": "sm_89",
-      "target_sm": 89
-    },
     "84a6adcb60083249e0b3566e21c33daee46ce4498fb75bbc3a9169f98d6ba8a6": {
       "dtype": "fp16",
       "dynamic_smem_bytes": 65536,
@@ -91,17 +91,6 @@
       "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
       "target_arch": "sm_89",
       "target_sm": 89
-    },
-    "851b170bb0e18ee90e206303ec1abeac494bbdc7c0735fdb9d83e06667535808": {
-      "dtype": "fp16",
-      "dynamic_smem_bytes": 40960,
-      "image_sha256": "9305b0a8ed26c36ce364a407f8465b888f12ea3f5206d7df294b78574b8e92e6",
-      "image_size": 34976,
-      "kernel_sm": 80,
-      "kernel_symbol": "e31d9759ed3c30e08aa761a00eb98beeb3aca223af3b6f871796ed7e61a86102",
-      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
-      "target_arch": "sm_86",
-      "target_sm": 86
     },
     "865250b3888ed2124358c337f4aeb890e56b686cb655dabcfd2a3461945cf610": {
       "dtype": "fp16",
@@ -126,17 +115,6 @@
       "non_portable_cluster_size_allowed": true,
       "target_arch": "sm_100a",
       "target_sm": 100
-    },
-    "86def1a22210e6fee06fb5e2d0db40389af84c53ef316cdb228f41220b238c32": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 98304,
-      "image_sha256": "7858263333e2a4b83a0f6c9155cc5f0b5937bbeb7a243df0b24f295f3e516c7e",
-      "image_size": 32928,
-      "kernel_sm": 80,
-      "kernel_symbol": "c746002860d5e44d03ba65167323bf8d86d239431fe5b798a237b351d636b71a",
-      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
-      "target_arch": "sm_86",
-      "target_sm": 86
     },
     "87507be18e6ffa1dcf665389cf3038384ee5969e0e64e2dfc5629e36ad0c94cc": {
       "dtype": "fp16",
@@ -208,17 +186,6 @@
       "non_portable_cluster_size_allowed": true,
       "target_arch": "sm_103a",
       "target_sm": 103
-    },
-    "8efc2fbce4f63f643c651ec211d464b3644462c69c741ef620e84146f25278e6": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 131072,
-      "image_sha256": "31e7885abfb4098cbf22b7a9bec81f3190ee59254f7886fc7ee5512ddea9af33",
-      "image_size": 25760,
-      "kernel_sm": 80,
-      "kernel_symbol": "c746002860d5e44d03ba65167323bf8d86d239431fe5b798a237b351d636b71a",
-      "launch_abi": "dual_gemm_x0_x1_sm80_residual_v1",
-      "target_arch": "sm_80",
-      "target_sm": 80
     },
     "8f7205f8dde8556543e115251bdc01f2656075457d38721122039836ccb2c3bf": {
       "dtype": "bf16",
@@ -404,7 +371,7 @@
       "variant_id": "80d6b1c4753599048b38"
     },
     {
-      "executable": "ec2432b68b38e86f76d0b4fdbbfeaaa5540789f816ae51ac24e8e30ebb3a9019",
+      "executable": "aa7346e0fe64d511d58ccf0991fa9e3881612ee2dcb1171e67d5f69436921b1b",
       "runtime_metadata": {
         "K": 128,
         "K1": 128,
@@ -438,7 +405,7 @@
       "variant_id": "8153fb74a120490e6b04"
     },
     {
-      "executable": "a495c8c13e9ea1b6509c99a77a3fe1866fb26c570d2b2413bb12ba8519a4cc05",
+      "executable": "773bd716261c49661930bbe3f12767438281895fcadaa67f78f88f3a6fe8d0fe",
       "runtime_metadata": {
         "K": 384,
         "K1": 256,
@@ -472,7 +439,7 @@
       "variant_id": "81c3001bda4e3936331e"
     },
     {
-      "executable": "f84aad2bc5ecbde0028dc80dc5d73702f322ecefc09cd45188a2bc51cc8e82cc",
+      "executable": "d3ef94e6193a6c472401a65a2c33a95a835a3e1e3a64788d6be84c97ddd5e964",
       "runtime_metadata": {
         "K": 128,
         "K1": 128,
@@ -808,7 +775,7 @@
       "variant_id": "8396bca02e7ef49ad76e"
     },
     {
-      "executable": "0b32cd11c1b47bb5ca037c0246c353ae899d695c39c42faa22f3f4bcfa6643dd",
+      "executable": "3dbb4e5189fdef26ae5151d2b41f7c1240fe90494b59df04891d6ee79ac4aa77",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -1161,7 +1128,7 @@
       "variant_id": "84eac6f7445972ff8f7a"
     },
     {
-      "executable": "0727709770a6bd81c7ea2ec79596e3db29c1aa1f0db0a0dd37c96b20e546288e",
+      "executable": "2ee68b1eaa5ba195130654c6a88bd78f8b19b848a530ff9dc79dcff2b0ab3c23",
       "runtime_metadata": {
         "K": 512,
         "K1": 256,
@@ -1531,7 +1498,7 @@
       "variant_id": "871696c14b80b030f803"
     },
     {
-      "executable": "50e0e73e7b6231ce792642c7a7d2301cd799948a3acc8c453fff6bc00e60e879",
+      "executable": "98058d3ae0f19b34249dd0341964863feb56e2df00da491e84bb1a42a6ad245c",
       "runtime_metadata": {
         "K": 384,
         "K1": 256,
@@ -1548,7 +1515,7 @@
       "variant_id": "871e504a6ed9d99a1a84"
     },
     {
-      "executable": "ed240669c44287926cf1c6fa04c67127c72d6bbb825faeddde3450e60e2de100",
+      "executable": "0f11a06af8804336652848cc4721e1d0fe119aefc1dde0ff6f275cd3b9f96f50",
       "runtime_metadata": {
         "K": 128,
         "K1": 128,
@@ -1716,7 +1683,7 @@
       "variant_id": "87807c64bef3d21ee7a3"
     },
     {
-      "executable": "aa609f2078d3042ef59a152d50e2357bc6fa97c0c95b107b3d7ae8e8dd77c6ca",
+      "executable": "25288b7ef324364885f400af1fc3bc814f9e1dfb5e60ee07bc69783eea31aa7e",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -1750,7 +1717,7 @@
       "variant_id": "87be9cd24d3c0b8e0c6e"
     },
     {
-      "executable": "e61a03da81ea20684a8e871f964d2f842e74a0e81d48854c970250c825ef2b5c",
+      "executable": "f439d99cf580402bdd227a68526590944b0140167c1a419a199fd3e0318ba6f5",
       "runtime_metadata": {
         "K": 128,
         "K1": 128,
@@ -1935,7 +1902,7 @@
       "variant_id": "8844a0e86eaa6f5d4af6"
     },
     {
-      "executable": "e61a03da81ea20684a8e871f964d2f842e74a0e81d48854c970250c825ef2b5c",
+      "executable": "f439d99cf580402bdd227a68526590944b0140167c1a419a199fd3e0318ba6f5",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -2305,7 +2272,7 @@
       "variant_id": "88f25172e4dd73b4e6bc"
     },
     {
-      "executable": "e61a03da81ea20684a8e871f964d2f842e74a0e81d48854c970250c825ef2b5c",
+      "executable": "f439d99cf580402bdd227a68526590944b0140167c1a419a199fd3e0318ba6f5",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -2322,7 +2289,7 @@
       "variant_id": "895b4e38705d9a2f4980"
     },
     {
-      "executable": "134a8e9e71802daf303c669ffb15be3653799ebe2c0da10108675c92a7ce7f64",
+      "executable": "e290171eb3ae626a57fbd9f2a6f7ab1984f8395d7cc143e0c04baf1b098698bd",
       "runtime_metadata": {
         "K": 384,
         "K1": 256,
@@ -2558,7 +2525,7 @@
       "variant_id": "8b42547bb85c2bcbe398"
     },
     {
-      "executable": "c8492933a3c8ae666e7447c52aea0de763c5e3235f2e4db8072db9c5448c3cbc",
+      "executable": "0b83365a3d6dd8c63cbc815558e702a90cd941a5e5a5ca140aba0b1c7afe7b33",
       "runtime_metadata": {
         "K": 512,
         "K1": 256,
@@ -2928,7 +2895,7 @@
       "variant_id": "8e5fb71f0058c3739d1e"
     },
     {
-      "executable": "50e0e73e7b6231ce792642c7a7d2301cd799948a3acc8c453fff6bc00e60e879",
+      "executable": "98058d3ae0f19b34249dd0341964863feb56e2df00da491e84bb1a42a6ad245c",
       "runtime_metadata": {
         "K": 512,
         "K1": 256,
@@ -3096,7 +3063,7 @@
       "variant_id": "8f20d9aaca8638f30bd2"
     },
     {
-      "executable": "0468ba1f8da022b3c748b9dc921a93e6a88fea5780b24937d74df074ee0e89b0",
+      "executable": "fd103b3937a94a87f2f341f5026764289502643da38815623bc714449eaadd61",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -3113,7 +3080,7 @@
       "variant_id": "8f268ef6e7e8e46d5e76"
     },
     {
-      "executable": "b4ddc1b1a8269bdf3c4ecdc945b48624d5226df9202df90ad38be4dbfbbec063",
+      "executable": "6e846227ab3863951f3642af8c101ed091a7695247b2f1b441776154aac897f7",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -3130,7 +3097,7 @@
       "variant_id": "8f2e9fc67e5c384b1936"
     },
     {
-      "executable": "e61a03da81ea20684a8e871f964d2f842e74a0e81d48854c970250c825ef2b5c",
+      "executable": "f439d99cf580402bdd227a68526590944b0140167c1a419a199fd3e0318ba6f5",
       "runtime_metadata": {
         "K": 256,
         "K1": 256,
@@ -3147,7 +3114,7 @@
       "variant_id": "8f989a170c1912e881de"
     },
     {
-      "executable": "0a8a483e29c1b20e3627fa15470b95d5fcd7dc9b05dd9ca4f271a1ee0eed22fa",
+      "executable": "e421c993c074f3cc287fff2590b4aea548cb46e0e59a8e321cd9e9a59c61cdc4",
       "runtime_metadata": {
         "K": 128,
         "K1": 128,
@@ -3164,7 +3131,7 @@
       "variant_id": "8fd9e879cc683b3ef881"
     },
     {
-      "executable": "64675409f980988ce7c0b04c4ef3963dc88aeb5349ceb66e6dc3e2437aa89a07",
+      "executable": "fd826e2058602586c7e80892e34456e623e8d1de925deeac34f4b2d46af7d68a",
       "runtime_metadata": {
         "K": 512,
         "K1": 256,

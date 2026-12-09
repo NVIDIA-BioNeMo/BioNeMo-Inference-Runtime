@@ -282,6 +282,25 @@ Distribution compliance material is available here:
 - [Gemmi 0.7.5 corresponding source][gemmi-source], licensed under MPL-2.0 or
   LGPL-3.0-or-later; BioIR distributes it under the MPL-2.0 option
 
+### Git submodules
+
+This repository declares four git submodules in [`.gitmodules`](.gitmodules).
+One provides headers compiled into the released extension, while the other three
+are reference-test submodules not bundled in the released wheel:
+
+- `3rdparty/cutlass` — <https://github.com/NVIDIA/cutlass.git> — BSD-3-Clause
+  (compiled into the released extension)
+- `3rdparty/openfold-3` — <https://github.com/aqlaboratory/openfold-3.git> —
+  Apache-2.0 (reference-test submodule)
+- `3rdparty/protenix` — <https://github.com/bytedance/Protenix.git> —
+  Apache-2.0 (reference-test submodule)
+- `3rdparty/RFD4-Proteina` —
+  <https://github.com/RosettaCommons/RFD4-Proteina.git> — BSD-3-Clause
+  (reference-test submodule)
+
+See [`THIRD_PARTY_NOTICES.md`][third-party-notices] for full provenance and
+distribution details.
+
 ## Notice and Disclaimer
 
 The following notice applies to separately downloaded components, including

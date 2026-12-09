@@ -116,7 +116,7 @@ class ConditionedTransitionMlpOp:
         elif out.shape != a.shape or out.dtype != a.dtype or out.get_device() != device or not out.is_contiguous():
             return None
         a_rows, out_rows = a.view(rows, width), out.view(rows, width)
-        if not all(_rows_aligned(t) for t in (a_rows, out_rows, cond)):
+        if not all(_rows_aligned(t) for t in (a_rows, out_rows, cond, w1, w2)):
             return None
         return out if self.backend.run(a_rows, w1, w2, cond, out_rows, width, hidden, self.activation) else None
 

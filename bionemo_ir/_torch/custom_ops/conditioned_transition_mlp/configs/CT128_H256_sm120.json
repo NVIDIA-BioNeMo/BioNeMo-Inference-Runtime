@@ -1,0 +1,116 @@
+{
+  "kernel_abi": "sm120",
+  "kernel_variant": "single",
+  "configs": {
+    "silu_gate": {
+      "min_rows": 1,
+      "variants": {
+        "tiny_direct": {
+          "variant": 0,
+          "bm": 32,
+          "bh": 128,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 2,
+          "warp_m": 2,
+          "warp_n": 4,
+          "blocks_per_sm": 2,
+          "input_impl": "single_stage",
+          "handoff_impl": "smem_staged",
+          "tile_impl": "row_major",
+          "grid_impl": "direct"
+        },
+        "small_direct": {
+          "variant": 1,
+          "bm": 64,
+          "bh": 128,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 3,
+          "warp_m": 4,
+          "warp_n": 4,
+          "blocks_per_sm": 1,
+          "input_impl": "single_stage",
+          "handoff_impl": "smem_staged",
+          "tile_impl": "row_major",
+          "grid_impl": "direct"
+        },
+        "base": {
+          "variant": 2,
+          "bm": 64,
+          "bh": 64,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 3,
+          "warp_m": 4,
+          "warp_n": 2,
+          "blocks_per_sm": 2,
+          "input_impl": "single_stage",
+          "handoff_impl": "smem_staged",
+          "tile_impl": "sample_grouped",
+          "grid_impl": "persistent"
+        }
+      },
+      "dispatch": [
+        {"max_rows_per_sm": 28, "tile": "tiny_direct"},
+        {"max_rows_per_sm": 40, "tile": "small_direct"},
+        {"max_rows_per_sm": null, "tile": "base"}
+      ]
+    },
+    "silu_gate_3way": {
+      "min_rows": 1,
+      "variants": {
+        "tiny_direct": {
+          "variant": 0,
+          "bm": 32,
+          "bh": 128,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 2,
+          "warp_m": 2,
+          "warp_n": 4,
+          "blocks_per_sm": 2,
+          "input_impl": "single_stage",
+          "handoff_impl": "smem_staged",
+          "tile_impl": "row_major",
+          "grid_impl": "direct"
+        },
+        "small_direct": {
+          "variant": 1,
+          "bm": 64,
+          "bh": 128,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 3,
+          "warp_m": 4,
+          "warp_n": 4,
+          "blocks_per_sm": 1,
+          "input_impl": "single_stage",
+          "handoff_impl": "smem_staged",
+          "tile_impl": "row_major",
+          "grid_impl": "direct"
+        },
+        "base": {
+          "variant": 2,
+          "bm": 128,
+          "bh": 64,
+          "bk": 64,
+          "bn_o": 64,
+          "w_stages": 4,
+          "warp_m": 8,
+          "warp_n": 1,
+          "blocks_per_sm": 1,
+          "input_impl": "double_stage",
+          "handoff_impl": "reg_staged",
+          "tile_impl": "sample_grouped",
+          "grid_impl": "persistent"
+        }
+      },
+      "dispatch": [
+        {"max_rows_per_sm": 24, "tile": "tiny_direct"},
+        {"max_rows_per_sm": 64, "tile": "small_direct"},
+        {"max_rows_per_sm": null, "tile": "base"}
+      ]
+    }
+  }
+}

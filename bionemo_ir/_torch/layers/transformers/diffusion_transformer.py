@@ -318,13 +318,17 @@ class _WindowAttentionLayers:
 
 
 class TokenLayerConditioning(NamedTuple):
-    """One token layer's AdaLN halves and output-gate logits, projected for all layers at once."""
+    """One token layer's AdaLN halves and output-gate logits, projected for all layers at once.
+
+    ``transition_cond`` optionally holds the fused transition table for one batch item.
+    """
 
     attn_scale: torch.Tensor
     attn_shift: torch.Tensor
     attn_gate: torch.Tensor
     transition_scale: torch.Tensor
     transition_shift: torch.Tensor
+    transition_cond: torch.Tensor | None = None
 
 
 class _TokenConditioningLayers:
@@ -426,14 +430,23 @@ class _TokenConditioningLayers:
         gates = torch.addmm(b_gate, rows, w_gate).view(*lead, -1)
         dim = w_gate.shape[-1] // len(self.layers)
         conditioning = []
-        for i in range(len(self.layers)):
+        for i, layer in enumerate(self.layers):
             # Layer i's attention AdaLN, then its transition AdaLN, each a scale half and a shift half.
             attn_scale, attn_shift, transition_scale, transition_shift = adaln[
                 ..., 4 * i * dim : 4 * (i + 1) * dim
             ].split(dim, dim=-1)
+            # The fused table broadcasts over samples of one batch item, as row r % atoms.
+            transition_cond = (
+                layer.transition.fused_condition(s, transition_scale, transition_shift) if s.shape[0] == 1 else None
+            )
             conditioning.append(
                 TokenLayerConditioning(
-                    attn_scale, attn_shift, gates[..., i * dim : (i + 1) * dim], transition_scale, transition_shift
+                    attn_scale,
+                    attn_shift,
+                    gates[..., i * dim : (i + 1) * dim],
+                    transition_scale,
+                    transition_shift,
+                    transition_cond,
                 )
             )
         return conditioning
@@ -819,6 +832,10 @@ def _conditioned_token_layer(
     )
     # ConditionedTransitionBlock.forward with its AdaLN projection precomputed.
     transition = layer.transition
+    if conditioning.transition_cond is not None:
+        out = transition.run_fused(a, conditioning.transition_cond)
+        if out is not None:
+            return out
     t = transition.adaln.normalize(
         a, conditioning.transition_scale, conditioning.transition_shift, buffers=buffers, buffer_key="dit_bsd_scratch"
     )

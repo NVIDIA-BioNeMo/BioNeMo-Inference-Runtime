@@ -32,8 +32,8 @@ from bionemo_ir._torch.utils.kernel import (
 class ConditionedTransitionMlpCubinExecutable(CuTeDSLKernelLibraryExecutable):
     """Launch one packaged config through the C++ launcher, with the source executable's call ABI.
 
-    The library keys a shape's images by the activation (the 2-way or 3-way SwiGLU), ``cond_stage`` (the conditioning
-    staged in shared memory) and ``samples`` (sample-major tiles of that many samples; 0 for row tiles).
+    The library keys a shape's images by the activation (the 2-way or 3-way SwiGLU), ``cond_stage``, ``samples``,
+    ``stage`` (0 for single-kernel images, 1..3 for SM120 wide-width pipeline stages), and ``variant``.
     """
 
     def __init__(
@@ -46,15 +46,22 @@ class ConditionedTransitionMlpCubinExecutable(CuTeDSLKernelLibraryExecutable):
         three_way: bool,
         cond_stage: bool,
         samples: int,
+        stage: int = 0,
+        variant: int = 0,
     ) -> None:
         try:
-            config = launcher.make_kernel_config(
-                target_sm, launcher.DType.BFLOAT16, width, hidden, three_way, cond_stage, samples
-            )
+            if stage == 0 and variant == 0:
+                config = launcher.make_kernel_config(
+                    target_sm, launcher.DType.BFLOAT16, width, hidden, three_way, cond_stage, samples
+                )
+            else:
+                config = launcher.make_kernel_config(
+                    target_sm, launcher.DType.BFLOAT16, width, hidden, three_way, cond_stage, samples, stage, variant
+                )
         except (IndexError, RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
                 f"No conditioned transition CUBIN for SM{target_sm}, width={width}, hidden={hidden}, "
-                f"three_way={three_way}, cond_stage={cond_stage}, samples={samples}"
+                f"three_way={three_way}, cond_stage={cond_stage}, samples={samples}, stage={stage}, variant={variant}"
             ) from error
         self._kernel_library = kernel_library
         self._launcher = launcher
@@ -71,4 +78,35 @@ class ConditionedTransitionMlpCubinExecutable(CuTeDSLKernelLibraryExecutable):
         params.cond = tensor_s2_d1(library, cond)
         params.output = tensor_s2_d1(library, output)
         params.stream = current_stream_handle(x)
+        self._launcher.launch(self._config, params)
+
+    def launch_stage0(self, a: torch.Tensor, cond: torch.Tensor, u: torch.Tensor) -> None:
+        library = self._kernel_library
+        params = self._launcher.LaunchParams()
+        params.x = tensor_s2_d1(library, a)
+        params.cond = tensor_s2_d1(library, cond)
+        params.output = tensor_s2_d1(library, u)
+        params.stream = current_stream_handle(a)
+        self._launcher.launch(self._config, params)
+
+    def launch_stage1(self, u: torch.Tensor, w1: torch.Tensor, h: torch.Tensor) -> None:
+        library = self._kernel_library
+        params = self._launcher.LaunchParams()
+        params.x = tensor_s2_d1(library, u)
+        params.w1 = tensor_s2_d1(library, w1)
+        params.output = tensor_s2_d1(library, h)
+        params.stream = current_stream_handle(u)
+        self._launcher.launch(self._config, params)
+
+    def launch_stage2(
+        self, h: torch.Tensor, w2: torch.Tensor, residual: torch.Tensor, cond: torch.Tensor, output: torch.Tensor
+    ) -> None:
+        library = self._kernel_library
+        params = self._launcher.LaunchParams()
+        params.x = tensor_s2_d1(library, h)
+        params.w2 = tensor_s2_d1(library, w2)
+        params.residual = tensor_s2_d1(library, residual)
+        params.cond = tensor_s2_d1(library, cond)
+        params.output = tensor_s2_d1(library, output)
+        params.stream = current_stream_handle(h)
         self._launcher.launch(self._config, params)

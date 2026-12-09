@@ -1066,6 +1066,117 @@ def test_conditioned_transition_registry_keeps_row_and_sample_major_maps(
     assert "bool is_three_way;" in header and "bool cond_stage;" in header and "std::uint32_t samples;" in header
     assert source.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == 4
     assert ("{64U, 24U, 1U, 1U, 1U}" if samples else "{64U, 128U, 1U, 1U, 1U}") in source
+    # Legacy SM100 records omit stage/variant/tile_n/tile_k/blocks_per_sm/is_persistent; stage defaults to 0.
+    assert "    512U,\n    0U,\n    0U,\n    0U,\n    0U,\n    1U,\n    false,\n" in source
+
+
+_SM120_CONDITIONED_TRANSITION_STAGES = [
+    (0, "conditioned_transition_mlp_sm120_v1", ("x", "w1", "w2", "output"), 50176),
+    (1, "conditioned_transition_mlp_sm120_stage0_v1", (), 0),
+    (2, "conditioned_transition_mlp_sm120_stage1_v1", ("x", "w1", "output"), 82944),
+    (3, "conditioned_transition_mlp_sm120_stage2_v1", ("x", "w2", "output"), 91136),
+]
+
+
+def _conditioned_transition_sm120_metadata(stage: int, operands: tuple[str, ...], smem_bytes: int) -> dict[str, object]:
+    tma_2d = {**_tma_descriptor("bf16", 2), "global_dim_order": [1, 0], "box_dims": [64, 64]}
+    return {
+        "dynamic_smem_bytes": smem_bytes,
+        "non_portable_cluster_size_allowed": False,
+        "is_bfloat16": True,
+        "width": 128 if stage == 0 else 768,
+        "hidden": 256 if stage == 0 else 1536,
+        "is_three_way": False,
+        "cond_stage": False,
+        "samples": 0,
+        "tile_m": 8 if stage == 1 else 64,
+        "tile_atoms": 8 if stage == 1 else 0,
+        "num_threads": 256,
+        "stage": stage,
+        "variant": 0,
+        "tile_n": 0 if stage in (0, 1) else 64,
+        "tile_k": 0 if stage in (0, 1) else 64,
+        "blocks_per_sm": 2,
+        "is_persistent": stage != 0,
+        "sm100_launch": {
+            "block_dims": [256, 1, 1],
+            "cluster_dims": [1, 1, 1],
+            "cluster_scheduling_policy": "default",
+            "tma_descriptors": {name: dict(tma_2d) for name in operands},
+        },
+    }
+
+
+@pytest.mark.parametrize(("stage", "launch_abi", "operands", "smem_bytes"), _SM120_CONDITIONED_TRANSITION_STAGES)
+def test_conditioned_transition_sm120_stages_materialize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: int,
+    launch_abi: str,
+    operands: tuple[str, ...],
+    smem_bytes: int,
+) -> None:
+    """Every SM120 conditioned transition ABI (single kernel and 3-stage pipeline) validates and materializes."""
+    family = "conditioned_transition_mlp"
+    metadata = _conditioned_transition_sm120_metadata(stage, operands, smem_bytes)
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", lambda *_args: metadata.copy())
+    index = _write_case(tmp_path / "source", family, target_sm=120, kernel_sm=120, launch_abi=launch_abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    header = (result.output_dir / f"{family}_registry.h").read_text()
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+
+    for field in ("stage", "variant", "tile_n", "tile_k", "blocks_per_sm"):
+        assert f"std::uint32_t {field};" in header
+    assert "bool is_persistent;" in header
+    assert source.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == len(operands)
+
+
+@pytest.mark.parametrize(("stage", "launch_abi", "operands", "smem_bytes"), _SM120_CONDITIONED_TRANSITION_STAGES)
+def test_conditioned_transition_sm120_rejects_missing_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stage: int,
+    launch_abi: str,
+    operands: tuple[str, ...],
+    smem_bytes: int,
+) -> None:
+    """SM120 conditioned transition records must state stage explicitly rather than inheriting the SM100 default."""
+    family = "conditioned_transition_mlp"
+    metadata = _conditioned_transition_sm120_metadata(stage, operands, smem_bytes)
+    metadata.pop("stage")
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", lambda *_args: metadata.copy())
+    index = _write_case(tmp_path / "source", family, target_sm=120, kernel_sm=120, launch_abi=launch_abi)
+    with pytest.raises(materializer.MaterializationError, match=r"missing=\['stage'\]"):
+        materializer.verify_packs([(family, index)])
+
+
+@pytest.mark.parametrize(
+    ("expected_stage", "launch_abi", "operands", "smem_bytes", "wrong_stage"),
+    [
+        (stage, launch_abi, operands, smem_bytes, (stage + 1) % 4)
+        for stage, launch_abi, operands, smem_bytes in _SM120_CONDITIONED_TRANSITION_STAGES
+    ],
+)
+def test_conditioned_transition_sm120_rejects_mismatched_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    expected_stage: int,
+    launch_abi: str,
+    operands: tuple[str, ...],
+    smem_bytes: int,
+    wrong_stage: int,
+) -> None:
+    """SM120 conditioned transition records must carry the stage encoded in their launch_abi."""
+    family = "conditioned_transition_mlp"
+    metadata = _conditioned_transition_sm120_metadata(expected_stage, operands, smem_bytes)
+    metadata["stage"] = wrong_stage
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", lambda *_args: metadata.copy())
+    index = _write_case(tmp_path / "source", family, target_sm=120, kernel_sm=120, launch_abi=launch_abi)
+    with pytest.raises(
+        materializer.MaterializationError,
+        match=rf"stage must be {expected_stage} for launch_abi {launch_abi!r}, got {wrong_stage}",
+    ):
+        materializer.verify_packs([(family, index)])
 
 
 @pytest.mark.parametrize("with_output", (False, True))

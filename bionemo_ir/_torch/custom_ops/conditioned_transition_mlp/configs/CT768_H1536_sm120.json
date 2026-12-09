@@ -1,0 +1,331 @@
+{
+  "kernel_abi": "sm120",
+  "kernel_variant": "staged",
+  "configs": {
+    "silu_gate": {
+      "min_rows": 1,
+      "stage0": {
+        "variants": {
+          "ag_w8": {
+            "variant": 0,
+            "sched_impl": "atom_grouped",
+            "warps_per_cta": 8,
+            "grid_impl": "direct",
+            "preload_cond": true,
+            "blocks_per_sm": 3
+          },
+          "ag_w4": {
+            "variant": 1,
+            "sched_impl": "atom_grouped",
+            "warps_per_cta": 4,
+            "grid_impl": "direct",
+            "preload_cond": true,
+            "blocks_per_sm": 6
+          },
+          "rf_w8_p": {
+            "variant": 2,
+            "sched_impl": "row_fastdiv",
+            "warps_per_cta": 8,
+            "grid_impl": "persistent",
+            "preload_cond": true,
+            "blocks_per_sm": 4
+          }
+        },
+        "dispatch": [
+          {"min_samples": 2, "min_atoms_per_sm": 9, "bucket": "ag_w8"},
+          {"min_samples": 2, "min_atoms_per_sm": 5, "bucket": "ag_w4"},
+          {"min_samples": 1, "min_atoms": 1, "bucket": "rf_w8_p"}
+        ]
+      },
+      "stage1": {
+        "variants": {
+          "small_2cta": {
+            "variant": 0,
+            "bm": 64,
+            "bn": 64,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 2,
+            "warp_n": 2,
+            "blocks_per_sm": 2,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "aliased",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          },
+          "med": {
+            "variant": 1,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          },
+          "large": {
+            "variant": 2,
+            "bm": 128,
+            "bn": 128,
+            "bk": 32,
+            "stages": 3,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          }
+        },
+        "dispatch_mode": "wave_ratio",
+        "wave_ratio": {
+          "small_m_tile": 64,
+          "small_n_tiles": 24,
+          "small_max_waves": 2,
+          "small_bucket": "small_2cta",
+          "m_tile": 128,
+          "med_n_tiles": 24,
+          "large_n_tiles": 12,
+          "large_weight_num": 194,
+          "large_weight_den": 100,
+          "large_bucket": "large",
+          "med_bucket": "med"
+        }
+      },
+      "stage2": {
+        "variants": {
+          "small_n64_reg": {
+            "variant": 0,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 3,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "reg_f32",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          },
+          "small_n64_vec": {
+            "variant": 1,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 3,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "vec_smem",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          },
+          "large": {
+            "variant": 2,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "vec_smem",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          }
+        },
+        "dispatch_mode": "wave_ratio",
+        "wave_ratio": {
+          "m_tile": 128,
+          "med_n_tiles": 12,
+          "large_n_tiles": 6,
+          "large_weight_num": 166,
+          "large_weight_den": 100,
+          "reg_max_occ_num": 6,
+          "reg_max_occ_den": 10,
+          "reg_bucket": "small_n64_reg",
+          "med_bucket": "small_n64_vec",
+          "large_bucket": "large"
+        }
+      }
+    },
+    "silu_gate_3way": {
+      "min_rows": 1,
+      "stage0": {
+        "variants": {
+          "ag_w8": {
+            "variant": 0,
+            "sched_impl": "atom_grouped",
+            "warps_per_cta": 8,
+            "grid_impl": "direct",
+            "preload_cond": true,
+            "blocks_per_sm": 3
+          },
+          "ag_w4": {
+            "variant": 1,
+            "sched_impl": "atom_grouped",
+            "warps_per_cta": 4,
+            "grid_impl": "direct",
+            "preload_cond": true,
+            "blocks_per_sm": 6
+          },
+          "rf_w8_p": {
+            "variant": 2,
+            "sched_impl": "row_fastdiv",
+            "warps_per_cta": 8,
+            "grid_impl": "persistent",
+            "preload_cond": true,
+            "blocks_per_sm": 4
+          }
+        },
+        "dispatch": [
+          {"min_samples": 2, "min_atoms_per_sm": 9, "bucket": "ag_w8"},
+          {"min_samples": 2, "min_atoms_per_sm": 5, "bucket": "ag_w4"},
+          {"min_samples": 1, "min_atoms": 1, "bucket": "rf_w8_p"}
+        ]
+      },
+      "stage1": {
+        "variants": {
+          "tiny_1cta": {
+            "variant": 0,
+            "bm": 64,
+            "bn": 64,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          },
+          "small_2cta": {
+            "variant": 1,
+            "bm": 64,
+            "bn": 64,
+            "bk": 32,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 2,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          },
+          "large": {
+            "variant": 2,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "group_m": 4,
+            "grid_impl": "persistent"
+          }
+        },
+        "dispatch_mode": "wave_3way",
+        "wave_3way": {
+          "small_m_tile": 64,
+          "small_n_tiles": 24,
+          "small_max_waves": 3,
+          "large_m_tile": 128,
+          "large_n_tiles": 24,
+          "tiny_bucket": "tiny_1cta",
+          "small_bucket": "small_2cta",
+          "large_bucket": "large"
+        }
+      },
+      "stage2": {
+        "variants": {
+          "small_n64_reg": {
+            "variant": 0,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 3,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "reg_f32",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          },
+          "small_n64_vec": {
+            "variant": 1,
+            "bm": 128,
+            "bn": 64,
+            "bk": 64,
+            "stages": 3,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "vec_smem",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          },
+          "large": {
+            "variant": 2,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
+            "stages": 2,
+            "warp_m": 4,
+            "warp_n": 2,
+            "blocks_per_sm": 1,
+            "epi_n": 64,
+            "epi_stages": 1,
+            "epilogue_smem_impl": "disjoint",
+            "epilogue_impl": "vec_smem",
+            "group_m": 1,
+            "grid_impl": "persistent"
+          }
+        },
+        "dispatch_mode": "wave_ratio",
+        "wave_ratio": {
+          "m_tile": 128,
+          "med_n_tiles": 12,
+          "large_n_tiles": 6,
+          "large_weight_num": 166,
+          "large_weight_den": 100,
+          "reg_max_occ_num": 6,
+          "reg_max_occ_den": 10,
+          "reg_bucket": "small_n64_reg",
+          "med_bucket": "small_n64_vec",
+          "large_bucket": "large"
+        }
+      }
+    }
+  }
+}

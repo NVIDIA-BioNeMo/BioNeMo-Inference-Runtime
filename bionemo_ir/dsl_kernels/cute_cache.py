@@ -620,6 +620,16 @@ class CuteKernelCache(KernelCacheBase):
                 _release_compile(sha)
         return executable
 
+    def release_compile_claim(self, key: tuple) -> None:
+        """Release any held inter-process compile lock for ``key`` when compilation aborts."""
+        if not CACHE_ENABLED:
+            return
+        try:
+            sha = _key_to_hash(key)
+        except Exception:
+            return
+        _release_compile(sha)
+
     @staticmethod
     def _load_object(cache_path: Path, sha: str) -> Any | None:
         try:

@@ -111,6 +111,7 @@ _CUTEDSL_OP_SUPPORTED_SM: "dict[str, tuple[int, ...]]" = {
     "pairwise_attention": (80, 86, 89, 90, 100, 103, 107, 120),
     "triangle_attention": (80, 86, 89, 90, 100, 103, 107, 120),
     "transition_mlp": (80, 86, 89, 90, 100, 103),
+    "conditioned_transition_mlp": (100, 103, 107, 120),
 }
 
 CUTEDSL_TEST_MODES_ENV = "BIOIR_TEST_CUTEDSL_MODES"

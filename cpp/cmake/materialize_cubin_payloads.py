@@ -83,6 +83,13 @@ _PREVIOUS_FAMILIES = frozenset(
 # Families whose images on a ``*_mask_ptr_v1`` launch ABI take the row mask as a nullable pointer, so one image
 # serves both mask states.
 _NULLABLE_MASK_FAMILIES = frozenset({"dual_gemm_x_x", "transition_mlp"})
+# SM120 conditioned_transition_mlp launch ABIs encode the pipeline stage (0 = single-kernel, 1..3 = wide stages).
+_CONDITIONED_TRANSITION_SM120_STAGE_BY_ABI: dict[str, int] = {
+    "conditioned_transition_mlp_sm120_v1": 0,
+    "conditioned_transition_mlp_sm120_stage0_v1": 1,
+    "conditioned_transition_mlp_sm120_stage1_v1": 2,
+    "conditioned_transition_mlp_sm120_stage2_v1": 3,
+}
 _BF16_ONLY_FAMILIES = frozenset(
     {
         "conditioned_transition_mlp",
@@ -155,7 +162,9 @@ class _Field:
     one the axis had before it was nameable. ``default_by`` does the same from a
     closed table keyed by a sibling's value, for a field whose value differed
     between the already-published images: an image outside the table must carry
-    the field itself. The generated C++ member is always present.
+    the field itself. ``default_unless_kernel_sms`` restricts ``default`` so
+    images for listed kernel SMs must carry the field explicitly instead of
+    inheriting the legacy constant. The generated C++ member is always present.
     """
 
     name: str
@@ -165,6 +174,7 @@ class _Field:
     default_from: str | None = None
     default: object = _NO_DEFAULT
     default_by: tuple[str, tuple[tuple[object, object], ...]] | None = None
+    default_unless_kernel_sms: tuple[int, ...] = ()
 
     @property
     def from_metadata(self) -> bool:
@@ -223,6 +233,16 @@ class _Sm100Spec:
     fp16_operands: tuple[tuple[str, str], ...] = ()
     # The exact (operand, rank) pairs when a single-CTA SM120 ABI uses the same geometry record.
     sm120: tuple[tuple[str, int], ...] = ()
+    # Per-launch-ABI (operand, rank) pairs when a family ships several SM120 ABIs with distinct map sets.
+    sm120_by_abi: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
+
+    def sm120_operands(self, launch_abi: str) -> tuple[tuple[str, int], ...] | None:
+        if self.sm120_by_abi:
+            for abi, operands in self.sm120_by_abi:
+                if abi == launch_abi:
+                    return operands
+            return None
+        return self.sm120 or None
 
     @property
     def declared_operands(self) -> tuple[str, ...]:
@@ -542,13 +562,39 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("cond_stage", _BOOL, "bool cond_stage;"),
             # The samples of a sample-major image's tiles; 0 for row tiles.
             _Field("samples", _COUNT, "std::uint32_t samples;", suffix="U"),
-            # Rows of a CTA pair's row tile, and atoms of its sample-major tile (0 for row tiles).
+            # Rows of a CTA pair's row tile (or SM120 tile_m / stage0 warps), and atoms of a sample-major/atom tile.
             _Field("tile_m", _POSITIVE, "std::uint32_t tile_m;", suffix="U"),
             _Field("tile_atoms", _COUNT, "std::uint32_t tile_atoms;", suffix="U"),
             _Field("num_threads", _POSITIVE, "std::uint32_t num_threads;", suffix="U"),
+            # SM120 pipeline stage (0 = single-kernel SM100/SM120, 1..3 = wide-width stages) and dispatch variant.
+            # Legacy SM100 records predate the field and default to 0; SM120 records must state stage explicitly.
+            _Field(
+                "stage",
+                _COUNT,
+                "std::uint32_t stage;",
+                suffix="U",
+                default=0,
+                default_unless_kernel_sms=(120,),
+            ),
+            _Field("variant", _COUNT, "std::uint32_t variant;", suffix="U", default=0),
+            _Field("tile_n", _COUNT, "std::uint32_t tile_n;", suffix="U", default=0),
+            _Field("tile_k", _COUNT, "std::uint32_t tile_k;", suffix="U", default=0),
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("is_persistent", _BOOL, "bool is_persistent;", default=False),
         ),
-        runtime_key=("is_bfloat16", "width", "hidden", "is_three_way", "cond_stage", "samples"),
-        sm100=_Sm100Spec("enabled", ("x", "w1", "w2", "output"), clusters=True, ranks=((2, 3), 4, 2, (2, 3))),
+        runtime_key=("is_bfloat16", "width", "hidden", "is_three_way", "cond_stage", "samples", "stage", "variant"),
+        sm100=_Sm100Spec(
+            "enabled",
+            ("x", "w1", "w2", "output"),
+            clusters=True,
+            ranks=((2, 3), 4, 2, (2, 3)),
+            sm120_by_abi=(
+                ("conditioned_transition_mlp_sm120_v1", (("x", 2), ("w1", 2), ("w2", 2), ("output", 2))),
+                ("conditioned_transition_mlp_sm120_stage0_v1", ()),
+                ("conditioned_transition_mlp_sm120_stage1_v1", (("x", 2), ("w1", 2), ("output", 2))),
+                ("conditioned_transition_mlp_sm120_stage2_v1", (("x", 2), ("w2", 2), ("output", 2))),
+            ),
+        ),
     ),
     "attn_epilogue": _FamilySpec(
         fields=(
@@ -796,6 +842,8 @@ _PUBLIC_ALIAS_FIELDS: dict[str, tuple[tuple[str, int | None], ...]] = {
         ("is_three_way", None),
         ("cond_stage", None),
         ("samples", 0),
+        ("stage", 0),
+        ("variant", 0),
     ),
     "triangle_attention": (("head_dim", 1), ("packed", None)),
     "attn_epilogue": (
@@ -821,6 +869,16 @@ _PUBLIC_LEGACY_ALIAS_FIELDS = {
     ),
     # The ReLU-only images name no activation.
     "transition_mlp_w_norm": ((("width", 1), ("hidden", 1)),),
+    # The SM100-only images predate SM120's stage and variant axes.
+    "conditioned_transition_mlp": (
+        (
+            ("width", 1),
+            ("hidden", 1),
+            ("is_three_way", None),
+            ("cond_stage", None),
+            ("samples", 0),
+        ),
+    ),
 }
 _PUBLIC_ALIAS_SENTINELS = {"gated_sigmoid": "fallback_tile", "outer_product_mean": "default_config"}
 _DTYPE_CODES = {"fp16": 0, "bf16": 1, "fp32": 2}
@@ -1080,7 +1138,8 @@ def _validate_sm90_launch(spec: _Sm90Spec, value: object, where: str, dtype: str
 def _validate_sm100_launch(
     spec: _Sm100Spec, value: object, where: str, dtype: str, kernel_sm: int, launch_abi: str
 ) -> None:
-    if kernel_sm != 100 and not (spec.sm120 and kernel_sm == 120):
+    has_sm120 = bool(spec.sm120 or spec.sm120_by_abi)
+    if kernel_sm != 100 and not (has_sm120 and kernel_sm == 120):
         if value is not None:
             _fail(f"{where} must be null for a non-SM100 kernel ABI")
         return
@@ -1105,8 +1164,11 @@ def _validate_sm100_launch(
             _fail(f"{where}.cluster_scheduling_policy is unsupported")
     descriptors = _as_object(launch["tma_descriptors"], f"{where}.tma_descriptors")
     if kernel_sm == 120:
-        _exact_keys(descriptors, {name for name, _ in spec.sm120}, f"{where}.tma_descriptors")
-        for name, rank in spec.sm120:
+        expected_operands = spec.sm120_operands(launch_abi)
+        if expected_operands is None:
+            _fail(f"{where}: unsupported SM120 launch_abi {launch_abi!r}")
+        _exact_keys(descriptors, {name for name, _ in expected_operands}, f"{where}.tma_descriptors")
+        for name, rank in expected_operands:
             _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank)
         return
     recorded_optional = set(descriptors) & {name for name, _ in spec.optional}
@@ -1191,7 +1253,7 @@ def _validate_field(field: _Field, metadata: Mapping[str, object], where: str) -
         _fail(f"{at} has no validation rule for kind {field.kind!r}")
 
 
-def _apply_metadata_defaults(spec: _FamilySpec, metadata: dict[str, object]) -> None:
+def _apply_metadata_defaults(spec: _FamilySpec, metadata: dict[str, object], kernel_sm: int) -> None:
     """Fill fields whose corpus predates them, from a sibling or a constant."""
     for field in spec.fields:
         if not field.from_metadata or field.name in metadata:
@@ -1200,7 +1262,7 @@ def _apply_metadata_defaults(spec: _FamilySpec, metadata: dict[str, object]) -> 
             source = field.default_from
             if source in metadata:
                 metadata[field.name] = metadata[source]
-        elif field.default is not _NO_DEFAULT:
+        elif field.default is not _NO_DEFAULT and kernel_sm not in field.default_unless_kernel_sms:
             metadata[field.name] = field.default
         elif field.default_by is not None:
             source, table = field.default_by
@@ -1216,7 +1278,7 @@ def _apply_metadata_defaults(spec: _FamilySpec, metadata: dict[str, object]) -> 
 def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
     spec = _FAMILY_SPECS[family]
     metadata = variant.runtime_metadata
-    _apply_metadata_defaults(spec, metadata)
+    _apply_metadata_defaults(spec, metadata, variant.kernel_sm)
     _exact_keys(metadata, _COMMON_METADATA | spec.metadata_keys, where)
     _integer(metadata["dynamic_smem_bytes"], f"{where}.dynamic_smem_bytes", maximum=_UINT32_MAX)
     non_portable = _boolean(metadata["non_portable_cluster_size_allowed"], f"{where}.non_portable_cluster_size_allowed")
@@ -1255,6 +1317,14 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
         _fail(f"{where}.num_threads exceeds 1024")
     if family == "dual_gemm_x0_x1" and variant.kernel_sm == 120 and cast(int, metadata["tile_k"]) < 1:
         _fail(f"{where}.tile_k must be >= 1 for an SM120 kernel ABI")
+    if family == "conditioned_transition_mlp" and variant.kernel_sm == 120:
+        expected_stage = _CONDITIONED_TRANSITION_SM120_STAGE_BY_ABI.get(variant.launch_abi)
+        if expected_stage is None:
+            _fail(f"{where}: unsupported SM120 launch_abi {variant.launch_abi!r}")
+        if cast(int, metadata["stage"]) != expected_stage:
+            _fail(
+                f"{where}.stage must be {expected_stage} for launch_abi {variant.launch_abi!r}, got {metadata['stage']}"
+            )
 
 
 def _runtime_keys(family: str, variant: VariantRecord) -> tuple[tuple[object, ...], ...]:

@@ -45,7 +45,13 @@ void bind(nb::module_& parent)
     .def_ro("samples", &KernelSpec::samples)
     .def_ro("tile_m", &KernelSpec::tile_m)
     .def_ro("tile_atoms", &KernelSpec::tile_atoms)
-    .def_ro("num_threads", &KernelSpec::num_threads);
+    .def_ro("num_threads", &KernelSpec::num_threads)
+    .def_ro("stage", &KernelSpec::stage)
+    .def_ro("variant", &KernelSpec::variant)
+    .def_ro("tile_n", &KernelSpec::tile_n)
+    .def_ro("tile_k", &KernelSpec::tile_k)
+    .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
+    .def_ro("is_persistent", &KernelSpec::is_persistent);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -62,6 +68,7 @@ void bind(nb::module_& parent)
     .def_rw("w2", &LaunchParams::w2)
     .def_rw("cond", &LaunchParams::cond)
     .def_rw("output", &LaunchParams::output)
+    .def_rw("residual", &LaunchParams::residual)
     .def_rw("stream", &LaunchParams::stream);
 
   module.def("kernel_specs", &kernel_specs, "Return every registered conditioned transition MLP variant.");
@@ -74,7 +81,9 @@ void bind(nb::module_& parent)
     "hidden"_a,
     "is_three_way"_a,
     "cond_stage"_a,
-    "samples"_a);
+    "samples"_a,
+    "stage"_a = 0,
+    "variant"_a = 0);
   module.def(
     "launch",
     [](KernelConfig const& config, LaunchParams const& params)

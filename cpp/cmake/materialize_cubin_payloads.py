@@ -615,6 +615,9 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("bucket", _INDEX, "std::int32_t bucket;", default=0),
             # The Blackwell token kernel's 2-SM pairs rather than its 1-SM triples.
             _Field("pairs", _BOOL, "bool pairs;", default=False),
+            # SM120 occupancy target and persistent-grid flag; defaults keep earlier images valid.
+            _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("persistent", _BOOL, "bool persistent;", default=False),
         ),
         runtime_key=(
             "heads",
@@ -631,7 +634,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
         # y map; only an image with the residual encodes z, and only a gated one y.
         sm90=_Sm90Spec("is_native", ("o", "g", "w", "z", "y", "d"), ranks=(4, 3, 2, 3, 3, 3)),
         # The triangle kernel's pair maps are rank 3 and the token kernel's flat row maps rank 2. Only a gated
-        # triangle image records the output gate's y map; every other image renders it as a rank-0 map.
+        # triangle image records the output gate's y map; every other image renders it as a rank-0 map. SM120
+        # records all six rank-3/rank-2 maps so one materializer schema serves every flag set.
         sm100=_Sm100Spec(
             "enabled",
             ("o", "g", "w", "z", "d"),
@@ -639,6 +643,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             clusters=True,
             optional=(("y", 3),),
             kernels=(((2, 1, 1), (3, 3, 2, 3, 3)), ((6, 1, 1), (2, 2, 2, 2, 2))),
+            sm120=(("o", 3), ("g", 3), ("w", 2), ("z", 3), ("d", 3), ("y", 3)),
         ),
     ),
     "trimul_kf_k1": _FamilySpec(
@@ -1340,24 +1345,42 @@ def _runtime_keys(family: str, variant: VariantRecord) -> tuple[tuple[object, ..
         metadata["runtime_aliases"] if spec.alias is not None else [{}],
     )
 
-    def value(token: str, alias: Mapping[str, object], mask_override: bool | None) -> object:
+    def value(
+        token: str,
+        alias: Mapping[str, object],
+        mask_override: bool | None,
+        bias_override: bool | None,
+        residual_override: bool | None,
+    ) -> object:
         # A nullable-mask image claims both mask states. Otherwise dual_gemm_x_x keys its images on a
         # legacy field; transition_mlp's has_mask is an ordinary metadata field.
         if token == "has_mask" and mask_override is not None:
             return mask_override
         if token == "has_mask" and family == "dual_gemm_x_x":
             return metadata["legacy_has_mask"]
+        if token == "has_bias" and bias_override is not None:
+            return bias_override
+        if token == "has_residual" and residual_override is not None:
+            return residual_override
         raw = alias[token[1:]] if token.startswith("@") else metadata[token]
         return tuple(cast("list[object]", raw)) if isinstance(raw, list) else raw
 
     mask_modes: tuple[bool | None, ...] = (
         (False, True) if family in _NULLABLE_MASK_FAMILIES and variant.launch_abi.endswith("_mask_ptr_v1") else (None,)
     )
+    if family == "attn_epilogue" and variant.launch_abi == "attn_epilogue_sm120_ptr_v1":
+        bias_modes: tuple[bool | None, ...] = (False, True)
+        residual_modes: tuple[bool | None, ...] = (True,) if metadata["has_output_gate"] else (True, False)
+    else:
+        bias_modes = (None,)
+        residual_modes = (None,)
     return tuple(
-        (sm, *(value(token, alias, mask_override) for token in spec.runtime_key))
+        (sm, *(value(token, alias, mask_override, bias_override, residual_override) for token in spec.runtime_key))
         for sm in variant.supported_sms
         for alias in aliases
         for mask_override in mask_modes
+        for bias_override in bias_modes
+        for residual_override in residual_modes
     )
 
 

@@ -338,8 +338,101 @@ inline std::size_t pack_sm100_token_kernel_params(
   return count;
 }
 
+/* CuTe's FastDivmodDivisor: quotient is (mulhi(a, multiplier) + a) >> shift_right_1 >> shift_right_2. */
+struct FastDivmod
+{
+  std::int32_t divisor;
+  std::uint32_t multiplier;
+  std::uint8_t shift_right_1;
+  std::uint8_t shift_right_2;
+};
+
+/* SM120 device ABI from EIATTR_KPARAM_INFO (launch ABI attn_epilogue_sm120_ptr_v1),
+ * 1-CTA TMA warp-MMA with TMA epilogue, FastDivmod tile decoding, nullable bias
+ * pointer, and (when not output-gated) runtime residual selector:
+ *
+ *   ord  0  0x000  0x80  o_tma        non-executable TMA load atom over (J, H*D, B*I)
+ *   ord  1  0x080  0x08  o_coord      CoordTensorS2 {J, B*I}
+ *   ord  2  0x0c0  0x80  g_tma
+ *   ord  3  0x140  0x08  g_coord      CoordTensorS2 {J, B*I}
+ *   ord  4  0x180  0x80  w_tma        static-shape (C, H*D); no coordinate tensor
+ *   ord  5  0x200  0x80  d_tma        non-executable TMA store atom over (J, C, B*I)
+ *   ord  6  0x280  0x08  d_coord      CoordTensorS2 {J, B*I}
+ *   ord  7  0x2c0  0x80  z_tma        aliased to d when has_residual == 0 (never read)
+ *   ord  8  0x340  0x08  z_coord      CoordTensorS2 {J, B*I}
+ *   ord  9  0x348  0x08  bias         cute_tensor_s0_d0_t (null skips bias add)
+ *   ord 10  0x350  0x04  total_tiles  B*I * ceil(J / tile_j) * (C / tile_n)
+ *   ord 11  0x354  0x0c  fdm_gj       FastDivmod(ceil(J / tile_j))
+ *   ord 12  0x360  0x04  has_residual int32 (0 skips residual; absent with output gate)
+ *
+ * With the output gate, y_tma (0x380, 0x80) and y_coord (0x400, 0x08) follow
+ * z_coord as ords 9 and 10, shifting bias/total_tiles/fdm_gj to 11..13
+ * (0x408, 0x410, 0x414), and fdm_y_div (0x420, 0x0c) replaces has_residual at ord 14.
+ */
+struct SM120Params
+{
+  CUtensorMap o_tma;
+  CoordTensorS2 o_coord;
+  CUtensorMap g_tma;
+  CoordTensorS2 g_coord;
+  CUtensorMap w_tma;
+  CUtensorMap d_tma;
+  CoordTensorS2 d_coord;
+  CUtensorMap z_tma;
+  CoordTensorS2 z_coord;
+  CUtensorMap y_tma;
+  CoordTensorS2 y_coord;
+  cute_tensor_s0_d0_t bias;
+  std::int32_t total_tiles;
+  FastDivmod fdm_gj;
+  FastDivmod fdm_y_div;
+  std::int32_t has_residual;
+};
+
+constexpr std::size_t sm120_parameter_count(bool has_output_gate)
+{
+  return has_output_gate ? 15U : 13U;
+}
+
+inline constexpr std::size_t kSM120MaxParameterCount = sm120_parameter_count(true);
+
+/* Returns the number of packed parameters. */
+inline std::size_t
+pack_sm120_kernel_params(SM120Params* params, bool has_output_gate, void* kernel_params[kSM120MaxParameterCount])
+{
+  std::size_t count = 0;
+  kernel_params[count++] = &params->o_tma;
+  kernel_params[count++] = &params->o_coord;
+  kernel_params[count++] = &params->g_tma;
+  kernel_params[count++] = &params->g_coord;
+  kernel_params[count++] = &params->w_tma;
+  kernel_params[count++] = &params->d_tma;
+  kernel_params[count++] = &params->d_coord;
+  kernel_params[count++] = &params->z_tma;
+  kernel_params[count++] = &params->z_coord;
+  if (has_output_gate)
+  {
+    kernel_params[count++] = &params->y_tma;
+    kernel_params[count++] = &params->y_coord;
+  }
+  kernel_params[count++] = &params->bias;
+  kernel_params[count++] = &params->total_tiles;
+  kernel_params[count++] = &params->fdm_gj;
+  if (has_output_gate)
+    kernel_params[count++] = &params->fdm_y_div;
+  else
+    kernel_params[count++] = &params->has_residual;
+  return count;
+}
+
 static_assert(std::is_standard_layout_v<SM100Params>);
 static_assert(std::is_standard_layout_v<SM100TokenParams>);
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(sizeof(FastDivmod) == 12 && alignof(FastDivmod) == 4);
+static_assert(
+  offsetof(FastDivmod, divisor) == 0 && offsetof(FastDivmod, multiplier) == 4
+  && offsetof(FastDivmod, shift_right_1) == 8 && offsetof(FastDivmod, shift_right_2) == 9);
+static_assert(sm120_parameter_count(true) == kSM120MaxParameterCount);
 static_assert(sizeof(SM100Params::tiled_mma) == 64, "unexpected attention epilogue MMA token width");
 static_assert(sizeof(CoordTensorS1) == 0x04, "unexpected attention epilogue token coordinate width");
 static_assert(sizeof(SM100Params::o_coord) == 0x08, "unexpected attention epilogue coordinate width");
@@ -390,6 +483,9 @@ struct KernelSpec
   std::int32_t bucket;
   /* The Blackwell token kernel's 2-SM pairs rather than its 1-SM triples. */
   bool pairs;
+  /* SM120 occupancy target and persistent-grid flag. */
+  std::uint32_t blocks_per_sm;
+  bool persistent;
 };
 
 struct KernelConfig

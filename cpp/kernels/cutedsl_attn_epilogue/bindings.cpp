@@ -46,7 +46,9 @@ void bind(nb::module_& parent)
     .def_ro("tile_n", &KernelSpec::tile_n)
     .def_ro("num_threads", &KernelSpec::num_threads)
     .def_ro("bucket", &KernelSpec::bucket)
-    .def_ro("pairs", &KernelSpec::pairs);
+    .def_ro("pairs", &KernelSpec::pairs)
+    .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
+    .def_ro("persistent", &KernelSpec::persistent);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)

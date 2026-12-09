@@ -21,7 +21,7 @@ from collections.abc import Mapping
 
 import torch
 
-from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryError, launch_compiled_kernel
+from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryError, launch_compiled_kernel, load_source_module
 from bionemo_ir.dsl_kernels.cute_cache import CuteKernelCache
 
 from ._config import (
@@ -40,7 +40,7 @@ from .cutedsl import AttnEpilogueCuTe, AttnEpilogueTokenCuTe, max_token_clusters
 HEAD_DIMS = (32, 64, 128)
 WIDTHS = (128, 256, 512)
 CHANNELS = 128
-SUPPORTED_SMS = (80, 86, 89, 90)
+SUPPORTED_SMS = (80, 86, 89, 90, 120)
 # The channels a STREAMED_WIDTHS layer projects to.
 STREAMED_CHANNELS = (256, 768)
 # Both kernels read the contiguous heads-inner output in slabs of this many
@@ -277,16 +277,29 @@ class AttnEpilogue:
             # guard costs several microseconds a call.
             on_device = device_index == torch.cuda.current_device()
             with contextlib.nullcontext() if on_device else torch.cuda.device(device_index):
-                launch_compiled_kernel(
-                    executable,
-                    _as_view(attention),
-                    _as_view(gate_layout),
-                    weight,
-                    bias,
-                    _as_view(destination),
-                    None if source is None else _as_view(source),
-                    None if logits is None else _as_view(logits),
-                )
+                if backend.uses_dynamic_source_abi():
+                    load_source_module(__package__).launch_attn_epilogue_source(
+                        executable,
+                        _as_view(attention),
+                        _as_view(gate_layout),
+                        weight,
+                        bias,
+                        _as_view(destination),
+                        None if source is None else _as_view(source),
+                        None if logits is None else _as_view(logits),
+                        dynamic_bias=True,
+                    )
+                else:
+                    launch_compiled_kernel(
+                        executable,
+                        _as_view(attention),
+                        _as_view(gate_layout),
+                        weight,
+                        bias,
+                        _as_view(destination),
+                        None if source is None else _as_view(source),
+                        None if logits is None else _as_view(logits),
+                    )
         return True
 
 
@@ -404,14 +417,15 @@ def get_attn_epilogue_op(
 ) -> AttnEpilogue | None:
     """Return the fused epilogue for a layer, or ``None`` when it cannot serve it.
 
-    The kernels take bf16 layers on SM80, SM86, SM89 and SM90 whose ``H*D`` is
-    128, 256 or 512 with ``D`` of 32, 64 or 128, projecting to 128 channels,
-    and need a tuning for the exact shape and device. An output gate needs
-    ``H*D`` of 128 or 256. Layers whose ``H*D`` and channels are both 256 or
-    both 768, such as Protenix's triangle attention and the diffusion token
-    transformers, take any head split, output gate included: on SM90 the streamed kernel or the channel-tiled SM80 one,
-    and on SM80, SM86 and SM89 the channel-tiled one. Each call takes the
-    tuning whose ``R=<rows>`` anchor is nearest its folded rows.
+    The kernels take bf16 layers on SM80, SM86, SM89, SM90 and SM120 whose
+    ``H*D`` is 128, 256 or 512 with ``D`` of 32, 64 or 128, projecting to 128
+    channels, and need a tuning for the exact shape and device. An output gate
+    needs ``H*D`` of 128 or 256. Layers whose ``H*D`` and channels are both 256
+    or both 768, such as Protenix's triangle attention and the diffusion token
+    transformers, take any head split, output gate included: on SM90 the
+    streamed kernel or the channel-tiled SM80 one, on SM120 the native TMA
+    warp-MMA kernel, and on SM80, SM86 and SM89 the channel-tiled one. Each
+    call takes the tuning whose ``R=<rows>`` anchor is nearest its folded rows.
 
     SM100, SM103 and SM107 run their own kernels, at any head split: a 2-SM kernel
     for the residual epilogues whose ``H*D`` equals ``C`` of 128 or 256, with

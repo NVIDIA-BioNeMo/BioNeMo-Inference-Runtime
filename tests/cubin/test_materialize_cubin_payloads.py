@@ -355,9 +355,26 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
             "has_bias": False,
             "has_output_gate": False,
             "tile_j": 64,
-            "num_threads": 384,
+            "num_threads": 160 if kernel_sm == 120 else 384,
             "sm90_launch": _sm90_launch(family, dtype) if kernel_sm == 90 else None,
             **({"sm100_launch": _sm100_launch(family, dtype)} if kernel_sm == 100 else {}),
+            **(
+                {
+                    "blocks_per_sm": 2,
+                    "persistent": True,
+                    "sm100_launch": {
+                        "block_dims": [160, 1, 1],
+                        "cluster_dims": [1, 1, 1],
+                        "cluster_scheduling_policy": "default",
+                        "tma_descriptors": {
+                            name: _tma_descriptor(dtype, rank)
+                            for name, rank in (("o", 3), ("g", 3), ("w", 2), ("z", 3), ("d", 3), ("y", 3))
+                        },
+                    },
+                }
+                if kernel_sm == 120
+                else {}
+            ),
         }
     elif family == "conditioned_transition_mlp":
         concrete = {
@@ -1658,6 +1675,45 @@ def test_attn_epilogue_sm100_rejects_an_output_gate_map_of_another_rank(tmp_path
 
     with pytest.raises(materializer.MaterializationError, match=r"tma_descriptors\.y\.rank must be 3"):
         materializer.verify_packs([(family, index)])
+
+
+def test_attn_epilogue_sm120_registry_renders_six_maps_and_dynamic_ptr_keys(tmp_path: Path) -> None:
+    """SM120 attn_epilogue renders blocks_per_sm, persistent, 6 TMA maps and expands dynamic bias/residual keys."""
+    family = "attn_epilogue"
+    abi = "attn_epilogue_sm120_ptr_v1"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi=abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    header = (result.output_dir / f"{family}_registry.h").read_text()
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+
+    assert "std::uint32_t blocks_per_sm;" in header
+    assert "bool persistent;" in header
+    assert f'"{abi}"' in source
+    assert source.count("CU_TENSOR_MAP_SWIZZLE_128B") == 6
+
+    bad_cluster = _write_case(tmp_path / "bad_cluster", family, kernel_sm=120, launch_abi=abi)
+    _mutate_records(
+        bad_cluster,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"].update(cluster_dims=[2, 1, 1]),
+    )
+    with pytest.raises(materializer.MaterializationError, match=r"cluster_dims must be \[1, 1, 1\]"):
+        materializer.verify_packs([(family, bad_cluster)])
+
+    # A second variant claiming has_bias=True collides with the dynamic-pointer image's expanded runtime keys.
+    dup = _write_case(tmp_path / "dup", family, kernel_sm=120, launch_abi=abi)
+
+    def add_biased_clone(value: dict[str, object]) -> None:
+        base = value["variants"][0]
+        clone = {
+            **base,
+            "variant_id": hashlib.sha256(b"sm120-bias-clone").hexdigest()[:20],
+            "runtime_metadata": {**base["runtime_metadata"], "has_bias": True},
+        }
+        value["variants"].append(clone)
+
+    _mutate_records(dup, add_biased_clone)
+    with pytest.raises(materializer.MaterializationError, match="runtime key"):
+        materializer.verify_packs([(family, dup)])
 
 
 @pytest.mark.parametrize("family", ["dual_gemm_x_x", "dual_gemm_x0_x1"])

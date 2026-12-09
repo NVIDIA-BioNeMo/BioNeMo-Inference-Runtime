@@ -45,6 +45,7 @@ class AttnEpilogueCuTe(CuteKernelCache):
     """Compiled or packaged executables for one layer shape and tuning anchor."""
 
     _compiled_cache: dict[tuple, Any] = {}
+    _source_cache: dict[tuple, Any] = {}
 
     def __init__(
         self,
@@ -77,6 +78,11 @@ class AttnEpilogueCuTe(CuteKernelCache):
             return self._anchor
         tuning = self._tuning()
         return None if tuning is None else tuning.rows
+
+    def uses_dynamic_source_abi(self) -> bool:
+        """Whether this backend's source kernel takes a nullable bias pointer and runtime residual flag."""
+        tuning = self._tuning()
+        return tuning is not None and tuning.kernel_abi == "sm120"
 
     def _describe(self) -> str:
         heads, head_dim, channels = self._shape
@@ -119,21 +125,26 @@ class AttnEpilogueCuTe(CuteKernelCache):
         if tuning is None:
             raise ImportError(f"no attention epilogue tuning for {self._describe()}")
         kernel_abi, kernel_variant, tile_params = tuning.kernel_abi, tuning.kernel_variant, tuning.tile_params
+        dynamic_abi = kernel_abi == "sm120"
+        compile_bias = False if dynamic_abi else self._has_bias
+        compile_residual = True if dynamic_abi else self._has_residual
         # Bump the tag when the call ABI changes. The anchor stays out, so
         # anchors that share a tuning share one compiled kernel.
         disk_key = (
-            "attn_epilogue_cute_v3",
+            "attn_epilogue_cute_v4",
             self._sm_version,
             *self._shape,
-            self._has_bias,
+            compile_bias,
             self._has_output_gate,
-            self._has_residual,
+            compile_residual,
             device_index,
             kernel_abi,
             kernel_variant,
             json.dumps(tile_params, sort_keys=True),
         )
-        executable = self.load_from_cache(disk_key)
+        executable = AttnEpilogueCuTe._source_cache.get(disk_key)
+        if executable is None:
+            executable = self.load_from_cache(disk_key)
         if executable is None:
             from cutlass.cute.runtime import make_fake_stream
 
@@ -144,16 +155,17 @@ class AttnEpilogueCuTe(CuteKernelCache):
                     kernel_abi,
                     tile_params,
                     *self._shape[:2],
-                    has_bias=self._has_bias,
+                    has_bias=compile_bias,
                     has_output_gate=self._has_output_gate,
                     channels=self._shape[2],
                     kernel_variant=kernel_variant,
-                    residual=self._has_residual,
+                    residual=compile_residual,
                 )
                 executable = source.compile_attn_epilogue_source(
                     self.compile, kernel, make_fake_stream(use_tvm_ffi_env_stream=True)
                 )
             self.save_to_cache(disk_key, executable)
+        AttnEpilogueCuTe._source_cache[disk_key] = executable
         AttnEpilogueCuTe._compiled_cache[key] = executable
         return executable
 

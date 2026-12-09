@@ -44,6 +44,7 @@ ENTRY_KERNEL_ABIS = ("sm80", "sm90")
 # SMs with tcgen05, whose files may also name their native kernels.
 BLACKWELL_SMS = (100, 103, 107)
 BLACKWELL_ENTRY_KERNEL_ABIS = ("sm80", "sm100", "sm100_token")
+SM120_ENTRY_KERNEL_ABIS = ("sm80", "sm120")
 
 # The CUBIN builder ships output-gate variants at OUTPUT_GATE_WIDTHS and
 # STREAMED_WIDTHS, and residual-free variants at NO_RESIDUAL_WIDTHS, so all
@@ -161,7 +162,12 @@ def tuned_configs(sm: int, heads: int, head_dim: int, channels: int) -> list[Tun
     bundle = load_kernel_configs(str(CONFIGS_DIR), name)
     if bundle is None:
         return []
-    kernel_abis = BLACKWELL_ENTRY_KERNEL_ABIS if sm in BLACKWELL_SMS else ENTRY_KERNEL_ABIS
+    if sm in BLACKWELL_SMS:
+        kernel_abis = BLACKWELL_ENTRY_KERNEL_ABIS
+    elif sm == 120:
+        kernel_abis = SM120_ENTRY_KERNEL_ABIS
+    else:
+        kernel_abis = ENTRY_KERNEL_ABIS
     return parse_tunings(bundle.configs, bundle.kernel_abi, bundle.kernel_variant, name, kernel_abis)
 
 

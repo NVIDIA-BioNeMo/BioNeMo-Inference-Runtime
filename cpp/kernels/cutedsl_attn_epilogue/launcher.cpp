@@ -27,6 +27,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -42,6 +44,14 @@ constexpr char kSM90LaunchAbi[] = "attn_epilogue_sm90_v1";
 constexpr char kSM90StreamedLaunchAbi[] = "attn_epilogue_sm90_streamed_v1";
 constexpr char kSM100LaunchAbi[] = "attn_epilogue_sm100_v1";
 constexpr char kSM100TokenLaunchAbi[] = "attn_epilogue_sm100_token_v1";
+constexpr char kSM120LaunchAbi[] = "attn_epilogue_sm120_ptr_v1";
+
+bool uses_dynamic_sm120(embedded::CubinImage const& image)
+{
+  return image.cubin.kernel_sm == 120 && image.cubin.launch_abi != nullptr
+    && std::strcmp(image.cubin.launch_abi, kSM120LaunchAbi) == 0;
+}
+
 /* Rows of one Blackwell CTA's tile, and CTAs per cluster of each kernel. */
 constexpr std::uint64_t kSM100TileRows = 128;
 constexpr std::uint32_t kSM100PairCtas = 2;
@@ -138,6 +148,8 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
     expected_abi = wide ? kSM80TiledLaunchAbi : kSM80LaunchAbi;
   else if (config.cubin.kernel_sm == 100)
     expected_abi = kSM100LaunchAbi;
+  else if (config.cubin.kernel_sm == 120)
+    expected_abi = kSM120LaunchAbi;
   if (
     expected_abi == nullptr || config.cubin.launch_abi == nullptr
     || std::strcmp(config.cubin.launch_abi, expected_abi) != 0 || config.spec.kernel_sm != config.cubin.kernel_sm)
@@ -412,6 +424,155 @@ void launch_sm100(cubin_kernel_t loaded, KernelConfig const& config, LaunchParam
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(attn_epilogue_sm100)");
 }
 
+abi::FastDivmod make_fast_divmod(std::uint64_t divisor_u64)
+{
+  if (divisor_u64 == 0 || divisor_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
+    throw std::invalid_argument("attn_epilogue SM120 fast-divmod divisor must be a positive int32");
+  std::uint32_t const value = static_cast<std::uint32_t>(divisor_u64);
+  std::uint32_t log2 = 0;
+  std::uint64_t power_of_two = 1;
+  while (power_of_two < value)
+  {
+    power_of_two <<= 1;
+    ++log2;
+  }
+  std::uint64_t const multiplier = ((power_of_two - value) << 32) / value + 1;
+  if (multiplier > std::numeric_limits<std::uint32_t>::max())
+    throw std::overflow_error("attn_epilogue SM120 fast-divmod multiplier overflow");
+  std::uint8_t const shift_right_1 = static_cast<std::uint8_t>(std::min(log2, 1U));
+  return abi::FastDivmod{
+    static_cast<std::int32_t>(value),
+    static_cast<std::uint32_t>(multiplier),
+    shift_right_1,
+    static_cast<std::uint8_t>(log2 - shift_right_1),
+  };
+}
+
+void ensure_sm120_smem_carveout(CUcontext context, CUfunction function)
+{
+  static std::mutex mutex;
+  static std::set<std::pair<std::uintptr_t, std::uintptr_t>> configured;
+  std::pair<std::uintptr_t, std::uintptr_t> const key{
+    reinterpret_cast<std::uintptr_t>(context),
+    reinterpret_cast<std::uintptr_t>(function),
+  };
+  std::lock_guard<std::mutex> lock(mutex);
+  if (configured.find(key) != configured.end())
+    return;
+  check_cuda_driver(
+    cuFuncSetAttribute(function, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100),
+    "cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT)");
+  configured.insert(key);
+}
+
+void validate_sm120_metadata(embedded::CubinImage const& image)
+{
+  embedded::SM100LaunchInfo const& metadata = image.sm100;
+  if (!metadata.enabled)
+    throw std::invalid_argument("attention epilogue CUBIN is missing its SM120 launch metadata");
+  if (metadata.block_dims[0] != image.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1)
+    throw std::invalid_argument("attention epilogue SM120 block metadata disagrees with the launch geometry");
+  if (metadata.cluster_dims[0] != 1 || metadata.cluster_dims[1] != 1 || metadata.cluster_dims[2] != 1)
+    throw std::invalid_argument("attention epilogue SM120 CUBIN must use a 1x1x1 cluster");
+  if (image.cubin.non_portable_cluster_size_allowed)
+    throw std::invalid_argument("attention epilogue SM120 CUBIN must not request non-portable clusters");
+  if (image.blocks_per_sm == 0)
+    throw std::invalid_argument("attention epilogue SM120 CUBIN has invalid blocks_per_sm");
+}
+
+void launch_sm120(cubin_kernel_t loaded, KernelConfig const& config, LaunchParams const& params, CUcontext context)
+{
+  validate_operand_devices(params, config.spec, cuda_device_for_context(context));
+  embedded::CubinImage const& image = *config.embedded_image;
+  validate_sm120_metadata(image);
+  embedded::SM100LaunchInfo const& metadata = image.sm100;
+  KernelSpec const& spec = config.spec;
+  CUtensorMapDataType const dtype = tma_data_type(true);
+
+  abi::SM120Params device_params{};
+  auto const encode
+    = [dtype](CUtensorMap& atom, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  {
+    encode_tma_descriptor(atom, info, dtype, source, name);
+    finalize_sm100_tma_atom(atom);
+  };
+  std::int32_t const folded = params.o.shape[0];
+  std::int32_t const columns = params.o.shape[1];
+  CoordTensorS2 const coord{{columns, folded}};
+  encode(device_params.o_tma, metadata.o, sm100_attention_source(params.o, spec), "o");
+  encode(device_params.g_tma, metadata.g, pair_source(params.g), "g");
+  encode(device_params.w_tma, metadata.w, make_tma_tensor2_source(params.w, false), "w");
+  encode(device_params.d_tma, metadata.d, pair_source(params.d), "d");
+  encode(device_params.z_tma, metadata.z, pair_source(spec.has_residual ? params.z : params.d), "z");
+  device_params.o_coord = coord;
+  device_params.g_coord = coord;
+  device_params.d_coord = coord;
+  device_params.z_coord = coord;
+  if (spec.has_output_gate)
+  {
+    encode(device_params.y_tma, metadata.y, pair_source(params.y), "y");
+    device_params.y_coord = CoordTensorS2{{columns, params.y.shape[0]}};
+  }
+  device_params.bias.data = spec.has_bias ? static_cast<CUdeviceptr>(params.b.data) : CUdeviceptr{0};
+  device_params.has_residual = spec.has_residual ? 1 : 0;
+
+  std::int64_t const gj = static_cast<std::int64_t>(ceil_div(static_cast<std::uint64_t>(columns), image.tile_j));
+  std::int64_t const n_tiles = static_cast<std::int64_t>(spec.channels) / static_cast<std::int64_t>(spec.tile_n);
+  std::int64_t const total_tiles = checked_mul(
+    checked_mul(static_cast<std::int64_t>(folded), gj, "attn_epilogue SM120 row tiles"),
+    n_tiles,
+    "attn_epilogue SM120 total tiles");
+  if (total_tiles > std::numeric_limits<std::int32_t>::max())
+    throw std::overflow_error("attention epilogue SM120 tile count does not fit int32");
+  device_params.total_tiles = static_cast<std::int32_t>(total_tiles);
+  device_params.fdm_gj = make_fast_divmod(std::max<std::uint64_t>(static_cast<std::uint64_t>(gj), 1));
+  if (spec.has_output_gate)
+  {
+    std::uint64_t const y_div = static_cast<std::uint64_t>(folded / params.y.shape[0]);
+    device_params.fdm_y_div = make_fast_divmod(std::max<std::uint64_t>(y_div, 1));
+  }
+
+  if (image.blocks_per_sm >= 2)
+    ensure_sm120_smem_carveout(context, loaded.function);
+
+  cubin_launch_config_t launch_config{};
+  if (image.persistent)
+  {
+    std::int32_t const sms = cuda_multiprocessor_count_for_context(context);
+    if (sms <= 0)
+      throw std::invalid_argument("current CUDA device has no active multiprocessors");
+    std::int64_t const max_ctas = checked_mul(
+      static_cast<std::int64_t>(sms),
+      static_cast<std::int64_t>(image.blocks_per_sm),
+      "attn_epilogue SM120 persistent grid");
+    launch_config.grid_x = checked_u32(
+      static_cast<std::uint64_t>(std::min<std::int64_t>(total_tiles, max_ctas)), "attention epilogue grid.x");
+  }
+  else
+  {
+    launch_config.grid_x = checked_u32(static_cast<std::uint64_t>(total_tiles), "attention epilogue grid.x");
+  }
+  launch_config.grid_y = 1;
+  launch_config.grid_z = 1;
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.cluster_x = 1;
+  launch_config.cluster_y = 1;
+  launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = config.cubin.dynamic_smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+
+  void* kernel_params[abi::kSM120MaxParameterCount]{};
+  if (
+    abi::pack_sm120_kernel_params(&device_params, spec.has_output_gate, kernel_params)
+    != abi::sm120_parameter_count(spec.has_output_gate))
+    throw std::logic_error("attention epilogue SM120 parameter packer produced the wrong ABI count");
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(attn_epilogue_sm120)");
+}
+
 std::array<std::pair<Tensor2View const*, char const*>, 6> token_operands(TokenLaunchParams const& params)
 {
   return {{{&params.o, "o"}, {&params.g, "g"}, {&params.w, "w"}, {&params.d, "d"}, {&params.z, "z"}, {&params.y, "y"}}};
@@ -606,6 +767,8 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.num_threads,
     image.bucket,
     image.pairs,
+    image.blocks_per_sm,
+    image.persistent,
   };
 }
 
@@ -629,10 +792,14 @@ embedded::CubinImage const& find_embedded_cubin(
   for (std::size_t index = 0; index < registry.count; ++index)
   {
     embedded::CubinImage const& image = registry.images[index];
+    bool const dynamic_sm120 = uses_dynamic_sm120(image);
+    bool const bias_match = dynamic_sm120 || image.has_bias == has_bias;
+    bool const residual_match
+      = dynamic_sm120 ? (has_residual || !image.has_output_gate) : image.has_residual == has_residual;
     if (
       !cubin_supports_sm(image.cubin, target_sm) || image.heads != heads || image.head_dim != head_dim
-      || image.channels != channels || !image.is_bfloat16 || image.has_bias != has_bias
-      || image.has_output_gate != has_output_gate || image.has_residual != has_residual || image.pairs != pairs)
+      || image.channels != channels || !image.is_bfloat16 || !bias_match || image.has_output_gate != has_output_gate
+      || !residual_match || image.pairs != pairs)
       continue;
 
     std::int64_t const delta = static_cast<std::int64_t>(image.bucket) - static_cast<std::int64_t>(rows);
@@ -685,7 +852,13 @@ KernelConfig make_kernel_config(
 {
   embedded::CubinImage const& image
     = find_embedded_cubin(target_sm, heads, head_dim, channels, has_bias, has_output_gate, has_residual, rows, pairs);
-  return KernelConfig{make_kernel_spec(image), image.cubin, &image};
+  KernelSpec spec = make_kernel_spec(image);
+  if (uses_dynamic_sm120(image))
+  {
+    spec.has_bias = has_bias;
+    spec.has_residual = has_residual;
+  }
+  return KernelConfig{spec, image.cubin, &image};
 }
 
 namespace
@@ -711,7 +884,9 @@ void launch(KernelConfig const& config, LaunchParams const& params)
   validate_launch(config, params);
   CUcontext const context = context_for(config);
   cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
-  if (config.cubin.kernel_sm == 100)
+  if (config.cubin.kernel_sm == 120)
+    launch_sm120(loaded, config, params, context);
+  else if (config.cubin.kernel_sm == 100)
     launch_sm100(loaded, config, params, context);
   else if (config.cubin.kernel_sm == 90)
     launch_sm90(loaded, config, params, context);

@@ -1114,7 +1114,7 @@ class Boltz1ConfidenceModule(nn.Module):
             pair_mask = repeat_with_multiplicity(pair_mask, n_samples)  # [B, mult, N_tokens, N_tokens]
 
             # Currently, MSAModule and Pairformer doesn't support multiplicity > 1, so we reshape here
-            # This won't dont change the result for batching
+            # This won't change the result for batching
             input_dtype = self.config.pairformer.torch_dtype
             s_chunk = s_chunk.flatten(0, 1).to(input_dtype)
             z_chunk = z_chunk.flatten(0, 1).to(input_dtype)

@@ -11,6 +11,17 @@
       "target_arch": "sm_90a",
       "target_sm": 90
     },
+    "b05922120d2d72736bcf9141e5b02d1d7100957b8a0337e4431c87d31546bb9e": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 25600,
+      "image_sha256": "37c8ad1ce74ab844bbe474cfa21153dd1cc2526a5b774c7bf4ea9fc62831a5d1",
+      "image_size": 25792,
+      "kernel_sm": 120,
+      "kernel_symbol": "8a8d7d16d1265a99b813456ee010fc118a947f01b5938b834c148950b966c802",
+      "launch_abi": "attn_epilogue_sm120_ptr_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
     "b0f2992b3a5e7b201753a35c65dd45718476927c3b91cd21639d5f1a544f3ba4": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 69632,
@@ -277,6 +288,7 @@
     {
       "executable": "e03738d39663c1cd6ef81ffbfedae885f8db96573aea3b9e6d07401d2277bb27",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 9216,
         "channels": 256,
         "has_bias": false,
@@ -286,6 +298,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -295,6 +308,7 @@
     {
       "executable": "a760dbae1b1aca7b4f978db3fec7a60c75e2188cdbbd57a2fe601bdff72347a9",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 589824,
         "channels": 128,
         "has_bias": false,
@@ -304,6 +318,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -313,6 +328,7 @@
     {
       "executable": "49d2708417ab6624485e6f999c1f820fff511306d788693c26ff4c6a8285a21f",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 589824,
         "channels": 256,
         "has_bias": false,
@@ -322,6 +338,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 256
@@ -331,6 +348,7 @@
     {
       "executable": "071feb4fb3d7ceee351e6f44f6f3ed27ff1c0465600f848eb463e784c850797b",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 512,
         "channels": 768,
         "has_bias": false,
@@ -340,6 +358,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 64
@@ -349,6 +368,7 @@
     {
       "executable": "3e6c6a26953e487b16e4e539157f50438e07a1d9df3800208524c0f28207a765",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 16384,
         "channels": 128,
         "has_bias": true,
@@ -358,6 +378,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -367,6 +388,7 @@
     {
       "executable": "bde42fb24de56646e4033ef3570b1557585fc9176d79094636f8481c6bf8eb47",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 147456,
         "channels": 128,
         "has_bias": true,
@@ -376,6 +398,7 @@
         "heads": 4,
         "num_threads": 64,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -385,6 +408,7 @@
     {
       "executable": "88fa89ec23360e8986233c6f2e7957dd227e3d31a6e4dd2b9d9576381a7bf339",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 147456,
         "channels": 128,
         "has_bias": false,
@@ -394,6 +418,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -403,6 +428,7 @@
     {
       "executable": "9c7212843c6265605ac61503692e5aca22044f0fc0e876bec6ed20e78fadae41",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 262144,
         "channels": 128,
         "has_bias": false,
@@ -412,6 +438,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 16,
         "tile_n": 128
@@ -421,6 +448,7 @@
     {
       "executable": "a937dd366a2e80fb187b54185e9b45395b5f9e84d946f5be443c53f6a862d5c1",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 9216,
         "channels": 256,
         "has_bias": false,
@@ -430,6 +458,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 256
@@ -439,6 +468,7 @@
     {
       "executable": "9efe708a3a784bf3b635578771a979c911ca1d083829a7721c606fd69a5f7446",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 262144,
         "channels": 128,
         "has_bias": false,
@@ -448,6 +478,7 @@
         "heads": 4,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -457,6 +488,7 @@
     {
       "executable": "6c1633c352640b3c12b8a2d46ee1eee2b6d877f47380d7554649e95d11362364",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 16384,
         "channels": 768,
         "has_bias": true,
@@ -466,6 +498,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -475,6 +508,7 @@
     {
       "executable": "8d62d5243c78f8376da22bd1cae38ca7a65395bb577d66c9fb5eb345a8e3424a",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 512,
         "channels": 768,
         "has_bias": false,
@@ -484,6 +518,7 @@
         "heads": 12,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -493,6 +528,7 @@
     {
       "executable": "49f9262c0665d2b59e0c83f25edc0b61d32304c803798f3866cd893b37e22381",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1048576,
         "channels": 128,
         "has_bias": true,
@@ -502,6 +538,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -511,6 +548,7 @@
     {
       "executable": "98d916bb666e1e6f4a045c6d67a4d088f5d13f658c8aee74cc60084606864a40",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 128,
         "has_bias": false,
@@ -520,6 +558,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -529,6 +568,7 @@
     {
       "executable": "1f4dd7db59831fe4e64f59c0be2a6e02589a7479323976c1cd754978a353f880",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 768,
         "has_bias": false,
@@ -538,6 +578,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -547,6 +588,7 @@
     {
       "executable": "3078fd70c119cd6fb6430bb0feba034918df1dbb7e9239d8771d9eee1e146679",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 147456,
         "channels": 128,
         "has_bias": true,
@@ -556,6 +598,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -565,6 +608,7 @@
     {
       "executable": "cd30c3e4eea11297cd550cc0abc9d5d21eb63b3e9740b8d9c0420bded21574aa",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 128,
         "has_bias": false,
@@ -574,6 +618,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -583,6 +628,7 @@
     {
       "executable": "a0aa555c1c0b0a73046120c34446bfe052ba29ea125ab877589752d08232cb62",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1280,
         "channels": 768,
         "has_bias": true,
@@ -592,6 +638,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -601,6 +648,7 @@
     {
       "executable": "72438bc326a7e67d3f3b1c34540ab62a955c58b10445736a8321ec56da909a37",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 262144,
         "channels": 128,
         "has_bias": true,
@@ -610,6 +658,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -619,6 +668,7 @@
     {
       "executable": "2a442a0a2ddc06696208c048cbd4ab09a0f89671d2f58726d39dc3c63b62a47d",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 14400,
         "channels": 256,
         "has_bias": false,
@@ -628,6 +678,7 @@
         "heads": 4,
         "num_threads": 512,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": {
           "block_dims": [
             512,
@@ -763,6 +814,7 @@
     {
       "executable": "907bac03ff72f0fe9c73eb56c95cafc029829d260a334a8e34fa24d993a82bd3",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 589824,
         "channels": 128,
         "has_bias": true,
@@ -772,6 +824,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -781,6 +834,7 @@
     {
       "executable": "6e41e2f69637e48afca1e8beedd500ad4417636f80f463c968b17189885d36ac",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 9216,
         "channels": 256,
         "has_bias": true,
@@ -790,6 +844,7 @@
         "heads": 4,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 256
@@ -799,6 +854,7 @@
     {
       "executable": "5b638f9c35a8baf83fdcbbc0c739c7ec7fb34b0115735fe424b10935f1ede4ce",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 768,
         "has_bias": true,
@@ -808,6 +864,7 @@
         "heads": 12,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -817,6 +874,7 @@
     {
       "executable": "88fa89ec23360e8986233c6f2e7957dd227e3d31a6e4dd2b9d9576381a7bf339",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2359296,
         "channels": 128,
         "has_bias": false,
@@ -826,6 +884,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -835,6 +894,7 @@
     {
       "executable": "19b7c6be3ddb3f25e5b8b4da9a64fcd3885b4a77549d3d36a5681ff4cb87553b",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 65536,
         "channels": 128,
         "has_bias": true,
@@ -844,6 +904,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -853,6 +914,7 @@
     {
       "executable": "881b378557d4e34e725548da8b89a35e5cf13b24aea2cdde0cef3b5c95976f20",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1048576,
         "channels": 128,
         "has_bias": false,
@@ -862,6 +924,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -871,6 +934,7 @@
     {
       "executable": "a14a12daf5c12a146b68bc9656c9d5926c77cd37148409deb5a8103cdba9f011",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2304,
         "channels": 128,
         "has_bias": true,
@@ -880,6 +944,7 @@
         "heads": 2,
         "num_threads": 64,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 16,
         "tile_n": 128
@@ -889,6 +954,7 @@
     {
       "executable": "9a8fcb65e344a0950ed697466a27c1320fdf7f21a1d22e092368ff28f102e129",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 128,
         "has_bias": true,
@@ -898,6 +964,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -907,6 +974,7 @@
     {
       "executable": "422902d3e68a0e190699b96d26366fb868ce2542b3a9e759e73bb22bb9a53cef",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 256,
         "has_bias": false,
@@ -916,6 +984,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 64
@@ -925,6 +994,7 @@
     {
       "executable": "4eee2f6ec49feb623961cfd774b82e0e47f4b64a6000661cb4bbbbb46821cb58",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2359296,
         "channels": 128,
         "has_bias": false,
@@ -934,6 +1004,7 @@
         "heads": 4,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -943,6 +1014,7 @@
     {
       "executable": "b4e8c9e298111d1211399ef403fe39521e92615f8024024545da675349eb2427",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 65536,
         "channels": 256,
         "has_bias": true,
@@ -952,6 +1024,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 256
@@ -961,6 +1034,7 @@
     {
       "executable": "a103ab028f6d457dca609fa0d099fd8e72a25af152d39302cf8bfdb63783af39",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 128,
         "has_bias": false,
@@ -970,6 +1044,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -979,6 +1054,7 @@
     {
       "executable": "e30a9d888578a538eb505bd991fec4f28dbffb4f829a4585279d73970a7b2d75",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2304,
         "channels": 128,
         "has_bias": false,
@@ -988,6 +1064,7 @@
         "heads": 2,
         "num_threads": 64,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 16,
         "tile_n": 128
@@ -997,6 +1074,7 @@
     {
       "executable": "265299508d9d99b3cc87538d5052043bf406baec293db99e5ad0233d311890c8",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 16384,
         "channels": 128,
         "has_bias": false,
@@ -1006,6 +1084,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1015,6 +1094,7 @@
     {
       "executable": "5b6b6dd07b327be13af8a0c8ac5b0cc7270b0d7aa2a5280a85f175b89301ecab",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 16384,
         "channels": 128,
         "has_bias": true,
@@ -1024,6 +1104,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1033,6 +1114,7 @@
     {
       "executable": "99eeaaf5f48c0a26d3eadd021902c2e214f706102ba368a1a1ae667a5d307be0",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1048576,
         "channels": 128,
         "has_bias": false,
@@ -1042,6 +1124,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1051,6 +1134,7 @@
     {
       "executable": "3d6ce06f11947bb00640828d4bee6c3dcd7a8343a35d642ce15771567d7736c6",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 256,
         "channels": 768,
         "has_bias": false,
@@ -1060,6 +1144,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 64
@@ -1069,6 +1154,7 @@
     {
       "executable": "3949a5e48473b2c335b0c25d397a0e50a6445da339e05ad20a34d291ec156856",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 262144,
         "channels": 128,
         "has_bias": false,
@@ -1078,6 +1164,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1087,6 +1174,7 @@
     {
       "executable": "4c7de5fcfa505ed883a33f852c008c867cdcd5d8c8b5e5227ef30e4e27034a43",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2359296,
         "channels": 256,
         "has_bias": false,
@@ -1096,6 +1184,7 @@
         "heads": 4,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 256
@@ -1105,6 +1194,7 @@
     {
       "executable": "c6893c3e6909f2d3343fc7590645ae9c832a6dc5202f31b3ae07af3a4c18ddab",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2304,
         "channels": 128,
         "has_bias": true,
@@ -1114,6 +1204,7 @@
         "heads": 2,
         "num_threads": 64,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 16,
         "tile_n": 128
@@ -1123,6 +1214,7 @@
     {
       "executable": "0c24273b79dd858966140a971a08ecc512384c96bad22f7eb3223f8333cd65bf",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 262144,
         "channels": 256,
         "has_bias": true,
@@ -1132,6 +1224,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 256
@@ -1141,6 +1234,7 @@
     {
       "executable": "a30e55aee510c01e4d8dae1e59a3ba9351e87023a7a945b67da7b335669c6724",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 2359296,
         "channels": 128,
         "has_bias": false,
@@ -1150,6 +1244,7 @@
         "heads": 4,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1159,6 +1254,7 @@
     {
       "executable": "907bac03ff72f0fe9c73eb56c95cafc029829d260a334a8e34fa24d993a82bd3",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 65536,
         "channels": 128,
         "has_bias": true,
@@ -1168,6 +1264,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1177,6 +1274,7 @@
     {
       "executable": "b258b12099d92ae587e08e557e1fc30325f981ab9ea6e68873353a7466f7b65d",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 65536,
         "channels": 128,
         "has_bias": true,
@@ -1186,6 +1284,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1195,6 +1294,7 @@
     {
       "executable": "35c7dce740f1a05b3cf8eb0505ac46b6547e61727e086b830c2fc18000161714",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 16384,
         "channels": 768,
         "has_bias": false,
@@ -1204,6 +1304,7 @@
         "heads": 12,
         "num_threads": 384,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 256
@@ -1213,6 +1314,7 @@
     {
       "executable": "46bf98fd65553334b71919d0f62cfaf99b9b258534b492edaae3eaa393e26514",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 768,
         "has_bias": false,
@@ -1222,6 +1324,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 256
@@ -1231,6 +1334,7 @@
     {
       "executable": "6289a6c7bf223e4215c9cfe799a07fd33f4df9e311917fe2c84e5890ef0decfb",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 768,
         "has_bias": false,
@@ -1240,6 +1344,7 @@
         "heads": 12,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1249,6 +1354,7 @@
     {
       "executable": "4f1b8888ac6651d47a719ef597f84ad19268e71e0019c5c0d740a1f93188a5d6",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 768,
         "has_bias": true,
@@ -1258,6 +1364,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 256
@@ -1267,6 +1374,7 @@
     {
       "executable": "1337666bd0c048165da44b54d4dd51396a13bed8fc8ac481ac76fd0cc8cd9239",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 768,
         "has_bias": false,
@@ -1276,6 +1384,7 @@
         "heads": 12,
         "num_threads": 256,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1285,6 +1394,7 @@
     {
       "executable": "6c1633c352640b3c12b8a2d46ee1eee2b6d877f47380d7554649e95d11362364",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 768,
         "has_bias": true,
@@ -1294,6 +1404,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1303,6 +1414,7 @@
     {
       "executable": "8e68e502f81153efa4b1e606ee5b9a476dbef50f03ff8503d6194d1d71010c62",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 128,
         "has_bias": false,
@@ -1312,6 +1424,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1321,6 +1434,7 @@
     {
       "executable": "7ca74855371af72636a32966200926549ec872fe45867cd35f22f6849c76e065",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 15360,
         "channels": 128,
         "has_bias": true,
@@ -1330,6 +1444,7 @@
         "heads": 2,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128
@@ -1339,6 +1454,7 @@
     {
       "executable": "65a89a35cb32a2c1092972aafdf6151ca82533a8fb36abaeeb7fe19cfaa205e6",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 1024,
         "channels": 128,
         "has_bias": false,
@@ -1348,6 +1464,7 @@
         "heads": 4,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 32,
         "tile_n": 128
@@ -1357,6 +1474,7 @@
     {
       "executable": "d6d0e3e29ccf0b27ccce9bf57e60632e6308e3aae8f656e6c8ba382c6fc65b99",
       "runtime_metadata": {
+        "blocks_per_sm": 1,
         "bucket": 4096,
         "channels": 768,
         "has_bias": true,
@@ -1366,6 +1484,7 @@
         "heads": 12,
         "num_threads": 128,
         "pairs": false,
+        "persistent": false,
         "sm100_launch": null,
         "tile_j": 64,
         "tile_n": 128

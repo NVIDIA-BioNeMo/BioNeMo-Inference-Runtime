@@ -45,6 +45,28 @@
       "target_arch": "sm_86",
       "target_sm": 86
     },
+    "46641eb6dc057053da27d2c4c96278e509060adde74a9e1ecfb1053e961452fc": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 59392,
+      "image_sha256": "8d827c726e0ca43c3d40f3da6ba1fd0c7f5ed83cc558807e04dd68599297cc1b",
+      "image_size": 54160,
+      "kernel_sm": 120,
+      "kernel_symbol": "0240ac55bc61555eb640d098a13dcab592a8c9f7a759871e18a494dc8cc8b88b",
+      "launch_abi": "transition_mlp_sm120_ptr_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "46ab8ef91202f88e7e36aec400fa1c4e218b2902abc61748e2ebebcfbf409d46": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 82944,
+      "image_sha256": "b28907902a3872759198e1cc7a3873afd9e7101fb4ba17671bc9ef4d227ad1d5",
+      "image_size": 102168,
+      "kernel_sm": 120,
+      "kernel_symbol": "e7f474dab347885e0bf786b25e601a9ae17fe5670999496341be49223b32f1a5",
+      "launch_abi": "transition_mlp_sm120_ptr_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
     "497073338a1f7b7ceaac389d2f0cc050bffda381d0a002c3010cdcd2a04b129d": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 101376,
@@ -77,6 +99,17 @@
       "launch_abi": "transition_mlp_sm80_v1",
       "target_arch": "sm_89",
       "target_sm": 89
+    },
+    "4ccf2f273cda05ea8934e5ed659ab56a5e0ca49271ccbe6699cd16288633320d": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 99328,
+      "image_sha256": "3c95d81256271fa19dfb1574f33f6cefcc40b52596eb7dce9552c51efbc20452",
+      "image_size": 89200,
+      "kernel_sm": 120,
+      "kernel_symbol": "9dde33ba693f1de16b48ee610191bf1d74946dd3029e34611b237c9eca01af28",
+      "launch_abi": "transition_mlp_sm120_ptr_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
     },
     "4d5aa1f09ede8e50013a83ed69d8496da6faac28191fae15b76fbd4c1dbbab5c": {
       "dtype": "bf16",
@@ -124,7 +157,8 @@
     }
   },
   "kernel_symbols": {
-    "40da18deec36d893e515518e1001523ad7a1eccd94f4b319bab83b29cb0d3f54": "kd8ea0f188df5f37c62c3413c6fd8f304194ebd2c8163725c46562c2d9b17d1b9____________________________________________________________________________________________________________________________"
+    "40da18deec36d893e515518e1001523ad7a1eccd94f4b319bab83b29cb0d3f54": "kd8ea0f188df5f37c62c3413c6fd8f304194ebd2c8163725c46562c2d9b17d1b9____________________________________________________________________________________________________________________________",
+    "4610f1c87eed1e28e83289c941a683253b497641556d956c260fa11dd445f2b9": "k952d9e266166a4ae806a946aad68e10b3392bd753e1f9ec667d597a589da723d____________________________________________________________________________________________________________________________"
   },
   "sm90_launches": {
     "446cc90528832f4b0f353574e990f22074dc24b36788ba45fd8ca4d03ef98a06": {

@@ -35,12 +35,19 @@ namespace
 
 constexpr char kSM90LaunchAbi[] = "transition_mlp_sm90_v1";
 constexpr char kSM100LaunchAbi[] = "transition_mlp_sm100_mask_ptr_v1";
+constexpr char kSM120LaunchAbi[] = "transition_mlp_sm120_ptr_v1";
 constexpr char kSM80LaunchAbi[] = "transition_mlp_sm80_v1";
 
 /* An SM100 image takes the row mask's address, 0 for none, so it serves both mask states. */
 bool takes_mask_pointer(embedded::CubinImage const& image)
 {
   return image.cubin.launch_abi != nullptr && std::strcmp(image.cubin.launch_abi, kSM100LaunchAbi) == 0;
+}
+
+/* An SM120 image takes biases, row mask, and residual at run time, so it serves all eight states. */
+bool takes_runtime_operands(embedded::CubinImage const& image)
+{
+  return image.cubin.launch_abi != nullptr && std::strcmp(image.cubin.launch_abi, kSM120LaunchAbi) == 0;
 }
 
 /* Bare device pointers require explicit cross-device validation. */
@@ -106,16 +113,20 @@ void validate_launch(KernelConfig const& config, LaunchParams const& params)
   /* SM100, SM103 and SM107 run the SM100 kernel's images. */
   bool const is_sm100 = config.cubin.kernel_sm == 100
     && (config.spec.target_sm == 100 || config.spec.target_sm == 103 || config.spec.target_sm == 107);
-  char const* expected_abi = is_sm80 ? kSM80LaunchAbi : is_sm100 ? kSM100LaunchAbi : kSM90LaunchAbi;
+  bool const is_sm120 = config.cubin.kernel_sm == 120 && config.spec.target_sm == 120;
+  char const* expected_abi = is_sm80 ? kSM80LaunchAbi
+    : is_sm100                       ? kSM100LaunchAbi
+    : is_sm120                       ? kSM120LaunchAbi
+                                     : kSM90LaunchAbi;
   if (
-    (config.cubin.kernel_sm != 80 && config.cubin.kernel_sm != 90 && !is_sm100) || config.cubin.launch_abi == nullptr
-    || std::strcmp(config.cubin.launch_abi, expected_abi) != 0)
+    (config.cubin.kernel_sm != 80 && config.cubin.kernel_sm != 90 && !is_sm100 && !is_sm120)
+    || config.cubin.launch_abi == nullptr || std::strcmp(config.cubin.launch_abi, expected_abi) != 0)
   {
     throw std::invalid_argument("transition MLP CUBIN has an incompatible launch ABI");
   }
   if (
-    config.embedded_image == nullptr
-    || (config.embedded_image->sm90.enabled != (config.cubin.kernel_sm == 90) || config.embedded_image->sm100.enabled != is_sm100))
+    config.embedded_image == nullptr || config.embedded_image->sm90.enabled != (config.cubin.kernel_sm == 90)
+    || config.embedded_image->sm100.enabled != (is_sm100 || is_sm120))
     throw std::invalid_argument("transition MLP CUBIN has incompatible architecture launch metadata");
   if (!cubin_supports_sm(config.cubin, config.spec.target_sm))
     throw std::invalid_argument(
@@ -359,6 +370,83 @@ void launch_sm100(
     launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(transition_mlp_sm100)");
 }
 
+void launch_sm120(
+  cubin_kernel_t loaded,
+  KernelConfig const& config,
+  LaunchParams const& params,
+  CUcontext context,
+  std::uint32_t smem_bytes)
+{
+  validate_operand_devices(config, params, cuda_device_for_context(context));
+  auto const& metadata = config.embedded_image->sm100;
+  for (std::uint32_t dimension : metadata.cluster_dims)
+  {
+    if (dimension != 1)
+      throw std::invalid_argument("transition MLP SM120 CUBIN must launch unit clusters");
+  }
+  if (config.spec.ctas_per_sm == 0)
+    throw std::invalid_argument("transition MLP SM120 CUBIN has invalid ctas_per_sm");
+
+  abi::SM120Params device_params{};
+  CUtensorMapDataType const dtype = tma_data_type(true);
+  auto const encode
+    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, Tensor2View const& view, char const* name)
+  {
+    encode_tma_descriptor(descriptor, info, dtype, make_tma_tensor2_source(view, false), name);
+    finalize_sm100_tma_atom(descriptor);
+  };
+  encode(device_params.x_tma, metadata.x, params.x, "x");
+  encode(device_params.w1_tma, metadata.w1, params.w1, "w1");
+  encode(device_params.w2_tma, metadata.w2, params.w2, "w2");
+  encode(device_params.output_tma, metadata.output, params.output, "output");
+  device_params.x_coord = make_tensor2_s1_coord(params.x);
+  device_params.output_coord = make_tensor2_s1_coord(params.output);
+  if (config.spec.has_residual)
+  {
+    encode(device_params.residual_tma, metadata.residual, params.residual, "residual");
+    device_params.residual_coord = make_tensor2_s1_coord(params.residual);
+    device_params.has_res = 1;
+  }
+  else
+  {
+    device_params.residual_tma = device_params.x_tma;
+    device_params.residual_coord = device_params.x_coord;
+    device_params.has_res = 0;
+  }
+  device_params.b1_addr = config.spec.has_bias ? static_cast<std::int64_t>(params.b1.data) : 0;
+  device_params.b2_addr = config.spec.has_bias ? static_cast<std::int64_t>(params.b2.data) : 0;
+  device_params.mask_addr = config.spec.has_mask ? static_cast<std::int64_t>(params.mask.data) : 0;
+  device_params.rows = params.x.shape[0];
+  std::uint64_t const num_tiles
+    = ceil_div(static_cast<std::uint64_t>(params.x.shape[0]), static_cast<std::uint64_t>(config.spec.tile_m));
+  device_params.num_tiles = static_cast<std::int32_t>(checked_u32(num_tiles, "transition MLP SM120 tile count"));
+
+  void* kernel_params[abi::kSM120ParameterCount]{};
+  abi::pack_sm120_kernel_params(&device_params, kernel_params);
+
+  std::int32_t const multiprocessor_count = cuda_multiprocessor_count_for_context(context);
+  if (multiprocessor_count <= 0)
+    throw std::invalid_argument("current CUDA device has no active multiprocessors");
+  std::uint64_t const persistent_blocks
+    = static_cast<std::uint64_t>(multiprocessor_count) * static_cast<std::uint64_t>(config.spec.ctas_per_sm);
+
+  cubin_launch_config_t launch_config{};
+  launch_config.grid_x
+    = checked_u32(std::min<std::uint64_t>(num_tiles, persistent_blocks), "transition MLP SM120 grid.x");
+  launch_config.grid_y = launch_config.grid_z = 1;
+  launch_config.block_x = metadata.block_dims[0];
+  launch_config.block_y = metadata.block_dims[1];
+  launch_config.block_z = metadata.block_dims[2];
+  launch_config.cluster_x = 1;
+  launch_config.cluster_y = 1;
+  launch_config.cluster_z = 1;
+  launch_config.cluster_scheduling_policy = metadata.cluster_scheduling_policy;
+  launch_config.dynamic_smem_bytes = smem_bytes;
+  launch_config.stream = reinterpret_cast<CUstream>(static_cast<std::uintptr_t>(params.stream));
+  check_cuda_driver(
+    launch_cubin_kernel(loaded, &launch_config, kernel_params, nullptr), "launch_cubin_kernel(transition_mlp_sm120)");
+}
+
 KernelSpec make_kernel_spec(embedded::CubinImage const& image)
 {
   return KernelSpec{
@@ -374,6 +462,7 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.has_residual,
     image.tile_m,
     image.num_threads,
+    image.ctas_per_sm,
   };
 }
 
@@ -394,11 +483,14 @@ embedded::CubinImage const& find_embedded_cubin(
   for (std::size_t index = 0; index < registry.count; ++index)
   {
     embedded::CubinImage const& image = registry.images[index];
+    bool const runtime_ops = takes_runtime_operands(image);
     if (
       cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16
-      && image.is_silu_gate == is_silu_gate && image.is_three_way == is_three_way && image.has_bias == has_bias
-      && (takes_mask_pointer(image) || image.has_mask == has_mask) && image.has_residual == has_residual
-      && image.width == width && image.hidden == hidden && image.bucket == bucket)
+      && image.is_silu_gate == is_silu_gate && image.is_three_way == is_three_way
+      && (runtime_ops || image.has_bias == has_bias)
+      && (runtime_ops || takes_mask_pointer(image) || image.has_mask == has_mask)
+      && (runtime_ops || image.has_residual == has_residual) && image.width == width && image.hidden == hidden
+      && image.bucket == bucket)
       return image;
   }
   // A distinct type: a library without the image is not a malformed request.
@@ -442,9 +534,17 @@ KernelConfig make_kernel_config(
   embedded::CubinImage const& image = find_embedded_cubin(
     target_sm, dtype, is_silu_gate, is_three_way, has_bias, has_mask, has_residual, width, hidden, bucket);
   KernelSpec spec = make_kernel_spec(image);
-  /* A mask-pointer image runs either mask state; the config records the call's. */
-  if (takes_mask_pointer(image))
+  /* Runtime-operand images serve all requested combinations; record the call's flags. */
+  if (takes_runtime_operands(image))
+  {
+    spec.has_bias = has_bias;
     spec.has_mask = has_mask;
+    spec.has_residual = has_residual;
+  }
+  else if (takes_mask_pointer(image))
+  {
+    spec.has_mask = has_mask;
+  }
   return KernelConfig{spec, dtype, image.cubin, &image};
 }
 
@@ -459,11 +559,16 @@ void launch(KernelConfig const& config, LaunchParams const& params)
       "transition MLP config selects SM" + std::to_string(config.spec.target_sm) + " but current device is SM"
       + std::to_string(device_sm));
   }
-  cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin);
+  int const preferred_smem_carveout = (config.cubin.kernel_sm == 120 && config.spec.ctas_per_sm >= 2)
+    ? static_cast<int>(CU_SHAREDMEM_CARVEOUT_MAX_SHARED)
+    : -1;
+  cubin_kernel_t const loaded = load_embedded_kernel(context, config.cubin, true, preferred_smem_carveout);
   if (config.cubin.kernel_sm == 80)
     launch_sm80(loaded, config, params, context, dynamic_smem_bytes(config));
   else if (config.cubin.kernel_sm == 100)
     launch_sm100(loaded, config, params, context, dynamic_smem_bytes(config));
+  else if (config.cubin.kernel_sm == 120)
+    launch_sm120(loaded, config, params, context, dynamic_smem_bytes(config));
   else
     launch_sm90(loaded, config, params, context, dynamic_smem_bytes(config));
 }

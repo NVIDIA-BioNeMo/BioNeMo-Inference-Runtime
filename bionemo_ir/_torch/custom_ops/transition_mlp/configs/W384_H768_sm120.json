@@ -1,0 +1,26 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=48|act=relu|bias=1|mask=1|res=1": {
+      "tile_m": 32,
+      "warp_m": 2,
+      "warp_n": 4,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1,
+      "min_seqlen": 64
+    },
+    "S=96|act=relu|bias=1|mask=1|res=1": {
+      "tile_m": 64,
+      "warp_m": 2,
+      "warp_n": 4,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1
+    }
+  }
+}

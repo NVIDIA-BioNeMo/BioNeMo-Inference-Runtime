@@ -516,6 +516,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("has_residual", _BOOL, "bool has_residual;"),
             _Field("tile_m", _POSITIVE, "std::uint32_t tile_m;", suffix="U"),
             _Field("num_threads", _POSITIVE, "std::uint32_t num_threads;", suffix="U"),
+            # SM120 resident CTA target per SM; pre-SM120 images omit it and default to 1.
+            _Field("ctas_per_sm", _POSITIVE, "std::uint32_t ctas_per_sm;", suffix="U", default=1),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -529,7 +531,14 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "bucket",
         ),
         sm90=_Sm90Spec("enabled", ("x", "w1", "w2", "residual", "output"), rank=2),
-        sm100=_Sm100Spec("enabled", ("x", "w1", "w2"), clusters=True, ranks=(2, 4, 2)),
+        sm100=_Sm100Spec(
+            "enabled",
+            ("x", "w1", "w2"),
+            clusters=True,
+            ranks=(2, 4, 2),
+            optional=(("residual", 2), ("output", 2)),
+            sm120=(("x", 2), ("w1", 2), ("w2", 2), ("residual", 2), ("output", 2)),
+        ),
     ),
     # The SM90 image bulk-copies from raw addresses, not through TMA, so it records no tensor maps.
     "transition_mlp_w_norm": _FamilySpec(
@@ -1381,9 +1390,13 @@ def _runtime_keys(family: str, variant: VariantRecord) -> tuple[tuple[object, ..
     mask_modes: tuple[bool | None, ...] = (
         (False, True) if family in _NULLABLE_MASK_FAMILIES and variant.launch_abi.endswith("_mask_ptr_v1") else (None,)
     )
-    if family == "attn_epilogue" and variant.launch_abi == "attn_epilogue_sm120_ptr_v1":
+    if family == "transition_mlp" and variant.launch_abi == "transition_mlp_sm120_ptr_v1":
+        mask_modes = (False, True)
         bias_modes: tuple[bool | None, ...] = (False, True)
-        residual_modes: tuple[bool | None, ...] = (True,) if metadata["has_output_gate"] else (True, False)
+        residual_modes: tuple[bool | None, ...] = (False, True)
+    elif family == "attn_epilogue" and variant.launch_abi == "attn_epilogue_sm120_ptr_v1":
+        bias_modes = (False, True)
+        residual_modes = (True,) if metadata["has_output_gate"] else (True, False)
     else:
         bias_modes = (None,)
         residual_modes = (None,)

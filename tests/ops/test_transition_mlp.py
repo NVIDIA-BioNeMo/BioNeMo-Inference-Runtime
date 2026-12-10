@@ -13,7 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import json
+import types
+from collections.abc import Iterator, Mapping
+from typing import Any
 
 import pytest
 import torch
@@ -62,6 +66,11 @@ _SM100_VARIANTS = sorted(shipped_variants(100))
 _SM8X = (80, 86, 89)
 # Shared memory per block each SM8x config may use: 163 KB on SM80 (A100, A30), 99 KB on SM86 and SM89.
 _SM8X_SMEM_BYTES = {80: 163 * 1024, 86: 99 * 1024, 89: 99 * 1024}
+# SM120 runs its native TMA + warp-MMA kernel in 100 KiB SMEM/L1 (99 KiB opt-in per CTA, 1 KiB reserved/CTA).
+_SM80_KERNEL_SMS = (*_SM8X, 120)
+_SM120_SMEM_BYTES = 99 * 1024
+_SM120_TOTAL_SMEM_BYTES = 100 * 1024
+_SM120_RESERVED_SMEM_BYTES = 1024
 # Shared memory per block an SM100 or SM103 config may use: the 227 KiB opt-in less the 1 KiB the runtime reserves.
 _SM100_SMEM_BYTES = 226 * 1024
 
@@ -283,9 +292,10 @@ def test_malformed_config_keys_are_rejected(key):
 
 
 def _sm8x_tiles() -> list[tuple[int, TransitionMlpVariant, int]]:
-    """``(sm, variant, bucket)`` once for every distinct tile an SM8x config ships a variant with, lowest SM first."""
+    """``(sm, variant, bucket)`` once for every distinct tile an SM80-kernel config ships a variant with, lowest SM
+    first."""
     cases, seen = [], set()
-    for sm in _SM8X:
+    for sm in _SM80_KERNEL_SMS:
         for variant in sorted(shipped_variants(sm)):
             for bucket in buckets(sm, variant):
                 tile = (variant, tuple(sorted(get_tile_params(sm, variant, bucket).items())))
@@ -322,15 +332,11 @@ def test_sm80_kernel_matches_reference_on_non_aligned_tokens(sm, variant, bucket
     except ImportError:
         pytest.skip("the SM80 kernel runs from source, which this build strips")
     tile = get_tile_params(sm, variant, bucket)
-    kernel = source.make_kernel(variant, tile, kernel_abi="sm80")
-    smem = kernel.dynamic_smem_bytes(
-        variant.width,
-        variant.hidden,
-        variant.activation,
-        variant.has_bias,
-        tile_m=tile["tile_m"],
-        stages=tile["stages"],
-    )
+    # SM120 entries run the native SM120 TMA + warp-MMA kernel, which needs an SM120 GPU.
+    kernel_abi = transition_config.kernel_abi(sm, variant, bucket)
+    if kernel_abi == "sm120" and torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("the SM120 kernel needs an SM120 GPU")
+    smem = source.dynamic_smem_bytes(variant, tile, kernel_abi)
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     capacity = properties.shared_memory_per_block_optin
     if smem > capacity:
@@ -425,6 +431,416 @@ def test_sm8x_configs_fit_their_shared_memory(sm):
             assert smem <= _SM8X_SMEM_BYTES[sm], (sm, variant, bucket, smem)
 
 
+def test_sm120_configs_run_a_warp_mma_kernel_in_its_shared_memory() -> None:
+    """Every SM120 config runs the native SM120 TMA + warp-MMA kernel, fits the 100 KiB SMEM/L1 budget across
+    ``blocks_per_sm`` resident CTAs (including 1 KiB/CTA reserved SMEM), and names only valid SM120 knobs."""
+    try:
+        source = transition_cutedsl.load_source_module(transition_cutedsl.__package__)
+    except ImportError:
+        pytest.skip("kernel sources are stripped from this build")
+
+    sm120_knobs = {
+        "tile_m",
+        "warp_m",
+        "warp_n",
+        "stages",
+        "blocks_per_sm",
+        "handoff",
+        "h_stages",
+        "x_stages",
+        "l2_prefetch_x",
+        "epi_pipe",
+        "warp_spec",
+        "use_pp",
+        "num_sms",
+    }
+    variants = shipped_variants(120)
+    assert variants
+    for variant in variants:
+        for bucket in buckets(120, variant):
+            kernel_abi = transition_config.kernel_abi(120, variant, bucket)
+            assert kernel_abi == "sm120", (variant, bucket, kernel_abi)
+            tile = get_tile_params(120, variant, bucket)
+            assert {"tile_m", "warp_m", "warp_n", "stages"} <= set(tile) <= sm120_knobs
+            kernel = source.make_kernel(variant, tile, kernel_abi=kernel_abi)
+            smem = kernel.dynamic_smem_bytes(variant.width, variant.hidden, variant.activation, **tile)
+            blocks_per_sm = int(tile.get("blocks_per_sm", 1))
+            assert smem <= _SM120_SMEM_BYTES, (variant, bucket, smem)
+            assert (smem + _SM120_RESERVED_SMEM_BYTES) * blocks_per_sm <= _SM120_TOTAL_SMEM_BYTES, (
+                variant,
+                bucket,
+                smem,
+                blocks_per_sm,
+            )
+
+
+@pytest.mark.parametrize(
+    ("needed", "served"),
+    [
+        (_SM120_SMEM_BYTES, True),
+        (_SM120_SMEM_BYTES + 1, False),
+        (None, True),
+        (ImportError, False),
+        (ValueError, False),
+    ],
+)
+def test_an_entry_over_the_shared_memory_per_block_declines_its_calls(
+    needed: int | type[Exception] | None, served: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An SM120 entry whose kernel asks for more dynamic shared memory than a block may have (99 KiB) is not served,
+    so its calls keep the caller's path instead of failing to compile or launch; an entry the source cannot size
+    (``None``: a kernel ABI whose CUBIN builder checks it) is served as before, and an entry whose kernel source
+    cannot be imported or rejects its tile geometry (``ValueError``) is declined without raising. Runs without a GPU
+    or CuTeDSL."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    sized: list[tuple[TransitionMlpVariant, str | None]] = []
+
+    def dynamic_smem_bytes(
+        variant: TransitionMlpVariant, tile_params: Mapping[str, object], kernel_abi: str | None
+    ) -> int | None:
+        del tile_params
+        sized.append((variant, kernel_abi))
+        if needed is ImportError:
+            raise ImportError("no SM120 kernel source")
+        if needed is ValueError:
+            raise ValueError("invalid SM120 tile stages")
+        assert needed is None or isinstance(needed, int)
+        return needed
+
+    fake_source = types.SimpleNamespace(dynamic_smem_bytes=dynamic_smem_bytes)
+    monkeypatch.setattr(transition_cutedsl, "load_source_module", lambda _package: fake_source)
+    backend = TransitionMlpCuTe(sm_version=120)
+    variant = TransitionMlpVariant("relu", True, True, False, 128, 512)
+    bucket = buckets(120, variant)[-1]
+    assert bucket > transition_config.min_seqlen(120, variant, bucket)
+    assert backend._plan(variant, bucket * bucket) == (bucket, served, 16)
+    # Sized once per entry, and every row count of the bucket shares the answer.
+    assert backend._plan(variant, bucket * bucket + 1)[:2] == (bucket, served)
+    assert sized == [(variant, transition_config.kernel_abi(120, variant, bucket))]
+    # An empty call launches nothing, so it is always served.
+    assert backend._plan(variant, 0)[1]
+
+
+def _sm120_variants_sharing_a_compile() -> tuple[TransitionMlpVariant, TransitionMlpVariant, int]:
+    """Two shipped SM120 variants at the same bucket whose runtime-operand ABI compiles to one image."""
+    variant_a = TransitionMlpVariant("silu_gate", False, False, False, 128, 256)
+    variant_b = TransitionMlpVariant("silu_gate", False, True, True, 128, 256)
+    bucket = buckets(120, variant_a)[0]
+    assert bucket in buckets(120, variant_b)
+    return variant_a, variant_b, bucket
+
+
+def test_a_capture_reuses_an_executable_warmed_for_the_same_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While a CUDA graph captures, a variant whose compile another runtime-operand variant already built in this
+    process takes that executable instead of recording the unfused path; a compile this process has not built returns
+    ``None`` and reads no disk cache. Runs without a GPU or CuTeDSL."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    built: list[tuple[TransitionMlpVariant, str]] = []
+    loaded: list[tuple[object, ...]] = []
+
+    def compile_transition_mlp_source(
+        _compile: object,
+        _numeric: object,
+        compiled: TransitionMlpVariant,
+        tile_params: Mapping[str, object],
+        kernel_abi: str,
+    ) -> object:
+        del tile_params
+        built.append((compiled, kernel_abi))
+        return object()
+
+    fake_source = types.SimpleNamespace(
+        compile_transition_mlp_source=compile_transition_mlp_source,
+        call_adapter=lambda executable, kernel_abi: ("adapted", executable, kernel_abi),
+        dynamic_smem_bytes=lambda variant, tile_params, kernel_abi: None,
+    )
+    monkeypatch.setattr(transition_cutedsl, "load_source_module", lambda _package: fake_source)
+    monkeypatch.setattr(transition_cutedsl, "cute_numeric", lambda dtype: dtype)
+    monkeypatch.setattr(TransitionMlpCuTe, "_compiled_cache", {})
+    monkeypatch.setattr(TransitionMlpCuTe, "load_from_cache", lambda self, key: loaded.append(key))
+    monkeypatch.setattr(TransitionMlpCuTe, "save_to_cache", lambda self, key, executable: None)
+    backend = TransitionMlpCuTe(sm_version=120)
+    warmed_variant, shared_variant, bucket = _sm120_variants_sharing_a_compile()
+
+    # Nothing is built yet: the capture records the unfused path and touches neither the disk cache nor a compile.
+    assert backend._get_or_compile(torch.bfloat16, shared_variant, bucket, False, capturing=True) is None
+    assert (built, loaded) == ([], [])
+    eager = backend._get_or_compile(torch.bfloat16, warmed_variant, bucket, False)
+    assert len(built) == 1 and len(loaded) == 1
+    captured = backend._get_or_compile(torch.bfloat16, shared_variant, bucket, False, capturing=True)
+    assert captured is not None and captured[1] is eager[1]
+    assert len(built) == 1 and len(loaded) == 1
+
+
+def test_sm120_disk_cache_key_includes_device_sm_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Persistent SM120 source executables bake the device SM count into the host grid, so both in-process and disk
+    source cache keys distinguish GPUs with different SM counts without clearing the cache between them, while the
+    packaged CUBIN lookup stays device-independent."""
+    keys: list[tuple[object, ...]] = []
+    compiled_sms: list[object] = []
+
+    def compile_source(
+        _compile: object,
+        _numeric: object,
+        _compiled: TransitionMlpVariant,
+        tile_params: Mapping[str, object],
+        _kernel_abi: str,
+    ) -> tuple[str, object]:
+        compiled_sms.append(tile_params.get("num_sms"))
+        return ("raw", tile_params.get("num_sms"))
+
+    fake_source = types.SimpleNamespace(
+        compile_transition_mlp_source=compile_source,
+        call_adapter=lambda executable, kernel_abi: ("adapted", executable, kernel_abi),
+        dynamic_smem_bytes=lambda *_args, **_kwargs: None,
+    )
+    sm_counts = {0: 82, 1: 188}
+    monkeypatch.setattr(transition_cutedsl, "load_source_module", lambda _package: fake_source)
+    monkeypatch.setattr(transition_cutedsl, "cute_numeric", lambda dtype: dtype)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda dev: types.SimpleNamespace(multi_processor_count=sm_counts[int(dev)]),
+    )
+    monkeypatch.setattr(TransitionMlpCuTe, "_compiled_cache", {})
+    monkeypatch.setattr(TransitionMlpCuTe, "load_from_cache", lambda self, key: keys.append(key))
+    monkeypatch.setattr(TransitionMlpCuTe, "save_to_cache", lambda self, key, executable: None)
+    variant = TransitionMlpVariant("relu", True, True, True, 128, 512)
+    bucket = buckets(120, variant)[0]
+    backend = TransitionMlpCuTe(sm_version=120)
+
+    exe_gpu0 = backend._get_or_compile(torch.bfloat16, variant, bucket, False, device=0)
+    exe_gpu1 = backend._get_or_compile(torch.bfloat16, variant, bucket, False, device=1)
+    assert exe_gpu0 is not exe_gpu1
+    assert exe_gpu0[1] == ("raw", 82) and exe_gpu1[1] == ("raw", 188)
+    assert backend._get_or_compile(torch.bfloat16, variant, bucket, False, device=0) is exe_gpu0
+    assert backend._get_or_compile(torch.bfloat16, variant, bucket, False, device=1) is exe_gpu1
+    assert compiled_sms == [82, 188]
+    assert len(keys) == 2 and keys[0] != keys[1]
+    assert keys[0][-1] == 82 and keys[1][-1] == 188
+
+    # CUBIN lookup is device-independent: its launcher computes the grid at runtime.
+    class _FakeCubin(transition_cutedsl.CuTeDSLKernelLibraryExecutable):
+        def __init__(self) -> None:
+            pass
+
+    cubin_loads: list[tuple[object, ...]] = []
+    cubin_exe = _FakeCubin()
+
+    def load_cubin(
+        cache: dict[tuple[object, ...], Any], key: tuple[object, ...], _name: str, _factory: object
+    ) -> _FakeCubin:
+        cubin_loads.append(key)
+        cache[key] = cubin_exe
+        return cubin_exe
+
+    monkeypatch.setattr(TransitionMlpCuTe, "_compiled_cache", {})
+    monkeypatch.setattr(transition_cutedsl, "populate_compiled_cache_from_library", load_cubin)
+    cubin_gpu0 = backend._get_or_compile(torch.bfloat16, variant, bucket, True, device=0)
+    cubin_gpu1 = backend._get_or_compile(torch.bfloat16, variant, bucket, True, device=1)
+    assert cubin_gpu0 is cubin_exe and cubin_gpu1 is cubin_exe
+    assert cubin_loads == [backend._key(torch.bfloat16, variant, bucket)]
+
+
+def test_run_queries_stream_capture_on_operand_device_on_cold_path_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cold ``run()`` queries stream-capture state on the operand's device and passes it to ``_build``; warm calls
+    hit the in-process cache without querying capture state. Runs without a GPU or CuTeDSL."""
+    variant = TransitionMlpVariant("silu_gate", False, False, False, 128, 512)
+    bucket = buckets(120, variant)[0]
+    active_device = [0]
+    capture_queries: list[int] = []
+    build_calls: list[tuple[int, bool, torch.device | int | None]] = []
+    launches: list[object] = []
+
+    class _FakeTensor:
+        def __init__(self, shape: tuple[int, ...], device_idx: int) -> None:
+            self.shape = shape
+            self.dtype = torch.bfloat16
+            self.device = torch.device("cuda", device_idx)
+            self.is_cuda = True
+
+        def get_device(self) -> int:
+            return self.device.index
+
+        def numel(self) -> int:
+            out = 1
+            for dim in self.shape:
+                out *= dim
+            return out
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def data_ptr(self) -> int:
+            return 0
+
+        def element_size(self) -> int:
+            return 2
+
+        def stride(self, dim: int | None = None) -> tuple[int, ...] | int:
+            strides = (self.shape[-1], 1)
+            return strides if dim is None else strides[dim]
+
+        def reshape(self, *shape: int) -> "_FakeTensor":
+            return _FakeTensor(shape, self.device.index)
+
+        def view(self, *shape: int) -> "_FakeTensor":
+            return _FakeTensor(shape, self.device.index)
+
+    @contextlib.contextmanager
+    def fake_device(dev: torch.device | int) -> Iterator[None]:
+        prev = active_device[0]
+        active_device[0] = dev.index if isinstance(dev, torch.device) else int(dev)
+        try:
+            yield
+        finally:
+            active_device[0] = prev
+
+    def fake_is_capturing() -> bool:
+        capture_queries.append(active_device[0])
+        return active_device[0] == 1
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: active_device[0])
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_is_capturing)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: types.SimpleNamespace(multi_processor_count=188),
+    )
+    monkeypatch.setattr(TransitionMlpCuTe, "_compiled_cache", {})
+    monkeypatch.setattr(transition_cutedsl, "launch_compiled_kernel", lambda *args: launches.append(args[0]))
+
+    backend = TransitionMlpCuTe(sm_version=120)
+    monkeypatch.setattr(backend, "_fits", lambda _variant, _bucket: True)
+    fake_exe = object()
+
+    def fake_build(
+        dtype: torch.dtype,
+        var: TransitionMlpVariant,
+        bkt: int,
+        force_cubin: bool,
+        capturing: bool,
+        *,
+        device: torch.device | int | None = None,
+    ) -> object:
+        del force_cubin
+        build_calls.append((active_device[0], capturing, device))
+        TransitionMlpCuTe._compiled_cache[backend._source_key(dtype, var, bkt, device=device)] = fake_exe
+        return fake_exe
+
+    monkeypatch.setattr(backend, "_build", fake_build)
+
+    rows = bucket * bucket
+    x = _FakeTensor((rows, variant.width), device_idx=1)
+    w1 = _FakeTensor((2 * variant.hidden, variant.width), device_idx=1)
+    w2 = _FakeTensor((variant.width, variant.hidden), device_idx=1)
+    out = _FakeTensor((rows, variant.width), device_idx=1)
+
+    # Cold call switches to cuda:1 before querying capture state and passes capturing=True to _build.
+    assert backend.run(variant, x, w1, None, w2, None, None, None, out=out) is out
+    assert capture_queries == [1]
+    assert build_calls == [(1, True, torch.device("cuda", 1))]
+    assert launches == [fake_exe]
+
+    # Warm call hits the cache and skips querying capture state.
+    assert backend.run(variant, x, w1, None, w2, None, None, None, out=out) is out
+    assert capture_queries == [1]
+    assert len(build_calls) == 1
+    assert len(launches) == 2
+
+
+def test_sm120_swiglu_negative_gate_tail_avoids_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM120 SwiGLU evaluates negative gates with ``exp(g) / (1 + exp(g))`` so large negative gates do not lose
+    the tail to ``1 + tanh_approx(0.5 * g)`` cancellation."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120 (current SM{SM_VERSION})")
+    try:
+        transition_cutedsl.load_source_module(transition_cutedsl.__package__)
+    except ImportError:
+        pytest.skip("kernel sources are stripped from this build")
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    variant = TransitionMlpVariant("silu_gate", False, False, False, 128, 512)
+    op = get_transition_mlp_op(torch.bfloat16, **variant._asdict())
+    assert op is not None
+    rows = 128 * 128
+    # Construct x and w1 so every value projection is 1.0 and gates span [-14, -6] where tanh cancellation fails.
+    x = torch.zeros(rows, variant.width, device="cuda", dtype=torch.bfloat16)
+    x[:, 0] = 1.0
+    w1 = torch.zeros(2 * variant.hidden, variant.width, device="cuda", dtype=torch.bfloat16)
+    w1[: variant.hidden, 0] = 1.0
+    gates = torch.linspace(-14.0, -6.0, variant.hidden, device="cuda", dtype=torch.bfloat16)
+    w1[variant.hidden :, 0] = gates
+    # Each output column selects one gate magnitude so cancellation cannot hide inside a sum over H.
+    w2 = torch.zeros(variant.width, variant.hidden, device="cuda", dtype=torch.bfloat16)
+    cols = torch.arange(variant.width, device="cuda")
+    w2[cols, cols * (variant.hidden // variant.width)] = 1.0
+
+    with torch.inference_mode():
+        out = op(x, w1, None, w2, None, None, None)
+    assert out is not None
+    reference = transition_mlp_reference(
+        x.float(), w1.float(), None, w2.float(), None, None, None, activation="silu_gate"
+    )
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out.float(), reference, atol=1e-6, rtol=3e-2)
+
+
+@pytest.mark.parametrize(("bucket", "handoff"), [(64, "smem"), (128, "reg")])
+@pytest.mark.parametrize("has_bias", [False, True])
+def test_sm120_relu_clamps_negatives_and_propagates_nan(
+    bucket: int, handoff: str, has_bias: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM120 ReLU clamps finite negative pre-activations to zero and lets NaNs propagate into GEMM2 in both
+    register and shared-memory handoff paths, with and without ``b1``."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120 (current SM{SM_VERSION})")
+    try:
+        transition_cutedsl.load_source_module(transition_cutedsl.__package__)
+    except ImportError:
+        pytest.skip("kernel sources are stripped from this build")
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    variant = TransitionMlpVariant("relu", True, True, False, 128, 512)
+    assert get_tile_params(120, variant, bucket).get("handoff", "reg") == handoff
+    backend = TransitionMlpCuTe(sm_version=120)
+    executable = backend._get_or_compile(torch.bfloat16, variant, bucket, False)
+    assert executable is not None
+    rows = bucket * bucket
+    x = torch.full((rows, variant.width), -1.0, device="cuda", dtype=torch.bfloat16)
+    x[0, :] = float("nan")
+    w1 = torch.full((variant.hidden, variant.width), 0.125, device="cuda", dtype=torch.bfloat16)
+    w2 = torch.full((variant.width, variant.hidden), 0.125, device="cuda", dtype=torch.bfloat16)
+    b1 = torch.full((variant.hidden,), -0.5, device="cuda", dtype=torch.bfloat16) if has_bias else None
+    b2 = torch.zeros(variant.width, device="cuda", dtype=torch.bfloat16) if has_bias else None
+    out = torch.empty_like(x)
+
+    with torch.inference_mode():
+        launch_compiled_kernel(executable, x, w1, b1, w2, b2, None, None, out)
+    assert torch.isnan(out[0]).all()
+    assert torch.equal(out[1:], torch.zeros_like(out[1:]))
+
+
+def test_every_shipped_sm120_entry_fits_its_shared_memory_at_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dispatch fit check sizes each shipped SM120 entry as its kernel does and serves all of them."""
+    try:
+        source = transition_cutedsl.load_source_module(transition_cutedsl.__package__)
+    except ImportError:
+        pytest.skip("kernel sources are stripped from this build")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    backend = TransitionMlpCuTe(sm_version=120)
+    for variant in shipped_variants(120):
+        for bucket in buckets(120, variant):
+            kernel_abi = transition_config.kernel_abi(120, variant, bucket)
+            tile = get_tile_params(120, variant, bucket)
+            kernel = source.make_kernel(variant, tile, kernel_abi=kernel_abi)
+            expected = kernel.dynamic_smem_bytes(variant.width, variant.hidden, variant.activation, **tile)
+            assert source.dynamic_smem_bytes(variant, tile, kernel_abi) == expected, (variant, bucket)
+            assert backend._fits(variant, bucket), (variant, bucket, expected)
+
+
 @pytest.mark.parametrize("mode", _CUTEDSL_MODES)
 @pytest.mark.parametrize("in_place", [False, True])
 def test_op_returns_output_shaped_like_residual(mode, in_place, monkeypatch):
@@ -476,14 +892,22 @@ def test_op_declines_calls_it_cannot_run():
     assert op(x, w1, b1, w2, b2, residual, mask.cpu()) is None
 
 
-def test_three_way_op_declines_a_two_way_projection():
+def test_three_way_op_declines_a_two_way_projection(monkeypatch: pytest.MonkeyPatch) -> None:
     """The 3-way op reads three blocks of W1 rows, so a 2-way block's two blocks keep the caller's own path."""
-    if SM_VERSION not in (90, 100, 103, 107):
-        pytest.skip(f"the 3-way SwiGLU ships on SM90, SM100, SM103 and SM107 (current SM{SM_VERSION})")
+    if SM_VERSION not in (90, 100, 103, 107, 120):
+        pytest.skip(f"the 3-way SwiGLU ships on SM90, SM100, SM103, SM107 and SM120 (current SM{SM_VERSION})")
+    if SM_VERSION == 120:
+        try:
+            transition_cutedsl.load_source_module(transition_cutedsl.__package__)
+        except ImportError:
+            pytest.skip("kernel sources are stripped from this build")
+        monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
     variant = TransitionMlpVariant("silu_gate_3way", False, False, False, 128, 256)
     op = get_transition_mlp_op(torch.bfloat16, **variant._asdict())
     assert op is not None
-    x, w1, _, w2, *_ = _operands(variant, 1, 16)
+    # Tokens past every small-call cutoff the variant ships (SM120's is 48), so the 3-way projection is accepted.
+    cutoff = max(transition_config.min_seqlen(SM_VERSION, variant, bucket) for bucket in buckets(SM_VERSION, variant))
+    x, w1, _, w2, *_ = _operands(variant, 1, max(16, cutoff))
     two_way = w1[: 2 * variant.hidden]
     assert op.accepts(x, None, w1, None, w2, None)
     assert not op.accepts(x, None, two_way, None, w2, None)
@@ -517,12 +941,14 @@ def test_shipped_variants_skip_bundles_the_runtime_rejects(tmp_path, monkeypatch
         ("W128_H512_sm86.json", {"kernel_abi": "sm80"}),
         ("W64_H128_sm86.json", {"kernel_abi": "sm90"}),
         ("W64_H256_sm86.json", {"kernel_abi": "sm80", "kernel_variant": "other"}),
-        ("W64_H128_sm120.json", {"kernel_abi": "sm100"}),
+        ("W64_H128_sm121.json", {"kernel_abi": "sm80"}),
+        ("W64_H256_sm120.json", {"kernel_abi": "sm100"}),
     ):
         (tmp_path / name).write_text(json.dumps({**header, "configs": configs}))
 
     shipped = {TransitionMlpVariant("relu", True, True, residual, 128, 512) for residual in (False, True)}
     assert shipped_variants(86) == shipped
+    assert shipped_variants(121) == frozenset()
     assert shipped_variants(120) == frozenset()
     for width, hidden in ((128, 512), (64, 128), (64, 256)):
         variant = TransitionMlpVariant("relu", True, True, True, width, hidden)
@@ -617,6 +1043,43 @@ def test_forced_cubins_select_the_op_only_when_its_family_ships(monkeypatch):
     mask = torch.ones(1, 9, 9, 1, device="cuda", dtype=torch.bfloat16)
     with torch.inference_mode():
         assert layer(z, mask=mask, residual=True).shape == z.shape
+
+
+@pytest.mark.parametrize(("sm", "falls_back"), [(89, False), (100, True), (120, True)])
+def test_forced_cubins_without_an_image_keep_the_layer_path_on_late_sms(
+    sm: int, falls_back: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under ``CUTEDSL_FORCE_CUBIN`` a library without the SM's image raises the library error a bound op turns into
+    ``None`` on the SMs whose images shipped after earlier libraries (SM100 family and SM120), and fails loudly elsewhere."""
+    monkeypatch.setattr(TransitionMlpCuTe, "_compiled_cache", {})
+    monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
+
+    def library_without_image(*_args: object, **_kwargs: object) -> Any:
+        raise transition_cubin.TransitionMlpCubinMissing(f"no SM{sm} transition MLP CUBIN")
+
+    monkeypatch.setattr(transition_cutedsl, "populate_compiled_cache_from_library", library_without_image)
+    backend = TransitionMlpCuTe(sm_version=sm)
+    variant = TransitionMlpVariant("relu", True, True, True, 128, 512)
+    expected = transition_cubin.TransitionMlpCubinMissing if falls_back else RuntimeError
+    with pytest.raises(expected):
+        backend._load_cubin_executable(("cubin", sm, *variant, 64), torch.bfloat16, variant, 64)
+    if falls_back:
+        three_way = TransitionMlpVariant("silu_gate_3way", False, False, False, 128, 256)
+        assert not backend.ships(torch.bfloat16, three_way)
+
+
+def test_sm120_small_call_cutoffs_stay_below_the_tuned_sizes() -> None:
+    """On SM120 a C = 256 call of a few rows reaches few of its 188 SMs while every CTA streams all the weights, so
+    each C = 256 variant's smallest bucket keeps the layer's unfused path below a ``min_seqlen``; every cutoff lies
+    under 128 tokens, so calls from 128 up always run the kernel."""
+    for variant in shipped_variants(120):
+        anchors = buckets(120, variant)
+        cutoffs = [transition_config.min_seqlen(120, variant, bucket) for bucket in anchors]
+        assert all(cutoff < 128 for cutoff in cutoffs), (variant, cutoffs)
+        if variant.width == 256:
+            assert cutoffs[0] > 0, variant
+        if variant.width == 64:
+            assert not any(cutoffs), (variant, cutoffs)
 
 
 @pytest.mark.parametrize("sm", _SM8X)

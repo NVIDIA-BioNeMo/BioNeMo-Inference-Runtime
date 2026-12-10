@@ -29,11 +29,14 @@ dual GEMM buckets on: ``sqrt(I * J)`` for a pair representation ``[I, J, C]``. T
 enumerates every bundle through :func:`bundle_variants`, so each image is the tile a call of its
 bucket selects. SM80, SM86 and SM89 run the SM80 kernel. SM90 runs the SM90 kernel, or the SM80
 kernel where a bundle or an entry declares it: the SM90 kernel's CTA multiplies 128 rows by every
-weight, so a call of few rows reaches few SMs. SM100 and SM103 run the SM100 kernel for SwiGLU.
+weight, so a call of few rows reaches few SMs. SM100, SM103 and SM107 run the SM100 kernel for
+SwiGLU. SM120 runs its native TMA warp-MMA kernel.
 
-The SM100 kernel takes the row mask as a run-time address, so one image serves both mask states of a variant
-(:data:`RUNTIME_MASK_ABIS`): a bundle keeps an entry per mask state, each with its own ``min_seqlen``, and the two
-entries of a bucket must name the same tile.
+The SM100 kernel takes the row mask as a run-time address, so one image serves both mask states of a
+variant (:data:`RUNTIME_MASK_ABIS`). The SM120 kernel takes biases, row mask, and residual as
+run-time operands, so one image serves all eight combinations of those axes
+(:data:`RUNTIME_OPERAND_ABIS`). A bundle still keeps an entry per shipped variant with its own
+``min_seqlen``, and entries that share one image must name the same tile.
 """
 
 from __future__ import annotations
@@ -51,7 +54,8 @@ CONFIGS_DIR = Path(__file__).with_name("configs")
 ACTIVATIONS = {"relu": 1, "silu_gate": 2, "silu_gate_3way": 3}
 # Each SM's own kernel ABI, and every ABI its bundles may declare. SM103 runs the SM100 kernel's images, built for
 # sm_103a; its bundles are copies of SM100's, tiles and small-call cutoffs alike, until a B300 retunes them.
-KERNEL_ABIS = {80: "sm80", 86: "sm80", 89: "sm80", 90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100"}
+# SM120 runs its native TMA warp-MMA kernel (warp-level MMA, single-CTA persistent grid, no tcgen05/TMEM).
+KERNEL_ABIS = {80: "sm80", 86: "sm80", 89: "sm80", 90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
 _RUNNABLE_ABIS = {
     80: {"sm80"},
     86: {"sm80"},
@@ -60,9 +64,12 @@ _RUNNABLE_ABIS = {
     100: {"sm100"},
     103: {"sm100"},
     107: {"sm100"},
+    120: {"sm120", "sm80"},
 }
 #: Kernel ABIs whose kernels take the row mask as a run-time address, 0 for none: one compile serves both mask states.
 RUNTIME_MASK_ABIS = frozenset({"sm100"})
+#: Kernel ABIs whose kernels take biases, row mask, and residual as run-time operands: one compile serves all eight.
+RUNTIME_OPERAND_ABIS = frozenset({"sm120"})
 # The bucket of a size-independent entry.
 ANY_SIZE = 0
 _FILE_RE = re.compile(r"^W(?P<width>\d+)_H(?P<hidden>\d+)_sm(?P<sm>\d+)\.json$")
@@ -106,9 +113,17 @@ class TileEntry(NamedTuple):
 
 
 def image_variant(variant: TransitionMlpVariant, kernel_abi: str | None) -> TransitionMlpVariant:
-    """The variant ``kernel_abi`` compiles to run ``variant``: one without a mask state where the mask is a run-time
-    operand (:data:`RUNTIME_MASK_ABIS`), so both mask states share it."""
-    return variant._replace(has_mask=False) if kernel_abi in RUNTIME_MASK_ABIS else variant
+    """The variant ``kernel_abi`` compiles to run ``variant``.
+
+    A kernel of :data:`RUNTIME_OPERAND_ABIS` takes biases, mask, and residual at run time, so one
+    image serves all eight combinations of those axes. A kernel of :data:`RUNTIME_MASK_ABIS` takes
+    only the row mask at run time, so one image serves both mask states.
+    """
+    if kernel_abi in RUNTIME_OPERAND_ABIS:
+        return variant._replace(has_bias=False, has_mask=False, has_residual=False)
+    if kernel_abi in RUNTIME_MASK_ABIS:
+        return variant._replace(has_mask=False)
+    return variant
 
 
 def w1_rows(variant: TransitionMlpVariant) -> int:
@@ -203,17 +218,18 @@ def bundle_variants(
                 TransitionMlpVariant(parsed.activation, parsed.has_bias, parsed.has_mask, has_residual, width, hidden)
             )
     declared = {variant: _variant_entries(configs, variant, kernel_abi) for variant in variants}
-    # A run-time mask's one image runs both mask states: their entries of a bucket must name one tile.
+    # Entries sharing a run-time-operand image (mask on SM100; bias/mask/residual on SM120) must name one tile.
+    shared_abis = RUNTIME_MASK_ABIS | RUNTIME_OPERAND_ABIS
     tiles: dict[tuple, TileEntry] = {}
     for variant, entries in declared.items():
         for bucket, entry in entries.items():
-            if entry.kernel_abi not in RUNTIME_MASK_ABIS:
+            if entry.kernel_abi not in shared_abis:
                 continue
             twin = tiles.setdefault((image_variant(variant, entry.kernel_abi), bucket), entry)
             if twin.tile_params != entry.tile_params or twin.kernel_abi != entry.kernel_abi:
                 raise ValueError(
-                    f"transition MLP {twin.key} and {entry.key} run one {entry.kernel_abi} image with the mask as an "
-                    f"operand, so they need one tile; got {twin.tile_params} and {entry.tile_params}"
+                    f"transition MLP {twin.key} and {entry.key} run one {entry.kernel_abi} image with run-time "
+                    f"operands, so they need one tile; got {twin.tile_params} and {entry.tile_params}"
                 )
     return declared
 

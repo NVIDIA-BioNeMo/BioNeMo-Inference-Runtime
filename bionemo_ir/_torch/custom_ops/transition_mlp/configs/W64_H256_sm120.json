@@ -1,0 +1,59 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=96|act=relu|bias=1|mask=1": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 1,
+      "stages": 3,
+      "blocks_per_sm": 2,
+      "handoff": "reg",
+      "x_stages": 2
+    },
+    "S=256|act=relu|bias=1|mask=1": {
+      "tile_m": 128,
+      "warp_m": 4,
+      "warp_n": 1,
+      "stages": 3,
+      "blocks_per_sm": 2,
+      "handoff": "reg",
+      "x_stages": 1
+    },
+    "S=96|act=silu_gate|bias=0|mask=0": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 1,
+      "stages": 4,
+      "blocks_per_sm": 2,
+      "handoff": "reg",
+      "x_stages": 2
+    },
+    "S=256|act=silu_gate|bias=0|mask=0": {
+      "tile_m": 128,
+      "warp_m": 8,
+      "warp_n": 1,
+      "stages": 3,
+      "blocks_per_sm": 1,
+      "handoff": "reg",
+      "x_stages": 2
+    },
+    "S=96|act=silu_gate|bias=0|mask=1": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 1,
+      "stages": 4,
+      "blocks_per_sm": 2,
+      "handoff": "reg",
+      "x_stages": 2
+    },
+    "S=256|act=silu_gate|bias=0|mask=1": {
+      "tile_m": 128,
+      "warp_m": 8,
+      "warp_n": 1,
+      "stages": 3,
+      "blocks_per_sm": 1,
+      "handoff": "reg",
+      "x_stages": 2
+    }
+  }
+}

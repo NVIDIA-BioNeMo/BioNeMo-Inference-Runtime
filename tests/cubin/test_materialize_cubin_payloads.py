@@ -314,10 +314,25 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
             "has_bias": True,
             "has_mask": True,
             "has_residual": True,
-            "tile_m": 128,
-            "num_threads": 384,
+            "tile_m": 64 if kernel_sm == 120 else 128,
+            "num_threads": 128 if kernel_sm == 120 else 384,
             "sm90_launch": _sm90_launch(family, dtype) if kernel_sm == 90 else None,
             **({"sm100_launch": _sm100_launch(family, dtype)} if kernel_sm == 100 else {}),
+            **(
+                {
+                    "ctas_per_sm": 2,
+                    "sm100_launch": {
+                        "block_dims": [128, 1, 1],
+                        "cluster_dims": [1, 1, 1],
+                        "cluster_scheduling_policy": "default",
+                        "tma_descriptors": {
+                            name: _tma_descriptor(dtype, 2) for name in ("x", "w1", "w2", "residual", "output")
+                        },
+                    },
+                }
+                if kernel_sm == 120
+                else {}
+            ),
         }
     elif family == "trimul_kf_k1":
         concrete = {
@@ -2430,3 +2445,53 @@ def test_transition_mlp_sm100_mixed_tma_ranks(tmp_path: Path, target_sm: int) ->
     )
     with pytest.raises(materializer.MaterializationError, match=r"w1.rank must be 4"):
         materializer.verify_packs([(family, index)])
+
+
+@pytest.mark.parametrize("flag", ["has_bias", "has_mask", "has_residual"])
+def test_transition_mlp_sm120_runtime_operand_images_claim_all_flag_states(tmp_path: Path, flag: str) -> None:
+    """An SM120 runtime-operand image claims all 8 (bias, mask, residual) states, emits 5 rank-2 TMA descriptors on a
+    single-CTA cluster with ctas_per_sm, and rejects a second image differing only in those runtime flags."""
+    family = "transition_mlp"
+    launch_abi = "transition_mlp_sm120_ptr_v1"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, target_sm=120, launch_abi=launch_abi)
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    header = (result.output_dir / f"{family}_registry.h").read_text()
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+    assert "SM100LaunchInfo sm100;" in header
+    assert "std::uint32_t ctas_per_sm;" in header
+    assert all(f"TmaDescriptorInfo {name};" in header for name in ("x", "w1", "w2", "residual", "output"))
+    assert f'"{launch_abi}"' in source
+
+    def add_flag_twin(value: dict[str, object]) -> None:
+        variants = value["variants"]
+        assert isinstance(variants, list)
+        twin = json.loads(json.dumps(variants[0]))
+        twin["runtime_metadata"][flag] = not twin["runtime_metadata"][flag]
+        twin["variant_id"] = hashlib.sha256(f"sm120-{flag}-twin".encode()).hexdigest()[:20]
+        variants.append(twin)
+
+    _mutate_records(index, add_flag_twin)
+    with pytest.raises(materializer.MaterializationError, match="runtime key"):
+        materializer.materialize([(family, index)], tmp_path / "build-dup")
+
+
+def test_transition_mlp_sm120_rejects_multi_cta_cluster_and_wrong_tma_rank(tmp_path: Path) -> None:
+    family = "transition_mlp"
+    launch_abi = "transition_mlp_sm120_ptr_v1"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, target_sm=120, launch_abi=launch_abi)
+    _mutate_records(
+        index,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"]["tma_descriptors"]["w1"].update(rank=4),
+    )
+    with pytest.raises(materializer.MaterializationError, match=r"w1.rank must be 2"):
+        materializer.verify_packs([(family, index)])
+
+    index_cluster = _write_case(
+        tmp_path / "source-cluster", family, kernel_sm=120, target_sm=120, launch_abi=launch_abi
+    )
+    _mutate_records(
+        index_cluster,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"].update(cluster_dims=[2, 1, 1]),
+    )
+    with pytest.raises(materializer.MaterializationError, match="cluster_dims"):
+        materializer.verify_packs([(family, index_cluster)])

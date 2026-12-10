@@ -246,6 +246,73 @@ static_assert(sizeof(SM100Params::residual) == 24 && sizeof(SM100Params::mask) =
 static_assert(sizeof(SM100Params::output) == 24);
 static_assert(sm100_parameter_count(true) == 9U);
 
+/* Native SM120 device ABI transition_mlp_sm120_ptr_v1, verified from EIATTR_KPARAM_INFO:
+ *
+ *   ord  0  0x000  0x80  x_tma           CUtensorMap
+ *   ord  1  0x080  0x04  x_coord         CoordTensorS1
+ *   ord  2  0x0c0  0x80  w1_tma          CUtensorMap
+ *   ord  3  0x140  0x80  w2_tma          CUtensorMap
+ *   ord  4  0x1c0  0x80  residual_tma    CUtensorMap
+ *   ord  5  0x240  0x04  residual_coord  CoordTensorS1
+ *   ord  6  0x280  0x80  output_tma      CUtensorMap
+ *   ord  7  0x300  0x04  output_coord    CoordTensorS1
+ *   ord  8  0x308  0x08  b1_addr         std::int64_t
+ *   ord  9  0x310  0x08  b2_addr         std::int64_t
+ *   ord 10  0x318  0x08  mask_addr       std::int64_t
+ *   ord 11  0x320  0x04  has_res         std::int32_t
+ *   ord 12  0x324  0x04  rows            std::int32_t
+ *   ord 13  0x328  0x04  num_tiles       std::int32_t
+ *
+ * Total parameter bank size is 0x32c bytes. Biases, row mask, and residual are runtime operands
+ * (0 for absent; residual_tma aliases x_tma when has_res == 0), so one image serves all eight
+ * combinations of (bias, mask, residual) for a shape, activation, and bucket.
+ */
+struct SM120Params
+{
+  CUtensorMap x_tma;
+  CoordTensorS1 x_coord;
+  CUtensorMap w1_tma;
+  CUtensorMap w2_tma;
+  CUtensorMap residual_tma;
+  CoordTensorS1 residual_coord;
+  CUtensorMap output_tma;
+  CoordTensorS1 output_coord;
+  std::int64_t b1_addr;
+  std::int64_t b2_addr;
+  std::int64_t mask_addr;
+  std::int32_t has_res;
+  std::int32_t rows;
+  std::int32_t num_tiles;
+};
+
+inline constexpr std::size_t kSM120ParameterCount = 14U;
+
+inline void pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120ParameterCount])
+{
+  kernel_params[0] = &params->x_tma;
+  kernel_params[1] = &params->x_coord;
+  kernel_params[2] = &params->w1_tma;
+  kernel_params[3] = &params->w2_tma;
+  kernel_params[4] = &params->residual_tma;
+  kernel_params[5] = &params->residual_coord;
+  kernel_params[6] = &params->output_tma;
+  kernel_params[7] = &params->output_coord;
+  kernel_params[8] = &params->b1_addr;
+  kernel_params[9] = &params->b2_addr;
+  kernel_params[10] = &params->mask_addr;
+  kernel_params[11] = &params->has_res;
+  kernel_params[12] = &params->rows;
+  kernel_params[13] = &params->num_tiles;
+}
+
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(sizeof(SM120Params::x_tma) == 0x80 && alignof(CUtensorMap) >= 64);
+static_assert(sizeof(SM120Params::x_coord) == 0x04 && sizeof(SM120Params::residual_coord) == 0x04);
+static_assert(sizeof(SM120Params::output_coord) == 0x04);
+static_assert(sizeof(SM120Params::b1_addr) == 0x08 && sizeof(SM120Params::b2_addr) == 0x08);
+static_assert(sizeof(SM120Params::mask_addr) == 0x08 && sizeof(SM120Params::has_res) == 0x04);
+static_assert(sizeof(SM120Params::rows) == 0x04 && sizeof(SM120Params::num_tiles) == 0x04);
+
 } // namespace bioir::cutedsl::transition_mlp::abi
 
 namespace bioir::cutedsl::transition_mlp
@@ -258,8 +325,9 @@ enum class DType : std::uint8_t
 
 /* Launch fields generated with the corresponding CUBIN. bucket is the pseudo sequence length the
  * image was tuned for, or 0 for an image that serves every size. An SM100 image takes the row mask's
- * address and serves both mask states: kernel_specs() lists it without a mask, and make_kernel_config()
- * records the requested state.
+ * address and serves both mask states; an SM120 image takes biases, row mask, and residual at run
+ * time and serves all eight states. kernel_specs() lists the image's canonical flags, and
+ * make_kernel_config() records the requested state.
  */
 struct KernelSpec
 {
@@ -275,6 +343,7 @@ struct KernelSpec
   bool has_residual;
   std::uint32_t tile_m;
   std::uint32_t num_threads;
+  std::uint32_t ctas_per_sm;
 };
 
 struct KernelConfig

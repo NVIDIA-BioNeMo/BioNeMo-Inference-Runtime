@@ -47,7 +47,8 @@ void bind(nb::module_& parent)
     .def_ro("has_mask", &KernelSpec::has_mask)
     .def_ro("has_residual", &KernelSpec::has_residual)
     .def_ro("tile_m", &KernelSpec::tile_m)
-    .def_ro("num_threads", &KernelSpec::num_threads);
+    .def_ro("num_threads", &KernelSpec::num_threads)
+    .def_ro("ctas_per_sm", &KernelSpec::ctas_per_sm);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)

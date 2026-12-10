@@ -1,0 +1,95 @@
+{
+  "kernel_abi": "sm120",
+  "configs": {
+    "S=64|act=relu|bias=1|mask=1": {
+      "tile_m": 32,
+      "warp_m": 2,
+      "warp_n": 4,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1,
+      "min_seqlen": 56
+    },
+    "S=92|act=relu|bias=1|mask=1": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 2,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1
+    },
+    "S=128|act=relu|bias=1|mask=1": {
+      "tile_m": 128,
+      "warp_m": 8,
+      "warp_n": 1,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "reg",
+      "x_stages": 1
+    },
+    "S=64|act=silu_gate|bias=0|mask=0": {
+      "tile_m": 32,
+      "warp_m": 2,
+      "warp_n": 4,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1,
+      "min_seqlen": 48
+    },
+    "S=92|act=silu_gate|bias=0|mask=0": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 2,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1
+    },
+    "S=128|act=silu_gate|bias=0|mask=0": {
+      "tile_m": 128,
+      "warp_m": 8,
+      "warp_n": 1,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "reg",
+      "x_stages": 1
+    },
+    "S=64|act=silu_gate|bias=0|mask=1": {
+      "tile_m": 32,
+      "warp_m": 2,
+      "warp_n": 4,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1,
+      "min_seqlen": 48
+    },
+    "S=92|act=silu_gate|bias=0|mask=1": {
+      "tile_m": 64,
+      "warp_m": 4,
+      "warp_n": 2,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "smem",
+      "h_stages": 2,
+      "x_stages": 1
+    },
+    "S=128|act=silu_gate|bias=0|mask=1": {
+      "tile_m": 128,
+      "warp_m": 8,
+      "warp_n": 1,
+      "stages": 4,
+      "blocks_per_sm": 1,
+      "handoff": "reg",
+      "x_stages": 1
+    }
+  }
+}

@@ -403,7 +403,8 @@ def test_conditioned_transition_kernel_path_matches_split_projection(
 ) -> None:
     """A SwiGLU block selects its shape's kernel path, matching the split projection.
 
-    A 3-way block has no dual-GEMM path, so its unfused projection is the one it falls back to.
+    A 3-way block has no dual-GEMM path, so its unfused projection is the one it falls back to. A 2-way block's
+    dual GEMM ships per GPU and shape on its own: SM120 runs the fused MLP at width 128 without one.
     """
     torch.manual_seed(7)
     module = (
@@ -419,7 +420,8 @@ def test_conditioned_transition_kernel_path_matches_split_projection(
     )
     if getattr(module, kernel_attr) is None:
         pytest.skip(f"{kernel_attr} does not ship for width {dim_single} on this GPU")
-    assert (module._dual_gemm_silu_op is not None) == using_silu
+    if not using_silu:
+        assert module._dual_gemm_silu_op is None
     with torch.no_grad():
         for parameter in module.parameters():
             parameter.normal_(mean=0.0, std=0.02)

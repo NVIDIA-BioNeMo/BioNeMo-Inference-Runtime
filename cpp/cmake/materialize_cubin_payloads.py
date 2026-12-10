@@ -232,11 +232,11 @@ class _Sm100Spec:
     kernels: tuple[tuple[tuple[int, int, int], tuple[int, ...]], ...] = ()
     fp16_operands: tuple[tuple[str, str], ...] = ()
     # The exact (operand, rank) pairs when a single-CTA SM120 ABI uses the same geometry record.
-    sm120: tuple[tuple[str, int], ...] = ()
+    sm120: tuple[tuple[str, int | tuple[int, ...]], ...] = ()
     # Per-launch-ABI (operand, rank) pairs when a family ships several SM120 ABIs with distinct map sets.
-    sm120_by_abi: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = ()
+    sm120_by_abi: tuple[tuple[str, tuple[tuple[str, int | tuple[int, ...]], ...]], ...] = ()
 
-    def sm120_operands(self, launch_abi: str) -> tuple[tuple[str, int], ...] | None:
+    def sm120_operands(self, launch_abi: str) -> tuple[tuple[str, int | tuple[int, ...]], ...] | None:
         if self.sm120_by_abi:
             for abi, operands in self.sm120_by_abi:
                 if abi == launch_abi:
@@ -246,8 +246,13 @@ class _Sm100Spec:
 
     @property
     def declared_operands(self) -> tuple[str, ...]:
-        """Every operand the C++ launch record declares, the optional ones last."""
-        return (*self.operands, *(name for name, _ in self.optional))
+        """Every operand the C++ launch record declares, the optional and SM120-only ones last."""
+        extra = (name for name, _ in self.optional)
+        sm120_names = (
+            *(name for name, _ in self.sm120),
+            *(name for _, entries in self.sm120_by_abi for name, _ in entries),
+        )
+        return tuple(dict.fromkeys((*self.operands, *extra, *sm120_names)))
 
 
 @dataclass(frozen=True)
@@ -363,7 +368,15 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
         runtime_key=("is_bfloat16", "has_bias", "norm_before", "config_identity"),
         sm90=_Sm90Spec("is_sm90", ("a", "a2", "b", "w"), ranks=((3, 4), (3, 4), 3, 2)),
         # The CTA pair loads the relaid a and b, streams W and stores the output, all through TMA.
-        sm100=_Sm100Spec("is_sm100", ("a", "b", "w", "output"), clusters=True, ranks=(4, 3, 2, 4)),
+        # SM120 uses the same launch record for its single-CTA TMA + mma.sync kernel, which loads
+        # a/a2 (rank 3 at csplit=1, rank 4 at csplit=2), b and W through TMA and stores from registers.
+        sm100=_Sm100Spec(
+            "is_sm100",
+            ("a", "b", "w", "output"),
+            clusters=True,
+            ranks=(4, 3, 2, 4),
+            sm120=(("a", (3, 4)), ("a2", (3, 4)), ("b", 3), ("w", 2)),
+        ),
     ),
     "pair_weighted_averaging": _FamilySpec(
         fields=(

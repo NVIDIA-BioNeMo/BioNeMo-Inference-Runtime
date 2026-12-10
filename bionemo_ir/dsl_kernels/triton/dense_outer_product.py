@@ -50,6 +50,35 @@ class _OpmTuning(NamedTuple):
     project_256: _GemmTile
     #: Rows of ``a`` per contraction; bounds the intermediate to ``[chunk, J, 1024]``.
     chunk: int
+    #: One group of the contraction's row blocks may hold ``L2 / group_l2_divisor`` bytes of ``a`` (0: the plain 2D
+    #: grid). A group sweeps every column block before the next starts, so when a chunk's ``a`` outgrows L2 a wave of
+    #: CTAs shares its slabs there instead of streaming all of ``a`` from DRAM once per column block; when it fits,
+    #: the group spans every row block and the order is the plain grid's.
+    group_l2_divisor: int = 0
+    #: Minimum per-chunk L2-fit target for MSA depths up to :attr:`small_s` (0: always :attr:`chunk`). When a
+    #: :attr:`chunk`-row intermediate outgrows L2, :meth:`rows_per_chunk` floors its L2-fit target at this value and
+    #: then splits ``rows_i`` equally across ``ceil(rows_i / fit)`` launches.
+    small_chunk: int = 0
+    small_s: int = 0
+    small_l2_share: float = 1.0
+
+    def rows_per_chunk(self, sequences: int, rows_i: int, cols_j: int, itemsize: int, l2_bytes: int) -> int:
+        """Return the chunk size for MSA depth ``sequences`` and an ``[I, J]`` pair of ``itemsize``-byte elements.
+
+        A shallow MSA's contraction is too short to hide the ``[chunk, J, 1024]`` intermediate's round trip
+        through DRAM, so the chunk shrinks until the intermediate stays in L2. One that already fits keeps the
+        default chunk, which launches the fewest kernels. Otherwise :attr:`small_chunk` floors only the L2-fit
+        target ``fit``; equal partitioning across ``ceil(rows_i / fit)`` launches can return fewer than
+        :attr:`small_chunk` rows and, when the launch count exceeds ``fit``, the final launch can still take a
+        smaller tail.
+        """
+        if not self.small_chunk or sequences > self.small_s:
+            return self.chunk
+        row_bytes = cols_j * 1024 * itemsize
+        if min(self.chunk, rows_i) * row_bytes <= l2_bytes:
+            return self.chunk
+        fit = max(self.small_chunk, min(self.chunk, int(l2_bytes * self.small_l2_share) // row_bytes))
+        return -(-rows_i // -(-rows_i // fit))
 
     def project(self, c_z: int) -> _GemmTile:
         """Return the projection tile for output width ``c_z`` (128 or 256)."""
@@ -71,6 +100,33 @@ _SM100_TUNING = _OpmTuning(
 # keep SM100's timing, and there the projection tiles stay 9-42% behind the best ones (128x256x64 at C_z=256,
 # 128x128x64 at C_z=128, 8 warps): chunking cannot change that, and the table holds one projection per C_z.
 _SM103_TUNING = _SM100_TUNING._replace(chunk=384)
+# RTX PRO 6000 Blackwell Server (188 SMs, 128 MiB L2) and RTX PRO 4000 Blackwell SFF (70 SMs, 48 MiB L2, 70 W), both
+# with 99 KiB of shared memory per block, on BioIR's Boltz, OpenFold and Protenix OPM layers at S=64-4096 and
+# N=256-512 (the PRO 6000 also at N=32-1024), C_z 128 and 256, BF16, under CUDA-graph replay, each choice read
+# against the default in turn:
+# - a 128x256x32 contraction tile (72 KiB, one CTA per SM) reads ``a`` half as often per FLOP as 128x128x64:
+#   1.03-1.18x on every PRO 4000 sample and 0.97-1.06x on the PRO 6000; 128x128x32 (two CTAs per SM),
+#   256x128x32, 4 stages and BK=64 were no faster on the PRO 4000;
+# - grouping row blocks within a third of L2 keeps a wave's slabs of ``a`` in L2 once ``a``'s chunk outgrows it:
+#   1.27-1.40x at S=4096 on the PRO 4000, and 0.98-1.03x on the PRO 6000, whose L2 holds them anyway;
+# - up to S=512 the contraction is too short to hide the intermediate's round trip through DRAM, so an
+#   intermediate that outgrows L2 splits into the fewest equal chunks within 5/8 of it, leaving the rest to the
+#   operands: 1.04-1.56x at N=257-1024 on the PRO 6000, where 7/8 and 1/2 of L2 ran 5% slower and 3/4 no faster.
+#   The PRO 4000's fixed 16-row chunks (1.2-1.6x there) left the PRO 6000's projection grid a third full:
+#   0.23-0.77x;
+# - a 64x256x32 projection tile spans C_z=256, so it reads the intermediate once instead of twice, yet launches as
+#   many CTAs as 128x128x64 on small calls: 1.01-1.22x from N=128 up on the PRO 6000 and 0.97-0.99x below, where
+#   128x256x32 (1.07-1.14x at S=64-512 on the PRO 4000) ran 0.56-0.63x.
+# This table on the PRO 6000 at N=32-1024 in BF16 and FP16, over the default tiles: 1.16x geomean, 0.94x worst
+# sample (1.5 us at N=32). The PRO 4000 has not run the equal chunks or the 64x256x32 projection.
+_SM120_TUNING = _DEFAULT_TUNING._replace(
+    contract=_GemmTile(BM=128, BN=256, BK=32, num_warps=8, num_stages=3),
+    project_256=_GemmTile(BM=64, BN=256, BK=32, num_warps=4, num_stages=3),
+    group_l2_divisor=3,
+    small_chunk=16,
+    small_s=512,
+    small_l2_share=0.625,
+)
 #: Tuned SM versions. Constants are per SM, so one entry serves every SM count of that version.
 _TUNING: dict[int, _OpmTuning] = {
     # B200 (148 SMs), Protenix (C_z=256) and OpenFold3 (C_z=128) MSA-module shapes, N=384-1536 tokens,
@@ -82,6 +138,7 @@ _TUNING: dict[int, _OpmTuning] = {
     # the transient intermediate.
     100: _SM100_TUNING,
     103: _SM103_TUNING,
+    120: _SM120_TUNING,
 }
 
 
@@ -91,13 +148,19 @@ def _tuning(sm_version: int) -> _OpmTuning:
 
 
 @cache
+def _l2_bytes(device: int) -> int:
+    """Return the L2 cache size of the CUDA device index in bytes."""
+    return torch.cuda.get_device_properties(device).L2_cache_size
+
+
+@cache
 def _sm_version(device: int) -> int:
     """Return ``major * 10 + minor`` for the CUDA device index."""
     major, minor = torch.cuda.get_device_capability(device)
     return major * 10 + minor
 
 
-@triton.jit(do_not_specialize=["OFFSET", "S", "I", "J", "ROWS"])
+@triton.jit(do_not_specialize=["OFFSET", "S", "I", "J", "ROWS", "GROUP"])
 def opm_contract(
     A,
     B,
@@ -107,14 +170,30 @@ def opm_contract(
     I: tl.int32,
     J: tl.int32,
     ROWS: tl.int32,
+    GROUP: tl.int32,
     WIDE: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    GROUPED: tl.constexpr,
 ):
-    """Write ``Z[r, j, c * 32 + d] = sum_s A[s, OFFSET + r, c] * B[s, j, d]`` for ``r < ROWS``."""
-    m = tl.program_id(0) * BM + tl.arange(0, BM)
-    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    """Write ``Z[r, j, c * 32 + d] = sum_s A[s, OFFSET + r, c] * B[s, j, d]`` for ``r < ROWS``.
+
+    Without ``GROUPED`` the 2D grid sets the tile order and ``GROUP`` is unused; with it a 1D grid walks ``GROUP``
+    row blocks at a time.
+    """
+    if GROUPED:
+        pid = tl.program_id(0)
+        row_blocks = tl.cdiv(ROWS * 32, BM)
+        group = tl.minimum(GROUP, row_blocks)
+        width = group * tl.cdiv(J * 32, BN)
+        first = pid // width * group
+        size = tl.minimum(row_blocks - first, group)
+        m = (first + pid % width % size) * BM + tl.arange(0, BM)
+        n = (pid % width // size) * BN + tl.arange(0, BN)
+    else:
+        m = tl.program_id(0) * BM + tl.arange(0, BM)
+        n = tl.program_id(1) * BN + tl.arange(0, BN)
     k = tl.arange(0, BK)
     if WIDE:
         k = k.to(tl.int64)
@@ -216,12 +295,14 @@ class FusedOPM(TritonKernelCache):
                 2,
                 2,
                 2,
+                2,
             ),
             grid=(0,),
             WIDE=wide,
             BM=contract.BM,
             BN=contract.BN,
             BK=contract.BK,
+            GROUPED=tuning.group_l2_divisor > 0,
             num_warps=contract.num_warps,
             num_stages=contract.num_stages,
         )[dtype]
@@ -332,19 +413,28 @@ def dense_outer_product(
     with torch.cuda.device(a.device):
         kernels = _cached_kernels(a.device.index, a.dtype, c_z, has_bias, norm_before, wide)
         contract, project = kernels.tuning.contract, kernels.tuning.project(c_z)
-        chunk = min(kernels.tuning.chunk, rows_i)
+        grouped = kernels.tuning.group_l2_divisor > 0
+        l2_bytes = _l2_bytes(a.device.index) if grouped or kernels.tuning.small_chunk else 0
+        # Row blocks whose ``a`` slabs fit the group's L2 budget; past every row block the order is the plain grid's.
+        group = 0
+        if grouped:
+            slab = contract.BM * max(sequences, 1) * a.element_size()
+            group = max(1, l2_bytes // kernels.tuning.group_l2_divisor // slab)
+        rows_chunk = kernels.tuning.rows_per_chunk(sequences, rows_i, cols_j, a.element_size(), l2_bytes)
+        chunk = min(rows_chunk, rows_i)
         intermediate = torch.empty((chunk, cols_j, 1024), device=a.device, dtype=a.dtype)
         for index in range(batch):
             contract_args = (a[index], b[index], intermediate)
             project_args = (intermediate, weight, _aligned(num_mask[index]), bias, output[index])
             for offset in range(0, rows_i, chunk):
                 rows = min(chunk, rows_i - offset)
+                blocks = (triton.cdiv(rows * 32, contract.BM), triton.cdiv(cols_j * 32, contract.BN))
                 _launch(
                     kernels.contract,
-                    (triton.cdiv(rows * 32, contract.BM), triton.cdiv(cols_j * 32, contract.BN)),
+                    (blocks[0] * blocks[1], 1) if grouped else blocks,
                     contract_args,
-                    (offset, sequences, rows_i, cols_j, rows),
-                    (wide, contract.BM, contract.BN, contract.BK),
+                    (offset, sequences, rows_i, cols_j, rows, group),
+                    (wide, contract.BM, contract.BN, contract.BK, grouped),
                 )
                 _launch(
                     kernels.project,

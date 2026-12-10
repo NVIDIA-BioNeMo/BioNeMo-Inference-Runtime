@@ -94,7 +94,7 @@ def test_arithmetic(
 
 
 @pytest.mark.parametrize("batch", [1, 2])
-@pytest.mark.parametrize("sm", [80, 100, 103])
+@pytest.mark.parametrize("sm", [80, 100, 103, 120])
 @pytest.mark.parametrize("c_z", [128, 256])
 def test_chunk_boundary(batch: int, sm: int, c_z: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Each selected tuning crosses its chunk boundary in every batch, including SM103 on H100 CI."""
@@ -113,12 +113,57 @@ def test_chunk_boundary(batch: int, sm: int, c_z: int, monkeypatch: pytest.Monke
         triton_opm._cached_kernels.cache_clear()
 
 
+@pytest.mark.parametrize("c_z", [128, 256])
+def test_sm120_equal_chunks(c_z: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under an 8 MiB L2, SM120 runs a shallow MSA's 300 rows in five equal 60-row chunks, in every batch."""
+    l2 = 8 << 20
+    monkeypatch.setattr(triton_opm, "_sm_version", lambda _device: 120)
+    monkeypatch.setattr(triton_opm, "_l2_bytes", lambda _device: l2)
+    triton_opm._cached_kernels.cache_clear()
+    try:
+        assert triton_opm._SM120_TUNING.rows_per_chunk(65, 300, 37, 2, l2) == 60
+        a, b, norm, weight, bias = inputs(300, 37, 65, batch=2, c_z=c_z)
+        actual = _invoke_triton_opm(a, b, norm, weight, bias, True)
+        assert_matches_reference(actual, a, b, norm, weight, bias, True)
+    finally:
+        triton_opm._cached_kernels.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "sequences,l2,expected_group",
+    [
+        # 15 row blocks (60 * 32 / 128) with GROUP=4: three full groups plus a partial final group of three blocks.
+        (513, 4 * 3 * 128 * 513 * 2, 4),
+        # GROUP > row_blocks with unclamped GROUP * col_blocks > INT32_MAX: clamped to row_blocks without overflow.
+        (1, 600_000_000 * 3 * 128 * 1 * 2, 600_000_000),
+    ],
+    ids=["group4_partial_tail", "group_clamped_no_overflow"],
+)
+def test_sm120_grouped_contraction(
+    sequences: int, l2: int, expected_group: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Grouped contraction covers multiple full groups, partial final groups, and groups larger than row_blocks."""
+    monkeypatch.setattr(triton_opm, "_sm_version", lambda _device: 120)
+    monkeypatch.setattr(triton_opm, "_l2_bytes", lambda _device: l2)
+    triton_opm._cached_kernels.cache_clear()
+    try:
+        tuning = triton_opm._SM120_TUNING
+        slab = tuning.contract.BM * max(sequences, 1) * 2
+        assert max(1, l2 // tuning.group_l2_divisor // slab) == expected_group
+        assert tuning.rows_per_chunk(sequences, 60, 37, 2, l2) >= 60
+        a, b, norm, weight, bias = inputs(60, 37, sequences, batch=1, c_z=128)
+        actual = _invoke_triton_opm(a, b, norm, weight, bias, True)
+        assert_matches_reference(actual, a, b, norm, weight, bias, True)
+    finally:
+        triton_opm._cached_kernels.cache_clear()
+
+
 @pytest.mark.parametrize("sm", [80, 86, 89, 90, 100, 103, 110, 120, 121])
 def test_tuning_selection(sm: int) -> None:
-    """SM100 and SM103 take the Blackwell tables (SM103: the SM100 tiles, larger chunks); every other SM keeps the
-    default tiles."""
+    """SM100, SM103 and SM120 take their own tables (SM103: the SM100 tiles, larger chunks); every other SM keeps
+    the default tiles."""
     tuning = triton_opm._tuning(sm)
-    expected = {100: triton_opm._SM100_TUNING, 103: triton_opm._SM103_TUNING}
+    expected = {100: triton_opm._SM100_TUNING, 103: triton_opm._SM103_TUNING, 120: triton_opm._SM120_TUNING}
     assert tuning is expected.get(sm, triton_opm._DEFAULT_TUNING)
     if sm == 103:
         # B300: the SM100 tiles with 384-row chunks.
@@ -131,7 +176,7 @@ def test_tuning_selection(sm: int) -> None:
 def test_default_tuning_unchanged() -> None:
     """Untuned SMs keep the original tiles and chunk, so a table edit cannot move them silently."""
     tile = (128, 128, 64, 8, 3)
-    assert triton_opm._DEFAULT_TUNING == (tile, tile, tile, 256)
+    assert triton_opm._DEFAULT_TUNING == (tile, tile, tile, 256, 0, 0, 0, 1.0)
 
 
 def test_wide_indexing(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,6 +295,8 @@ NATIVE_CUTE = {
     90: (torch.bfloat16,),
     100: (torch.float16, torch.bfloat16),
     103: (torch.float16, torch.bfloat16),
+    # Compiled from source: no CUBIN ships for SM120.
+    120: (torch.float16, torch.bfloat16),
 }
 
 
@@ -274,7 +321,7 @@ def test_selector(monkeypatch: pytest.MonkeyPatch, sm: int, c_z: int, dtype: tor
 @pytest.mark.parametrize("c_z", [128, 256])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 def test_layer_dispatch(monkeypatch: pytest.MonkeyPatch, c_z: int, dtype: torch.dtype) -> None:
-    monkeypatch.setattr(ops, "get_sm_version", lambda: 120)
+    monkeypatch.setattr(ops, "get_sm_version", lambda: 121)
     layer = OuterProductMean(16, 32, c_z, dtype=dtype).cuda().eval()
     assert layer._opm_op is _invoke_triton_opm and layer._opm_eligible
     torch.manual_seed(5)

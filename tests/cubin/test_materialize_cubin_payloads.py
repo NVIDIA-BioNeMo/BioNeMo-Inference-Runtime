@@ -258,6 +258,28 @@ def _metadata(family: str, dtype: str, kernel_sm: int) -> dict[str, object]:
                 csplit=1,
                 sm100_launch=_sm100_launch(family, dtype),
             )
+        elif kernel_sm == 120:
+            concrete.update(
+                num_threads=256,
+                tile_i=8,
+                tile_j=8,
+                raster_factor=8,
+                c_z=128,
+                tile_s=16,
+                ptile=1,
+                csplit=2,
+                sm100_launch={
+                    "block_dims": [256, 1, 1],
+                    "cluster_dims": [1, 1, 1],
+                    "cluster_scheduling_policy": "default",
+                    "tma_descriptors": {
+                        "a": _tma_descriptor(dtype, 4),
+                        "a2": _tma_descriptor(dtype, 4),
+                        "b": _tma_descriptor(dtype, 3),
+                        "w": _tma_descriptor(dtype, 2),
+                    },
+                },
+            )
     elif family == "pair_weighted_averaging":
         concrete = {
             "is_bfloat16": dtype == "bf16",
@@ -1768,6 +1790,94 @@ def test_outer_product_mean_sm100_rejects_an_operand_with_another_rank(
     index = _write_case(tmp_path / "source", family, kernel_sm=100)
 
     with pytest.raises(materializer.MaterializationError, match=r"tma_descriptors\.w\.rank must be 2"):
+        materializer.verify_packs([(family, index)])
+
+
+@pytest.mark.parametrize("a_rank", [3, 4], ids=["csplit1", "csplit2"])
+@pytest.mark.parametrize("dtype", ["bf16", "fp16"])
+def test_outer_product_mean_sm120_registry_renders_per_operand_ranks(
+    tmp_path: Path, a_rank: int, dtype: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM120 OPM shares SM100LaunchInfo with a2 added, output empty, cluster [1, 1, 1], and rank 3 or 4 for a/a2."""
+    family = "outer_product_mean"
+    original = _metadata
+
+    def with_a_rank(fam: str, dt: str, kernel_sm: int) -> dict[str, object]:
+        metadata = original(fam, dt, kernel_sm)
+        if fam == family and kernel_sm == 120:
+            metadata["csplit"] = 1 if a_rank == 3 else 2
+            descriptors = metadata["sm100_launch"]["tma_descriptors"]
+            descriptors["a"] = _tma_descriptor(dt, a_rank)
+            descriptors["a2"] = _tma_descriptor(dt, a_rank)
+        return metadata
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", with_a_rank)
+    index = _write_case(tmp_path / "source", family, dtype=dtype, kernel_sm=120, launch_abi="outer_product_mean_sm120")
+    result = materializer.materialize([(family, index)], tmp_path / "build")
+    header = (result.output_dir / f"{family}_registry.h").read_text()
+    source = (result.output_dir / f"{family}_registry.cpp").read_text()
+
+    assert "SM100LaunchInfo sm100;" in header and "bool is_sm100;" in header
+    assert all(f"  TmaDescriptorInfo {name};" in header for name in ("a", "b", "w", "output", "a2"))
+    assert '"outer_product_mean_sm120"' in source
+    expected_dtype = "CU_TENSOR_MAP_DATA_TYPE_BFLOAT16" if dtype == "bf16" else "CU_TENSOR_MAP_DATA_TYPE_FLOAT16"
+    assert source.count(expected_dtype) == 4
+    rendered = [int(line.strip().rstrip("U,")) for line in source.splitlines() if line.strip() in {"2U,", "3U,", "4U,"}]
+    assert rendered[-4:] == [a_rank, 3, 2, a_rank]
+
+
+def test_outer_product_mean_sm120_rejects_cluster_pair(tmp_path: Path) -> None:
+    """Reject an SM120 outer-product-mean record whose cluster_dims is not [1, 1, 1].
+
+    Args:
+        tmp_path: Pytest temporary directory for staging the mutated pack index.
+    """
+    family = "outer_product_mean"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi="outer_product_mean_sm120")
+    _mutate_records(
+        index,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"].update(cluster_dims=[2, 1, 1]),
+    )
+
+    with pytest.raises(materializer.MaterializationError, match=r"cluster_dims must be \[1, 1, 1\]"):
+        materializer.verify_packs([(family, index)])
+
+
+def test_outer_product_mean_sm120_rejects_unexpected_output_descriptor(tmp_path: Path) -> None:
+    """Reject an SM120 outer-product-mean record carrying an SM100-only output TMA descriptor.
+
+    Args:
+        tmp_path: Pytest temporary directory for staging the mutated pack index.
+    """
+    family = "outer_product_mean"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi="outer_product_mean_sm120")
+    _mutate_records(
+        index,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"]["tma_descriptors"].update(
+            output=_tma_descriptor("bf16", 4)
+        ),
+    )
+
+    with pytest.raises(materializer.MaterializationError, match=r"extra=\['output'\]"):
+        materializer.verify_packs([(family, index)])
+
+
+def test_outer_product_mean_sm120_rejects_bad_a_rank(tmp_path: Path) -> None:
+    """Reject an SM120 outer-product-mean record whose a TMA descriptor rank is outside [3, 4].
+
+    Args:
+        tmp_path: Pytest temporary directory for staging the mutated pack index.
+    """
+    family = "outer_product_mean"
+    index = _write_case(tmp_path / "source", family, kernel_sm=120, launch_abi="outer_product_mean_sm120")
+    _mutate_records(
+        index,
+        lambda value: value["variants"][0]["runtime_metadata"]["sm100_launch"]["tma_descriptors"].update(
+            a=_tma_descriptor("bf16", 2)
+        ),
+    )
+
+    with pytest.raises(materializer.MaterializationError, match=r"tma_descriptors\.a\.rank must be one of \[3, 4\]"):
         materializer.verify_packs([(family, index)])
 
 

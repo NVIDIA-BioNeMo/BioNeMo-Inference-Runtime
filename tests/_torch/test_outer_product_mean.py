@@ -37,8 +37,10 @@ from bionemo_ir._torch.custom_ops.outer_product_mean._config import (
     _OPM_CONFIGS_DIR,
     Sm90KernelConfig,
     Sm100KernelConfig,
+    Sm120KernelConfig,
     sm100_default_config,
     sm100_fit,
+    sm120_default_configs,
 )
 from bionemo_ir._torch.custom_ops.outer_product_mean.ops import _invoke_triton_opm, _invoke_vanilla_opm
 from bionemo_ir._torch.layers.outer_product_mean import OuterProductMean
@@ -60,7 +62,7 @@ from tests._torch import (
     source_module_available,
 )
 
-_CUTEDSL_SM = (80, 86, 89, 90, 100, 103, 107)
+_CUTEDSL_SM = (80, 86, 89, 90, 100, 103, 107, 120)
 _SOURCE_MODULE = "bionemo_ir._torch.custom_ops.outer_product_mean._source"
 _CUTEDSL_MODES = cutedsl_test_modes(_SOURCE_MODULE)
 
@@ -249,6 +251,16 @@ _UNALIGNED_CASES = [
     (torch.bfloat16, 2, 33, 260, 251, 256, True, False),
     (torch.float16, 1, 300, 517, 515, 128, True, True),
     (torch.float16, 1, 97, 263, 257, 256, False, True),
+    # One row and four columns past SM120's pair tiles, on each of its tiles: 8 x 8 from N = 257 and the narrow
+    # 4 x 8 at N = 65-68, whose grid fills too few waves.
+    (torch.bfloat16, 1, 640, 257, 260, 256, True, False),
+    (torch.bfloat16, 2, 300, 260, 257, 128, False, True),
+    (torch.bfloat16, 1, 1100, 260, 257, 128, True, True),
+    (torch.bfloat16, 1, 4100, 321, 324, 256, True, False),
+    (torch.bfloat16, 1, 300, 65, 68, 128, True, False),
+    (torch.bfloat16, 1, 1100, 65, 68, 128, False, False),
+    (torch.float16, 1, 640, 65, 68, 256, True, True),
+    (torch.float16, 1, 4100, 65, 68, 256, False, True),
 ]
 
 
@@ -287,13 +299,20 @@ def _assert_matches_fp32_reference(result, a, b, num_mask, weight, bias, norm_be
 def test_outer_product_mean_cute_unaligned(mode, dtype, B, S, I, J, C_z, has_bias, norm_before, monkeypatch):
     _require_cutedsl_mode(mode)
     a, b, num_mask, weight, bias = _unaligned_operands(dtype, B, S, I, J, C_z, has_bias)
+    backend = OuterProductMeanCuTe()
+    dtype_str = "fp16" if dtype == torch.float16 else "bf16"
+    config = select_opm_config(SM_VERSION, I, J, S, norm_before, has_bias, dtype_str, C_z=C_z, num_sms=backend._num_sms)
+    key = (SM_VERSION, config.config_key(), has_bias, norm_before)
+    monkeypatch.setattr(OuterProductMeanCuTe, "_triton_fallback_keys", set())
     result = run_cutedsl_test_mode(
         mode,
         monkeypatch,
         OuterProductMeanCuTe,
         opm_cutedsl,
-        lambda: OuterProductMeanCuTe()(a, b, num_mask, weight, bias, norm_before),
+        lambda: backend(a, b, num_mask, weight, bias, norm_before),
     )
+    assert key in OuterProductMeanCuTe._compiled_cache
+    assert key not in OuterProductMeanCuTe._triton_fallback_keys
     _assert_matches_fp32_reference(result, a, b, num_mask, weight, bias, norm_before)
 
 
@@ -472,6 +491,20 @@ def test_outer_product_mean_sm100_deep_msa_takes_triton(monkeypatch, C_z, sm103_
         assert _route_cute_call(monkeypatch, 107, 1 << 20, C_z, side) == "cute"
 
 
+@pytest.mark.parametrize("force_cubin", [False, True], ids=["auto", "force_cubin"])
+@pytest.mark.parametrize("C_z", [128, 256])
+def test_outer_product_mean_sm120_runs_every_msa_on_cute(
+    monkeypatch: pytest.MonkeyPatch, C_z: int, force_cubin: bool
+) -> None:
+    """SM120's kernel serves both dtypes at every depth in both source and CUBIN modes; only S=0 reaches Triton."""
+    monkeypatch.setenv(FORCE_CUBIN_ENV, "1" if force_cubin else "0")
+    for S in (1, 64, 512, 4096):
+        for side in (64, 512):
+            assert _route_cute_call(monkeypatch, 120, S, C_z, side) == "cute"
+    for dtype in (torch.bfloat16, torch.float16):
+        assert opm_ops.get_outer_product_mean_op(dtype, C=32, D=32, C_z=C_z) is opm_ops.ops._invoke_cute_opm
+
+
 def test_outer_product_mean_triton_fallback_runs_pytorch_on_sm107(monkeypatch):
     """Triton cannot compile for sm_107a, so the calls SM107 hands to Triton (an empty MSA, a library without its
     CUBIN) run the PyTorch reference there instead; other SMs keep Triton."""
@@ -604,9 +637,26 @@ def _sm100_configs(sms: tuple[int, ...] = (100, 103, 107)) -> list[Sm100KernelCo
     return list(configs.values())
 
 
+def _sm120_configs() -> list[Sm120KernelConfig]:
+    """Every shipped SM120 tile: wide and narrow across both depths, widths, and dtypes."""
+    return [
+        config for dtype in ("bf16", "fp16") for C_z in (128, 256) for config in sm120_default_configs(dtype, C_z=C_z)
+    ]
+
+
 def _require_sm100():
     if SM_VERSION not in (100, 103, 107):
         pytest.skip("the SM100 OPM kernel runs on SM100/103/107")
+
+
+def _require_sm120() -> None:
+    if SM_VERSION != 120:
+        pytest.skip("the SM120 OPM kernel runs on SM120")
+
+
+def _require_triton_fallback_sm() -> None:
+    if SM_VERSION not in (100, 103, 107, 120):
+        pytest.skip("Triton CUBIN-miss fallback applies to SM100/103/107/120")
 
 
 def _require_triton():
@@ -620,6 +670,8 @@ def _require_cutedsl_mode(mode: str):
         pytest.skip(f"OPM CUBINs do not target SM{SM_VERSION}")
     if mode == "cubin" and SM_VERSION in (100, 103, 107):
         _require_sm100_cubins(SM_VERSION)
+    if mode == "cubin" and SM_VERSION == 120:
+        _require_sm120_cubins()
 
 
 def _require_sm100_cubins(*sms: int):
@@ -629,6 +681,14 @@ def _require_sm100_cubins(*sms: int):
     shipped = {spec.target_sm for spec in require_cubin_library().outer_product_mean.kernel_specs() if spec.is_sm100}
     if missing := sorted(set(sms) - shipped):
         pytest.skip(f"this kernel library has no outer-product-mean CUBIN for SM{', SM'.join(map(str, missing))} yet")
+
+
+def _require_sm120_cubins() -> None:
+    """Skip unless the kernel library carries native SM120 OPM images."""
+    require_cubin_family("outer_product_mean")
+    shipped = {spec.target_sm for spec in require_cubin_library().outer_product_mean.kernel_specs() if spec.is_sm120}
+    if 120 not in shipped:
+        pytest.skip("this kernel library has no outer-product-mean CUBIN for SM120 yet")
 
 
 def _runs_from_source() -> bool:
@@ -894,12 +954,101 @@ def test_every_sm100_tile_has_a_shipped_cubin():
                         assert kernel.cubin.kernel_sm == 100
 
 
+def test_every_sm120_tile_has_a_shipped_cubin() -> None:
+    """Each SM120 wide and narrow tile, in both dtypes and every flag combination, has an SM120 registry image."""
+    _require_sm120_cubins()
+    launcher = require_cubin_library().outer_product_mean
+    for config in _sm120_configs():
+        library_dtype = launcher.DType.BFLOAT16 if config.ab_dtype == "bf16" else launcher.DType.FLOAT16
+        identity = config_identity(config)
+        for has_bias in (False, True):
+            for norm_before in (False, True):
+                kernel = launcher.make_kernel_config(120, library_dtype, has_bias, norm_before, identity)
+                assert kernel.spec.is_sm120 and kernel.spec.target_sm == 120
+                assert kernel.cubin.kernel_sm == 120
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("C_z", [128, 256], ids=["cz128", "cz256"])
+@pytest.mark.parametrize("side", [65, 257], ids=["narrow", "wide"])
+def test_outer_product_mean_sm120_modes_run_the_native_kernel(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, C_z: int, side: int
+) -> None:
+    """Every selected mode runs the native SM120 kernel, CUBIN through its SM120 ABI, agreeing bitwise with source."""
+    _require_sm120()
+    if "cubin" in _CUTEDSL_MODES:
+        _require_sm120_cubins()
+    a, b, num_mask, weight, bias = _unaligned_operands(dtype, 2, 173, side, side + 4, C_z, True)
+    outputs = []
+    for mode in _CUTEDSL_MODES:
+        with monkeypatch.context() as patch:
+            result = run_cutedsl_test_mode(
+                mode,
+                patch,
+                OuterProductMeanCuTe,
+                opm_cutedsl,
+                lambda: OuterProductMeanCuTe()(a, b, num_mask, weight, bias, False),
+            )
+            executables = list(OuterProductMeanCuTe._compiled_cache.values())
+        if mode == "cubin":
+            assert all(executable._config.spec.is_sm120 for executable in executables)
+            assert all(executable._config.cubin.kernel_sm == 120 for executable in executables)
+        _assert_matches_fp32_reference(result, a, b, num_mask, weight, bias, False)
+        outputs.append(result)
+    assert all(torch.equal(outputs[0], output) for output in outputs[1:])
+
+
+@pytest.mark.parametrize(
+    "config",
+    _sm120_configs(),
+    ids=lambda c: f"{c.ab_dtype}-cz{c.C_z}-I{c.TI}xJ{c.TJ}xS{c.TILE_S}-cs{c.csplit}",
+)
+def test_outer_product_mean_sm120_every_tile(config: Sm120KernelConfig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each shipped SM120 tile, forced through the backend, at a shape with partial pair tiles."""
+    _require_sm120()
+    if not _runs_from_source():
+        _require_sm120_cubins()
+    monkeypatch.setattr(opm_cutedsl, "_select_opm_config_bucket", lambda *args, **kwargs: (config, (config,)))
+    dtype = torch.bfloat16 if config.ab_dtype == "bf16" else torch.float16
+    a, b, num_mask, weight, bias = _unaligned_operands(dtype, 2, 75, 69, 73, config.C_z, True)
+    result = OuterProductMeanCuTe()(a, b, num_mask, weight, bias, False)
+    _assert_matches_fp32_reference(result, a, b, num_mask, weight, bias, False)
+    assert OuterProductMeanCuTe._compiled_cache.get((120, config.config_key(), True, False)) is not None
+
+
+@pytest.mark.parametrize("C_z", [128, 256], ids=["cz128", "cz256"])
+def test_outer_product_mean_sm120_layer_runs_with_cubins_forced_later(
+    monkeypatch: pytest.MonkeyPatch, C_z: int
+) -> None:
+    """A layer built on the CuTe op runs the SM120 CUBIN once CUTEDSL_FORCE_CUBIN=1 is set, bitwise equal to source."""
+    _require_sm120()
+    if not source_module_available(_SOURCE_MODULE):
+        pytest.skip("compares against the CuTeDSL source kernel")
+    _require_sm120_cubins()
+    monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
+    cache: dict = {}
+    monkeypatch.setattr(OuterProductMeanCuTe, "_compiled_cache", cache)
+    layer = OuterProductMean(c_in=64, c_hidden=32, c_out=C_z, norm_before_output=False, dtype=torch.bfloat16).cuda()
+    assert layer._opm_op is opm_ops.ops._invoke_cute_opm
+    a, b, num_mask, weight, bias = _unaligned_operands(torch.bfloat16, 1, 40, 48, 48, C_z, True)
+    source = layer._opm_op(a, b, num_mask, weight, bias, False)
+    _assert_matches_fp32_reference(source, a, b, num_mask, weight, bias, False)
+    assert not any(isinstance(executable, CuTeDSLKernelLibraryExecutable) for executable in cache.values())
+    monkeypatch.setenv(FORCE_CUBIN_ENV, "1")
+    forced = layer._opm_op(a, b, num_mask, weight, bias, False)
+    assert cache and all(
+        isinstance(executable, CuTeDSLKernelLibraryExecutable) and executable._config.spec.is_sm120
+        for executable in cache.values()
+    )
+    assert torch.equal(forced, source)
+
+
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize("cause", ["force_cubin", "no_sources"])
 def test_outer_product_mean_sm100_library_without_its_cubin_takes_triton(monkeypatch, graph, cause):
-    """A kernel library built before the SM100 and SM103 CUBINs shipped cannot load one, so a call that cannot
+    """A kernel library built before the SM100, SM103 and SM120 CUBINs shipped cannot load one, so a call that cannot
     compile the kernel runs on Triton instead of raising: eagerly and under graph capture."""
-    _require_sm100()
+    _require_triton_fallback_sm()
 
     def library_without_this_sm(*_args, **_kwargs):
         raise opm_cubin.OuterProductMeanCubinMissing(f"no outer-product-mean CUBIN for SM{SM_VERSION}")
@@ -943,7 +1092,7 @@ def test_outer_product_mean_sm100_library_without_its_cubin_takes_triton(monkeyp
 def test_outer_product_mean_sm100_broken_library_raises_instead_of_taking_triton(monkeypatch, fault, cause):
     """Only a library without the image falls back to Triton: one that fails to load, or whose image cannot
     launch, is a broken installation and must not degrade silently."""
-    _require_sm100()
+    _require_triton_fallback_sm()
 
     def broken_library(*_args, **_kwargs):
         raise fault
@@ -968,7 +1117,7 @@ def test_outer_product_mean_sm100_broken_library_raises_instead_of_taking_triton
 
 def test_outer_product_mean_sm100_library_miss_is_looked_up_once(monkeypatch):
     """A call that fell back to Triton on a library without its image does not search the library again."""
-    _require_sm100()
+    _require_triton_fallback_sm()
     lookups = []
 
     def library_without_this_sm(*_args, **_kwargs):

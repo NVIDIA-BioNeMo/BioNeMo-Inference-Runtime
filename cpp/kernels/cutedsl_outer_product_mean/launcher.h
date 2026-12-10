@@ -245,6 +245,104 @@ static_assert(sizeof(SM100Params::bias) == 0x08, "unexpected outer-product-mean 
 static_assert(sizeof(SM100Params::output) == 0x28, "unexpected outer-product-mean SM100 output width");
 static_assert(sm100_parameter_count(false) == 11U);
 
+/* CuTe's FastDivmodDivisor: quotient is (mulhi(a, multiplier) + a) >> shift_right_1 >> shift_right_2. */
+struct FastDivmod
+{
+  std::int32_t divisor;
+  std::uint32_t multiplier;
+  std::uint8_t shift_right_1;
+  std::uint8_t shift_right_2;
+};
+
+/* Blackwell RTX (SM120) device ABI from EIATTR_KPARAM_INFO (launch ABI outer_product_mean_sm120):
+ *
+ *   ord  0  0x000  0x80  a_tma       non-executable TMA load atom
+ *   ord  1  0x080  0x0c  a_coord     CoordTensorS3 {I, S, B}
+ *   ord  2  0x0c0  0x80  a2_tma      second C half (the same map at csplit=1)
+ *   ord  3  0x140  0x0c  a2_coord    CoordTensorS3 {I, S, B}
+ *   ord  4  0x180  0x80  b_tma       non-executable TMA load atom
+ *   ord  5  0x200  0x0c  b_coord     CoordTensorS3 {J*D, S, B}
+ *   ord  6  0x240  0x80  w_tma       static extents: no coordinate tensor
+ *   ord  7  0x2c0  0x28  num_mask    cute_tensor_s3_d2_t
+ *   ord  8  0x2e8  0x08  bias        pointer; the slot is absent without a bias
+ *   ord  9  0x2f0  0x28  output      cute_tensor_s3_d2_t (at 0x2e8 without a bias)
+ *   ord 10  0x318  0x04  i_tiles     int32 ceil(I / tile_i)
+ *   ord 11  0x31c  0x04  k_tiles     int32 ceil(S / tile_s)
+ *   ord 12  0x320  0x04  num_tiles   int32 B * i_tiles * j_tiles
+ *   ord 13  0x324  0x0c  fdm_batch   FastDivmod(i_tiles * j_tiles)
+ *   ord 14  0x330  0x0c  fdm_group   FastDivmod(raster * j_tiles) when raster > 0 else FastDivmod(i_tiles)
+ *   ord 15  0x33c  0x0c  fdm_last    FastDivmod(last_group_i_tiles) when raster > 0 else FastDivmod(i_tiles)
+ *   ord 16  0x348  0x04  I           int32
+ *   ord 17  0x34c  0x04  J           int32
+ *
+ * The bank is the same for every tile, dtype, C split, raster mode and C_z.
+ */
+struct SM120Params
+{
+  CUtensorMap a_tma;
+  CoordTensorS3 a_coord;
+  CUtensorMap a2_tma;
+  CoordTensorS3 a2_coord;
+  CUtensorMap b_tma;
+  CoordTensorS3 b_coord;
+  CUtensorMap w_tma;
+  cute_tensor_s3_d2_t num_mask;
+  cute_tensor_s0_d0_t bias;
+  cute_tensor_s3_d2_t output;
+  std::int32_t i_tiles;
+  std::int32_t k_tiles;
+  std::int32_t num_tiles;
+  FastDivmod fdm_batch;
+  FastDivmod fdm_group;
+  FastDivmod fdm_last;
+  std::int32_t rows;
+  std::int32_t columns;
+};
+
+inline constexpr std::size_t kSM120MaxParameterCount = 18;
+
+inline constexpr std::size_t sm120_parameter_count(bool has_bias)
+{
+  return has_bias ? kSM120MaxParameterCount : kSM120MaxParameterCount - 1;
+}
+
+/* Returns the number of packed parameters. */
+inline std::size_t
+pack_sm120_kernel_params(SM120Params* params, void* kernel_params[kSM120MaxParameterCount], bool has_bias)
+{
+  std::size_t index = 0;
+  kernel_params[index++] = &params->a_tma;
+  kernel_params[index++] = &params->a_coord;
+  kernel_params[index++] = &params->a2_tma;
+  kernel_params[index++] = &params->a2_coord;
+  kernel_params[index++] = &params->b_tma;
+  kernel_params[index++] = &params->b_coord;
+  kernel_params[index++] = &params->w_tma;
+  kernel_params[index++] = &params->num_mask;
+  if (has_bias)
+    kernel_params[index++] = &params->bias;
+  kernel_params[index++] = &params->output;
+  kernel_params[index++] = &params->i_tiles;
+  kernel_params[index++] = &params->k_tiles;
+  kernel_params[index++] = &params->num_tiles;
+  kernel_params[index++] = &params->fdm_batch;
+  kernel_params[index++] = &params->fdm_group;
+  kernel_params[index++] = &params->fdm_last;
+  kernel_params[index++] = &params->rows;
+  kernel_params[index++] = &params->columns;
+  return index;
+}
+
+static_assert(std::is_standard_layout_v<SM120Params>);
+static_assert(sizeof(FastDivmod) == 0x0c && alignof(FastDivmod) == 4);
+static_assert(
+  offsetof(FastDivmod, divisor) == 0 && offsetof(FastDivmod, multiplier) == 4
+  && offsetof(FastDivmod, shift_right_1) == 8 && offsetof(FastDivmod, shift_right_2) == 9);
+static_assert(sizeof(SM120Params::num_mask) == 0x28, "unexpected outer-product-mean SM120 num_mask width");
+static_assert(sizeof(SM120Params::bias) == 0x08, "unexpected outer-product-mean SM120 bias width");
+static_assert(sizeof(SM120Params::output) == 0x28, "unexpected outer-product-mean SM120 output width");
+static_assert(sm120_parameter_count(false) == 17U);
+
 } // namespace bioir::cutedsl::outer_product_mean::abi
 
 namespace bioir::cutedsl::outer_product_mean
@@ -278,13 +376,15 @@ struct KernelSpec
   std::int32_t raster_factor;
   std::int32_t num_threads;
   std::int32_t c_z;
-  /* SM90 kernel only: S-GEMM K tile, (i, j) tiles per CTA and C passes. */
+  /* SM90 and SM120 kernels: S-GEMM K tile, (i, j) tiles per CTA (SM90) and C passes. */
   std::int32_t tile_s;
   std::int32_t ptile;
   std::int32_t csplit;
   bool is_sm90;
   /* The SM100 kernel's CTA owns tile_i = 128 / cc rows i; its CTA pair owns tile_j = cc columns j. */
   bool is_sm100;
+  /* The SM120 kernel runs 1-CTA TMA + warp-MMA over a persistent grid of one CTA per SM. */
+  bool is_sm120;
 };
 
 struct KernelConfig

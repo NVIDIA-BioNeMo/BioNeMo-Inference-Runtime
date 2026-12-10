@@ -40,6 +40,7 @@ _CUTE_NATIVE = {
     100: (torch.float16, torch.bfloat16),
     103: (torch.float16, torch.bfloat16),
     107: (torch.float16, torch.bfloat16),
+    120: (torch.float16, torch.bfloat16),
 }
 # Deepest MSA the SM100 kernel serves; past it the Triton kernel is faster or unmeasured. On B200, with
 # sm100.json's cc = 8 streaming tiles and the prologue's sequence-last a, timed interleaved with Triton at either

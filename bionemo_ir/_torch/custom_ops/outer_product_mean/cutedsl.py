@@ -64,10 +64,10 @@ __all__ = [
 ]
 
 # SMs with shipped CUBINs. SM86/89 use a smaller tile to fit their shared-memory limit.
-_SUPPORTED_SM = (80, 86, 89, 90, 100, 103, 107)
+_SUPPORTED_SM = (80, 86, 89, 90, 100, 103, 107, 120)
 # SMs whose CUBINs shipped after earlier kernel libraries: a library without
 # them runs the call on Triton rather than failing.
-_TRITON_FALLBACK_SMS = frozenset({100, 103, 107})
+_TRITON_FALLBACK_SMS = frozenset({100, 103, 107, 120})
 _DTYPE_STR = {torch.float16: "fp16", torch.bfloat16: "bf16"}
 
 
@@ -130,6 +130,7 @@ class OuterProductMeanCuTe(CuteKernelCache):
     def __init__(self):
         major, minor = torch.cuda.get_device_capability()
         self._sm_version = major * 10 + minor
+        self._num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         self._last_resolution: tuple | None = None
 
     def _disk_cache_key(self, key: tuple) -> tuple:
@@ -265,7 +266,9 @@ class OuterProductMeanCuTe(CuteKernelCache):
         if last is not None and last[0] == key and all(old is new for old, new in zip(last[1], sources, strict=True)):
             return last[2]
         selector = sources[1]
-        config, bucket_configs = selector(self._sm_version, I, J, S, norm_before, has_bias, _DTYPE_STR[dtype], C_z=C_z)
+        config, bucket_configs = selector(
+            self._sm_version, I, J, S, norm_before, has_bias, _DTYPE_STR[dtype], C_z=C_z, num_sms=self._num_sms
+        )
         executable = None
         # Load or compile the selected config's whole N bucket at once.
         for variant in bucket_configs:
@@ -320,9 +323,8 @@ class OuterProductMeanCuTe(CuteKernelCache):
         B, S, J = b.shape[:3]
         I = num_mask.shape[1]
         C_z = W_o.shape[0]
-        out = torch.empty(B, I, J, C_z, dtype=a.dtype, device=a.device)
-        if out.numel() == 0:
-            return out
+        if B == 0 or I == 0 or J == 0 or C_z == 0:
+            return torch.empty(B, I, J, C_z, dtype=a.dtype, device=a.device)
         if S == 0:
             # Every CuTe kernel needs at least one sequence row: the SM100 relayout and TMA maps have no zero
             # extent, and the SM90 mainloop never completes an empty K loop.
@@ -345,5 +347,6 @@ class OuterProductMeanCuTe(CuteKernelCache):
         b, W_o = _in_place(b), _in_place(W_o)
         num_mask = _in_place(num_mask.float(), align=4)
         t_bias = None if bias is None else _in_place(bias)
+        out = torch.empty(B, I, J, C_z, dtype=a.dtype, device=a.device)
         launch_compiled_kernel(exe, a, b, num_mask, W_o, t_bias, out)
         return out

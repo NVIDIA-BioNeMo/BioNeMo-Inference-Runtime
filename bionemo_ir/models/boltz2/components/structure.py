@@ -613,6 +613,20 @@ def build_structure_from_input(
     all_chains: list[Chain] = []
     all_bonds: list[Bond] = []
     sym_count: dict[int, int] = {}
+    parsed_polymer_cache: dict[str, list[Atom]] = {}
+    preparsed_polymers: dict[str, list[Atom]] = getattr(ccd, "preparsed_polymers", None) or {}
+    if not preparsed_polymers and hasattr(ccd, "maps"):
+        overlaid_codes: set[str] = set()
+        for mapping in ccd.maps:
+            found = getattr(mapping, "preparsed_polymers", None)
+            if found:
+                preparsed_polymers = (
+                    {code: atoms for code, atoms in found.items() if code not in overlaid_codes}
+                    if overlaid_codes
+                    else found
+                )
+                break
+            overlaid_codes.update(mapping.keys())
     global_atom_idx = 0
     global_res_idx = 0
     chain_idx = 0
@@ -647,19 +661,26 @@ def build_structure_from_input(
         if polymer_type in _POLYMER_TYPES:
             mol_type = chain_type_ids[polymer_type.upper()]
             seq_tokens = _seq_to_tokens(polymer_type, sequence)
-            residues_atoms_bonds = [
-                (
-                    res_name,
-                    _parse_polymer_residue(res_name, ccd),
-                    [],
-                    _empty_constraints,
-                    True,
-                    token_ids.get(res_name, token_ids[_unk_for(polymer_type)]),
-                    res_to_center_atom_id.get(res_name, 0),
-                    res_to_disto_atom_id.get(res_name, 0),
+            residues_atoms_bonds = []
+            for res_name in seq_tokens:
+                res_atoms = parsed_polymer_cache.get(res_name)
+                if res_atoms is None:
+                    res_atoms = preparsed_polymers.get(res_name)
+                    if res_atoms is None:
+                        res_atoms = _parse_polymer_residue(res_name, ccd)
+                    parsed_polymer_cache[res_name] = res_atoms
+                residues_atoms_bonds.append(
+                    (
+                        res_name,
+                        res_atoms,
+                        [],
+                        _empty_constraints,
+                        True,
+                        token_ids.get(res_name, token_ids[_unk_for(polymer_type)]),
+                        res_to_center_atom_id.get(res_name, 0),
+                        res_to_disto_atom_id.get(res_name, 0),
+                    )
                 )
-                for res_name in seq_tokens
-            ]
         elif polymer_type in _LIGAND_TYPES:
             unk_prot_id = unk_token_ids["PROTEIN"]
             mol_type = chain_type_ids["NONPOLYMER"]

@@ -498,6 +498,7 @@ class AtomAttentionDecoder(nn.Module):
         prepared_pair_biases: list[torch.Tensor] | None = None,
         prepared_atom_to_token: dict[str, torch.Tensor] | None = None,
         prepared_transition_conds: list[torch.Tensor | None] | None = None,
+        projection_atoms: int | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -563,5 +564,8 @@ class AtomAttentionDecoder(nn.Module):
         )
         q = q.to(self.dtype)
         # [B, multiplicity, N_atoms, 3]
-        r_update = self.atom_feat_to_atom_pos_update(q)
-        return r_update
+        if projection_atoms is not None:
+            # Keep the coordinate GEMM on the same shape when whole empty windows are appended.
+            update = self.atom_feat_to_atom_pos_update(q[..., :projection_atoms, :].contiguous())
+            return torch.nn.functional.pad(update, (0, 0, 0, q.shape[-2] - projection_atoms))
+        return self.atom_feat_to_atom_pos_update(q)

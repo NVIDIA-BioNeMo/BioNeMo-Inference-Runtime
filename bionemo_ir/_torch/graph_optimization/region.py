@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import re
+import threading
 import weakref
 from collections.abc import Callable, Hashable
 from typing import Any
@@ -33,7 +34,12 @@ from bionemo_ir._torch.graph_optimization.config import (
     acceptance_max_by_name,
 )
 from bionemo_ir._torch.graph_optimization.cuda_graph.memory import container_device
-from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import CUDAGraphOptimizationTracker, graph_eligible
+from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import (
+    CUDAGraphOptimizationTracker,
+    SharedGraphPool,
+    current_graph_stream_slot,
+    graph_eligible,
+)
 
 # A positional input routes by its parameter's name; one past the named parameters, which only
 # ``*args`` takes, routes as ``arg{i}`` (``GraphOptimizationTracker._positional_param_names``).
@@ -153,8 +159,64 @@ class GraphRegion(nn.Module):
         self.policy = policy
         self.call = _OwnerCall(owner, name)
         self.tracker: CUDAGraphOptimizationTracker | None = None
+        self._shared_graph_pool: SharedGraphPool | None = None
+        # Isolated per-stream trackers/pools for multi-stream concurrent execution (slot > 0).
+        # Registered as child modules so _apply, train()/eval(), and load_state_dict reach them.
+        self._slot_trackers: nn.ModuleDict = nn.ModuleDict()
+        self._slot_pools: dict[int, SharedGraphPool] = {}
+        self._slot_lock = threading.Lock()
         # Caller-owned buffers for borrowed inputs, per caller key, most recently used last.
         self._borrowed: LRU | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        # Locks and runtime multi-stream graph trackers/pools are non-picklable and rebuilt on demand.
+        state.pop("_slot_lock", None)
+        modules = dict(state.get("_modules", {}))
+        modules["_slot_trackers"] = nn.ModuleDict()
+        state["_modules"] = modules
+        state["_slot_pools"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._slot_lock = threading.Lock()
+        self._slot_trackers = nn.ModuleDict()
+        self._slot_trackers.train(self.training)
+        self._slot_pools = {}
+
+    def set_shared_graph_pool(self, pool: SharedGraphPool | None) -> None:
+        """Bind a shared CUDA-graph memory pool to this region and its tracker."""
+        self._shared_graph_pool = pool
+        setter = getattr(self.tracker, "set_shared_graph_pool", None)
+        if callable(setter):
+            setter(pool)
+
+    def _make_tracker(
+        self, policy: CUDAGraphOptimizationConfig, pool: SharedGraphPool | None
+    ) -> CUDAGraphOptimizationTracker:
+        target = self.call.target()
+        signature = inspect.signature(target.forward if isinstance(target, nn.Module) else target)
+        _validate_routing_against_signature(signature, policy.input_routing_config, "GraphRegion")
+        tracker = CUDAGraphOptimizationTracker(config=policy, inner_module=self.call)
+        tracker._forward_positional_names = [
+            parameter.name
+            for parameter in signature.parameters.values()
+            if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        tracker.train(self.training)
+        if pool is not None:
+            tracker.set_shared_graph_pool(pool)
+        return tracker
+
+    def all_trackers(self) -> list[CUDAGraphOptimizationTracker]:
+        """Return all active trackers (default slot 0 plus any multi-stream slots)."""
+        out: list[CUDAGraphOptimizationTracker] = []
+        if self.tracker is not None:
+            out.append(self.tracker)
+        with self._slot_lock:
+            out.extend(self._slot_trackers.values())
+        return out
 
     def enable(self, policy: CUDAGraphOptimizationConfig | None = None) -> None:
         """Capture from the next eligible call, under ``policy`` when given."""
@@ -170,6 +232,11 @@ class GraphRegion(nn.Module):
         if self.tracker is not None:
             self.tracker.reset()
         self.tracker = None
+        with self._slot_lock:
+            for tracker in self._slot_trackers.values():
+                tracker.reset()
+            self._slot_trackers.clear()
+            self._slot_pools.clear()
         self._borrowed = None
 
     def captures(self, **dims: int) -> bool:
@@ -222,16 +289,17 @@ class GraphRegion(nn.Module):
         device = container_device((args, kwargs))
         if device is None or device.type != "cuda":
             return self.call(*args, **kwargs)
-        if self.tracker is None:
-            target = self.call.target()
-            signature = inspect.signature(target.forward if isinstance(target, nn.Module) else target)
-            _validate_routing_against_signature(signature, policy.input_routing_config, "GraphRegion")
-            tracker = CUDAGraphOptimizationTracker(config=policy, inner_module=self.call)
-            tracker._forward_positional_names = [
-                parameter.name
-                for parameter in signature.parameters.values()
-                if parameter.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            ]
-            tracker.train(self.training)
-            self.tracker = tracker
-        return self.tracker(*args, **kwargs)
+        slot_id = current_graph_stream_slot()
+        if slot_id == 0:
+            if self.tracker is None:
+                self.tracker = self._make_tracker(policy, self._shared_graph_pool)
+            return self.tracker(*args, **kwargs)
+        slot_key = str(slot_id)
+        with self._slot_lock:
+            if slot_key in self._slot_trackers:
+                tracker = self._slot_trackers[slot_key]
+            else:
+                slot_pool = self._slot_pools.setdefault(slot_id, SharedGraphPool())
+                tracker = self._make_tracker(policy, slot_pool)
+                self._slot_trackers[slot_key] = tracker
+        return tracker(*args, **kwargs)

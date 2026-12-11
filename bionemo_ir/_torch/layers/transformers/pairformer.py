@@ -25,7 +25,7 @@ from bionemo_ir._torch.attention_backend.utils import (
     precompute_pair_masks,
     precompute_single_masks,
 )
-from bionemo_ir._torch.layers.attention import AttentionPairBias
+from bionemo_ir._torch.layers.attention import AttentionPairBias, attention_projection_stream
 from bionemo_ir._torch.layers.transition import Transition
 from bionemo_ir._torch.layers.triangle_nodes import (
     TriangleAttentionEndingNode,
@@ -181,6 +181,7 @@ class PairformerLayerV1(nn.Module):
         precomputed_masks: PrecomputedPairMasks | None = None,
         buffers: PreallocatedBuffers | None = None,
         inplace_safe: bool = False,
+        projection_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         can_update_inplace = inplace_safe and (not z.is_cuda or not torch.cuda.is_current_stream_capturing())
 
@@ -213,6 +214,8 @@ class PairformerLayerV1(nn.Module):
 
         # ``z`` is owned here either way: the in-place path runs on storage
         # the caller handed over, and the default path just built ``z + update``.
+        if projection_stream is not None:
+            projection_stream.wait_stream(torch.cuda.current_stream(z.device))
         return self.transition_z(z, residual=True, inplace=True)
 
     def forward(
@@ -228,6 +231,23 @@ class PairformerLayerV1(nn.Module):
         buffers: PreallocatedBuffers | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Small Protenix graphs on GB300 can project the independent single
+        # inputs while the pair transition runs. Eager calls stay on one stream.
+        projection_stream = None
+        if (
+            not self.no_update_s
+            and self.token_z == 256
+            and self.token_s == 384
+            and s.is_cuda
+            and s.dtype == torch.bfloat16
+            and s.shape[0] == 1
+            and 48 <= s.shape[1] <= 128
+            and torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_device_capability(s.device) == (10, 3)
+            and isinstance(self.attention, AttentionPairBias)
+            and isinstance(self.transition_z, Transition)
+        ):
+            projection_stream = attention_projection_stream(torch.cuda.current_stream(s.device))
         z = self._transform_z(
             z,
             pair_mask,
@@ -236,6 +256,7 @@ class PairformerLayerV1(nn.Module):
             precomputed_masks=precomputed_masks,
             buffers=buffers,
             inplace_safe=bool(kwargs.get("inplace_safe", False)),
+            projection_stream=projection_stream,
         )
         if not self.no_update_s:
             mask_bias = precomputed_single_masks.mask_bias if precomputed_single_masks else None
@@ -246,6 +267,7 @@ class PairformerLayerV1(nn.Module):
                 attn_metadata=(attn_metadatas or {}).get("pairwise_attn"),
                 mask_bias=mask_bias,
                 buffers=buffers,
+                projection_stream=projection_stream,
             )
             # ``s + attention`` above is a fresh tensor, so update it in place.
             s = self.transition_s(s, residual=True, inplace=True)

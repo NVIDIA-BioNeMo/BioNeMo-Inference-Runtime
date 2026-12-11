@@ -242,6 +242,9 @@ class EngineConfig(BaseModel):
     accelerated: dict[str, AcceleratedConfig] | None = None
     postprocessor: PostProcessorConfig | None = None
     profile_inference: bool = False
+    non_blocking_h2d: bool = Field(
+        default=False, description="Enqueue host-to-device copies together on the current stream."
+    )
     all_samples: bool = Field(
         default=False,
         description="Read out every sample of a forward, best first, instead of the best one alone.",

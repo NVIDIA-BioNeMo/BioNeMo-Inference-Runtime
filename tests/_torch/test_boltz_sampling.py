@@ -98,6 +98,7 @@ class _StubBoltzDiffusionSampler(BoltzDiffusionSampler):
         self.rho = 7.0
         self.num_sampling_steps = 4
         self.version = "v2"
+        self.atoms_per_window_queries = 32
         self.alignment_reverse_diff = False
         self.coordinate_augmentation = True
         self.out_token_feat_update = None
@@ -262,6 +263,9 @@ def test_boltz_specialized_sampler_uses_explicit_seed():
     first = sampler(network_condition_kwargs=_network_condition(), **kwargs)
     torch.manual_seed(123456)
     second = sampler(network_condition_kwargs=_network_condition(), **kwargs)
+
+    unchunked = sampler(network_condition_kwargs=_network_condition(), **{**kwargs, "max_parallel_samples": 2})
+    assert torch.equal(unchunked["sample_atom_coords"], first["sample_atom_coords"])
 
     first_coords = first["sample_atom_coords"]
     assert first_coords.shape == (1, 2, 5, 3)
@@ -481,3 +485,70 @@ def test_auto_frame_reuse_falls_back_to_exact(no_potentials):
     sampler.coordinate_augmentation = False
     sampler(**_sample_kwargs(200))
     assert sampler.network_calls == 200
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires a GPU")
+@pytest.mark.parametrize("version", ["v1", "v2"])
+@torch.inference_mode()
+def test_denoiser_replays_edm_preconditioning(version: str) -> None:
+    from bionemo_ir.models.boltz2.config import diffusion_graph_config
+
+    class ScoreModel(_StubScoreModel):
+        def forward(
+            self, r_noisy: torch.Tensor, times: torch.Tensor, **kwargs: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return r_noisy + times[..., None, None], r_noisy[..., 0, :]
+
+    config = _sampler_config()
+    config.atom_diffusion.version = version
+    config.score_model.graph_optimization_config = diffusion_graph_config()
+    sampler = BoltzDiffusionSampler(config, ScoreModel()).eval().cuda()
+    s = torch.ones(2, 4, 1, device="cuda")
+    features = {
+        "atom_to_token": torch.ones(2, 8, 4, device="cuda"),
+        "atom_pad_mask": torch.ones(2, 8, device="cuda"),
+        "token_pad_mask": torch.ones(2, 4, device="cuda"),
+    }
+    for value in (8.0, 1.125, 0.083):
+        coords = torch.randn(2, 3, 8, 3, device="cuda")
+        sigma = torch.full((2, 3), value, device="cuda")
+        level = sigma[..., None, None]
+        update, token = sampler.diffusion_module(sampler.c_in(level) * coords, sampler.c_noise(sigma))
+        expected = sampler.c_skip(level) * coords + sampler.c_out(level) * update
+        denoised, token_a = sampler.denoise(s, s, coords, value, features, {}, multiplicity=3)
+        assert torch.equal(denoised.view(torch.uint8), expected.view(torch.uint8))
+        if version == "v1":
+            assert torch.equal(token_a, token)
+        else:
+            assert token_a is None
+    assert sampler.graph.tracker.execution_counts["capture"] == 1
+    assert sampler.graph.tracker.execution_counts["replay"] >= 2
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_boltz_augmentation_ignores_masked_coordinates(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    mask = torch.tensor([[True, True, False], [True, False, False]], device=device)
+    hook = boltz_structure.BoltzRandomRigidAugmentationHook(2, 5, mask)
+    x = torch.randn(2, 5, 3, 3, device=device)
+    y = x.masked_fill(~mask[:, None, :, None], 10000)
+    expected = hook._center(x)
+    actual = hook._center(y)
+    for i, active in enumerate(mask):
+        torch.testing.assert_close(actual[i, :, active], expected[i, :, active], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("extra", [128, 256])
+def test_boltz_rollout_ignores_extra_atom_windows(device: str, extra: int) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    sampler = _StubBoltzDiffusionSampler().to(device).eval()
+
+    def run(atoms: int) -> torch.Tensor:
+        mask = (torch.arange(atoms, device=device) < 59).unsqueeze(0)
+        kwargs = _sample_kwargs(6, feature_dict={"atom_pad_mask": mask}, multiplicity=5)
+        return sampler(**kwargs)["sample_atom_coords"][..., :59, :]
+
+    torch.testing.assert_close(run(64 + extra), run(64), rtol=0, atol=0)

@@ -41,6 +41,7 @@ from bionemo_ir._torch.custom_ops.transition_mlp_w_norm import (
 from bionemo_ir._torch.layers.linear import Linear, WeightMode, WeightsLoadingConfig
 from bionemo_ir._torch.layers.normalization import AdaLN, AdaLNNormType, FusedLayerNorm
 from bionemo_ir._torch.utils import ChunkPolicy, chunk_apply, iter_chunks
+from bionemo_ir._torch.utils.common import defer_weight_fold
 from bionemo_ir.dsl_kernels.triton.fused_swiglu import FusedSwiGLU
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
@@ -77,12 +78,12 @@ def _row_mask(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
 class _LayerNormFusedPath:
     """A transition layer's LayerNorm and both linears as one ``transition_mlp_w_norm`` kernel, where it ships.
 
-    The kernel reads the input once and writes ``[x +] mask * update`` once; the LayerNorm folds into the first
-    linear's weights (``pack_weights``). A layer on the kernel folds them whenever its weights exist: at construction,
-    where they hold placeholders until ``load_weights`` or ``load_state_dict`` fills them in place, again in
-    :meth:`post_load_weights`, which ``load_state_dict`` also runs, and for a call from another device or after any
-    weight it folded changed (a load into one child, an in-place edit). The kernel holds no activation beyond its
-    output, so it takes a whole input that the layer's chunk policy would split.
+    The kernel reads the input once and writes ``[x +] mask * update`` once. The layer folds the LayerNorm into
+    the first linear's weights at construction and after a checkpoint load through :meth:`post_load_weights`.
+    Inside a model constructor those preparations
+    wait until the outermost scope exits, so the pack uses the final weights. A forward on another device or after
+    a weight edit prepares the pack on demand. The kernel holds no activation beyond its output, so it takes a
+    whole input that the layer's chunk policy would split.
     """
 
     _w_norm_op: TransitionMlpWNormOp | None
@@ -98,8 +99,7 @@ class _LayerNormFusedPath:
         """Take the kernel's op, ``None`` when it does not ship for the layer, and fold the weights for it."""
         self._w_norm_op = op
         self._w_norm_activation = activation
-        self._w_norm_pack = self._fold_w_norm_weights()
-        self._w_norm_state = self._w_norm_weight_state(self._w_norm_parts())
+        self.post_load_weights()
         self.register_load_state_dict_post_hook(_refold_after_load_state_dict)
 
     def _w_norm_weight_state(self, parts: tuple[nn.LayerNorm, Linear, Linear]) -> tuple[tuple[int, int], ...] | None:
@@ -157,6 +157,9 @@ class _LayerNormFusedPath:
 
     def post_load_weights(self) -> None:
         """Refold the LayerNorm-fused kernel's weights from the loaded ones."""
+        if self._w_norm_op is not None and defer_weight_fold(self, self.post_load_weights):
+            self._w_norm_pack = self._w_norm_state = None
+            return
         self._w_norm_pack = self._fold_w_norm_weights()
         self._w_norm_state = self._w_norm_weight_state(self._w_norm_parts())
 

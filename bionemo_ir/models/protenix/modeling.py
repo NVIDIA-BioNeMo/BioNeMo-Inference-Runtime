@@ -24,6 +24,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 # isort: off
 from bionemo_ir._torch.attention_backend import (
@@ -138,6 +139,49 @@ def _batch_features(features: dict[str, Any]) -> dict[str, Any]:
         else value
         for name, value in features.items()
     }
+
+
+def _trim_empty_atom_tail(batch: dict[str, Any], queries: int, keys: int) -> int:
+    """Remove a batch-wide empty tail before atom GEMMs. Its length can change their rounding.
+
+    Keep the full common extent up to the last occupied atom across all requests.
+    Per-item masks still apply inside this extent. Return the number of removed slots.
+    """
+    mask = batch.get("atom_mask")
+    if mask is None or mask.shape[1] == 0 or bool(mask[:, -1].any()):
+        return 0
+    occupied = mask.any(0).nonzero().flatten()
+    if not occupied.numel():
+        return 0
+    extent = int(occupied[-1]) + 1
+    for name in (
+        "atom_mask",
+        "atom_to_token_idx",
+        "atom_to_tokatom_idx",
+        "distogram_rep_atom_mask",
+        "is_ligand",
+        "ref_pos",
+        "ref_space_uid",
+        "ref_charge",
+        "ref_mask",
+        "ref_element",
+        "ref_atom_name_chars",
+    ):
+        if name in batch:
+            batch[name] = batch[name][:, :extent].contiguous()
+    blocks = -(-extent // queries)
+    for name in ("d_lm", "v_lm"):
+        if name in batch:
+            batch[name] = batch[name][:, :blocks].contiguous()
+    if "pad_info" in batch:
+        info = batch["pad_info"]
+        batch["pad_info"] = {
+            **info,
+            "q_pad": blocks * queries - extent,
+            "k_pad_right": blocks * queries + (keys - queries) // 2 - extent,
+            "mask_trunked": info["mask_trunked"][..., :blocks, :, :].contiguous(),
+        }
+    return mask.shape[1] - extent
 
 
 def _configure_inference_precision(config: BaseConfig) -> BaseConfig:
@@ -392,6 +436,48 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         ``compact_output``, each entry is popped as soon as its last consumer
         has run, so the tensor is freed at the earliest possible point.
         """
+        if coordinate.ndim == 4 and coordinate.shape[0] > 1:
+            batch_size = int(coordinate.shape[0])
+            batch_outputs: list[dict[str, Any]] = []
+            for b in range(batch_size):
+                item_batch = {
+                    k: (v[b : b + 1] if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] == batch_size else v)
+                    for k, v in batch.items()
+                }
+                item_held = {
+                    k: (v[b : b + 1] if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] == batch_size else v)
+                    for k, v in held.items()
+                }
+                item_coord = coordinate[b : b + 1]
+                item_out: dict[str, Any] = {}
+                self._streaming_confidence(
+                    item_batch,
+                    item_out,
+                    item_held,
+                    item_coord,
+                    num_cycles,
+                    compact_output,
+                    return_full_data,
+                )
+                batch_outputs.append(item_out)
+            if compact_output:
+                held.pop("s_inputs", None)
+                held.pop("s", None)
+                held.pop("z", None)
+            batch.clear()
+            out["batch_outputs"] = batch_outputs
+            return
+
+        # The summary and clash code take one unpadded prefix per request.
+        if "token_mask" in batch and "atom_mask" in batch:
+            full_tok, full_atom = batch["token_mask"].shape[-1], batch["atom_mask"].shape[-1]
+            n_tok, n_atom = (
+                int(x) for x in torch.stack((batch["token_mask"].sum(), batch["atom_mask"].sum())).tolist()
+            )
+            if n_tok < full_tok or n_atom < full_atom:
+                batch = self._trim_confidence_batch(batch, n_tok, n_atom, full_tok, full_atom)
+                held = self._trim_confidence_held(held, n_tok, full_tok)
+                coordinate = coordinate[..., :n_atom, :]
         head, summ = self.confidence_head, self.confidence_summary
         contact_probs = None
         if not compact_output:
@@ -452,6 +538,44 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
             out["contact_probs"] = contact_probs
         if full_list is not None:
             out["full_data"] = full_list
+
+    @staticmethod
+    def _trim_confidence_batch(
+        item_batch: dict[str, Any],
+        n_tok: int,
+        n_atom: int,
+        full_tok: int,
+        full_atom: int,
+    ) -> dict[str, Any]:
+        """Trim trailing padded token/atom positions on a single sliced item before confidence summary."""
+        token_1d = {"asym_id", "entity_id", "sym_id", "token_index", "residue_index", "has_frame", "token_mask"}
+        atom_1d = {"atom_mask", "atom_to_token_idx", "atom_to_tokatom_idx", "distogram_rep_atom_mask", "is_ligand"}
+        trimmed: dict[str, Any] = {}
+        for k, v in item_batch.items():
+            if not torch.is_tensor(v):
+                trimmed[k] = v
+                continue
+            if k in token_1d and v.ndim == 2 and v.shape[-1] == full_tok:
+                trimmed[k] = v[:, :n_tok]
+            elif k in atom_1d and v.ndim == 2 and v.shape[-1] == full_atom:
+                trimmed[k] = v[:, :n_atom]
+            elif k == "pair_mask" and v.ndim == 3 and v.shape[-1] == full_tok and v.shape[-2] == full_tok:
+                trimmed[k] = v[:, :n_tok, :n_tok]
+            else:
+                trimmed[k] = v
+        return trimmed
+
+    @staticmethod
+    def _trim_confidence_held(held: dict[str, torch.Tensor], n_tok: int, full_tok: int) -> dict[str, torch.Tensor]:
+        trimmed: dict[str, torch.Tensor] = {}
+        for k, v in held.items():
+            if v.ndim == 3 and v.shape[1] == full_tok:
+                trimmed[k] = v[:, :n_tok, :]
+            elif v.ndim == 4 and v.shape[1] == full_tok and v.shape[2] == full_tok:
+                trimmed[k] = v[:, :n_tok, :n_tok, :]
+            else:
+                trimmed[k] = v
+        return trimmed
 
     def sample_diffusion(
         self,
@@ -562,10 +686,18 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         kept = {name: batch[name] for name in keep_input_features if name in batch} if consume_input_features else {}
         if batch["ref_pos"].ndim == 2:
             batch.update(_batch_features(batch))
+        atom_tail = _trim_empty_atom_tail(batch, self.n_queries, self.n_keys)
         ProtenixTemplateEmbedder.drop_trailing_empty_slots(batch, owned=consume_input_features)
         attn_metadata = self.generate_attn_metadata(batch)
         if not all(name in batch for name in ("d_lm", "v_lm", "pad_info")):
-            windows = atom_windows(batch["ref_pos"], batch["ref_space_uid"], attn_metadata, self.n_queries, self.n_keys)
+            windows = atom_windows(
+                batch["ref_pos"],
+                batch["ref_space_uid"],
+                attn_metadata,
+                self.n_queries,
+                self.n_keys,
+                batch.get("atom_mask"),
+            )
             for name, value in windows.items():
                 batch.setdefault(name, value)
 
@@ -584,12 +716,25 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         row_generator = (
             None if sampling_seed is None else torch.Generator(device=s_inputs.device).manual_seed(sampling_seed)
         )
+        token_mask = batch.get("token_mask")
+        pair_mask = batch.get("pair_mask")
+        if token_mask is not None and pair_mask is None:
+            pair_mask = token_mask[:, :, None] * token_mask[:, None, :]
         s, z = self.trunk(
-            batch, s_inputs, s_init, z_init, num_cycles=num_cycles, generator=generator, row_generator=row_generator
+            batch,
+            s_inputs,
+            s_init,
+            z_init,
+            pair_mask=pair_mask,
+            token_mask=token_mask,
+            num_cycles=num_cycles,
+            generator=generator,
+            row_generator=row_generator,
         )
         del s_init, z_init
         _drop_features(
             "msa",
+            "msa_mask",
             "has_deletion",
             "deletion_value",
             "template_distogram",
@@ -651,6 +796,11 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
             self._streaming_confidence(batch, out, held, coordinate, num_cycles, compact_output, return_full_data)
         elif have_conf and not compact_output:
             out.update(self.confidence_head(batch, s_inputs, s, z, coordinate, pair_mask=batch.get("pair_mask")))
+        if atom_tail and (not have_summary or coordinate.shape[0] > 1):
+            # Dense returns retain the caller's physical axis. Summaries carry native per-item axes.
+            for name in ("coordinate", "plddt_logits", "resolved_logits"):
+                if name in out:
+                    out[name] = F.pad(out[name], (0, 0, 0, atom_tail))
         batch.clear()
         batch.update(kept)
         return out

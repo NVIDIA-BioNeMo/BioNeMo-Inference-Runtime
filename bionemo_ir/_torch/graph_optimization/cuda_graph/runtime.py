@@ -21,6 +21,7 @@ permanently revert the affected key to eager execution.
 import enum
 import gc
 import re
+import threading
 import weakref
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -54,13 +55,34 @@ from bionemo_ir._torch.graph_optimization.tracker import (
     TensorContainerHostShapes,
     TensorContainerShapes,
 )
+from bionemo_ir._torch.utils.auto_chunk import active_chunk_scope_key
 from bionemo_ir.dsl_kernels.cute_cache import CuteKernelCache
 from bionemo_ir.logger import logger
 from bionemo_ir.utils import is_device_fatal
 
 _EAGER: ContextVar[bool] = ContextVar("bioir_eager_graphs", default=False)
+_CAPTURE_POOL: ContextVar[tuple[int, int] | None] = ContextVar("bioir_capture_pool", default=None)
+_STREAM_SLOT: ContextVar[int] = ContextVar("bioir_graph_stream_slot", default=0)
+_CAPTURE_LOCK = threading.Lock()
 _SIGNATURES_MAX_FOR_RECAPTURE_CHECK = 64
 _LIST_INDEX_SUFFIX = re.compile(r"(\.\d+)+$")
+
+
+def current_graph_stream_slot() -> int:
+    """Return the active multi-stream CUDA-graph slot (0 = default single-stream slot)."""
+    return _STREAM_SLOT.get()
+
+
+@contextmanager
+def graph_stream_slot(slot_id: int) -> Iterator[None]:
+    """Bind CUDA-graph regions in this scope to isolated stream slot ``slot_id``."""
+    if slot_id < 0:
+        raise ValueError(f"slot_id must be non-negative, got {slot_id!r}")
+    token = _STREAM_SLOT.set(int(slot_id))
+    try:
+        yield
+    finally:
+        _STREAM_SLOT.reset(token)
 
 
 def graph_eligible(training: bool) -> bool:
@@ -115,7 +137,10 @@ def graph_owned_cublas_workspace() -> Iterator[None]:
 
 
 @contextmanager
-def _capture_without_barrier(graph: torch.cuda.CUDAGraph, stream: Stream) -> Iterator[None]:
+def _capture_without_barrier(
+    graph: torch.cuda.CUDAGraph,
+    stream: Stream,
+) -> Iterator[None]:
     """Capture on ``stream`` as ``torch.cuda.graph`` does, without the work it does on entry.
 
     ``torch.cuda.graph`` synchronizes the device and empties the device and
@@ -126,12 +151,21 @@ def _capture_without_barrier(graph: torch.cuda.CUDAGraph, stream: Stream) -> Ite
     check reads driver-free memory, which excludes cached blocks; flushing the
     cache would only make later eager allocations pay ``cudaMalloc`` again.
 
+    When ``_CAPTURE_POOL`` holds a shared ``graph_pool_handle()``, all graphs
+    sharing that handle reuse transient activation blocks across sequential
+    replays instead of reserving an isolated pool per captured shape.
+
     Cyclic garbage collection is deferred until capture ends: an automatic
     collection partway through capture would run finalizers that unload CUDA
     resources.
     """
+    pool = _CAPTURE_POOL.get()
+    capture_mode = "thread_local" if _STREAM_SLOT.get() > 0 else "global"
     with _defer_cyclic_gc(), torch.cuda.stream(stream):
-        graph.capture_begin(capture_error_mode="global")
+        if pool is not None:
+            graph.capture_begin(pool=pool, capture_error_mode=capture_mode)
+        else:
+            graph.capture_begin(capture_error_mode=capture_mode)
         try:
             yield
         finally:
@@ -291,6 +325,51 @@ def _reset_before_load(tracker: "CUDAGraphOptimizationTracker", *args: object) -
     tracker.forget_captures()
 
 
+class SharedGraphPool:
+    """Lifecycle-safe holder for a CUDA graph memory pool shared across sequential trackers.
+
+    PyTorch's caching allocator destroys a ``graph_pool_handle()`` as soon as every captured
+    graph and tensor allocated from it is released; reusing that stale handle triggers an
+    internal ``use_count > 0`` assertion. ``SharedGraphPool`` tracks bound trackers via
+    weak references and mints a fresh handle automatically whenever no live graph remains.
+    """
+
+    def __init__(self) -> None:
+        self._handle: tuple[int, int] | None = None
+        self._trackers: list[weakref.ref[Any]] = []
+
+    def bind(self, tracker: "CUDAGraphOptimizationTracker") -> None:
+        self._prune()
+        if not any(ref() is tracker for ref in self._trackers):
+            self._trackers.append(weakref.ref(tracker))
+
+    def _prune(self) -> None:
+        self._trackers = [ref for ref in self._trackers if ref() is not None]
+
+    def has_live_graphs(self) -> bool:
+        self._prune()
+        for ref in self._trackers:
+            tracker = ref()
+            if tracker is None:
+                continue
+            for state in tracker.graph_state_by_key.values():
+                if state.graph is not None:
+                    return True
+        return False
+
+    def acquire(self) -> tuple[int, int] | None:
+        """Return a live CUDA graph pool handle, minting a fresh one if the prior pool was freed."""
+        if not torch.cuda.is_available():
+            return None
+        if self._handle is None or not self.has_live_graphs():
+            self._handle = torch.cuda.graph_pool_handle()
+        return self._handle
+
+    def invalidate(self) -> None:
+        """Drop the cached handle so the next capture allocates a fresh pool."""
+        self._handle = None
+
+
 class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
     """Drive per-key CUDA-graph warmup, capture, and replay."""
 
@@ -322,12 +401,31 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         # Set by the first capture kept since construction, reset, move or reload. With capture on the first call,
         # later signatures then skip the allocator warmups.
         self.allocator_warmed_up = False
+        # Shared CUDA graph memory pool across all cached shapes (or injected model-wide by
+        # GraphCacheCoordinator). Sequential replays reuse transient activation blocks in one pool
+        # instead of reserving a separate private pool per captured shape.
+        self._shared_graph_pool: SharedGraphPool = SharedGraphPool()
+        self._shared_graph_pool.bind(self)
+        self._shared_capture_stream: Stream | None = None
         # A function rather than a bound method keeps the tracker out of a reference cycle, so a dropped
         # tracker frees its graphs at once, not in a garbage collection that may run inside another capture.
         self.register_load_state_dict_pre_hook(_reset_before_load)
 
+    def set_shared_graph_pool(self, pool: SharedGraphPool | None) -> None:
+        """Bind an externally owned graph memory pool shared across sequential regions."""
+        self._shared_graph_pool = pool if pool is not None else SharedGraphPool()
+        self._shared_graph_pool.bind(self)
+
+    def _get_graph_pool(self) -> tuple[int, int] | None:
+        return self._shared_graph_pool.acquire()
+
+    def _get_capture_stream(self) -> Stream:
+        if self._shared_capture_stream is None:
+            self._shared_capture_stream = torch.cuda.Stream()
+        return self._shared_capture_stream
+
     def input_key_for_this_call(self, *args, **kwargs) -> str:
-        """Keep graphs separate across precision, deterministic and CuTeDSL source-or-CUBIN contexts."""
+        """Keep graphs separate across precision, deterministic, chunk-scope and CuTeDSL source-or-CUBIN contexts."""
         context = (
             torch.is_autocast_enabled("cuda"),
             torch.get_autocast_dtype("cuda"),
@@ -336,6 +434,7 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             torch.backends.cudnn.allow_tf32,
             torch.are_deterministic_algorithms_enabled(),
             CuteKernelCache.force_cubin(),
+            active_chunk_scope_key(),
         )
         return f"{super().input_key_for_this_call(*args, **kwargs)};context={context}"
 
@@ -364,6 +463,10 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         if fallback_to_eager_by_key is not None:
             fallback_to_eager_by_key.clear()
         self.allocator_warmed_up = False
+        pool = getattr(self, "_shared_graph_pool", None)
+        if pool is not None and not pool.has_live_graphs():
+            pool.invalidate()
+        self._shared_capture_stream = None
 
         gc.collect()
         if torch.cuda.is_available():
@@ -634,9 +737,11 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         if budget is None:
             return
         while len(self.graph_state_by_key) > 1:
-            resident = sum(
-                state.working_set_bytes + state.warmup_peak_activation_bytes
-                for state in self.graph_state_by_key.values()
+            states = list(self.graph_state_by_key.values())
+            # All graphs in this tracker share one activation pool, so transient activation
+            # residency scales with max(warmup_peak) while static I/O buffers sum across keys.
+            resident = sum(s.working_set_bytes for s in states) + max(
+                (s.warmup_peak_activation_bytes for s in states), default=0
             )
             if resident <= budget:
                 return
@@ -659,7 +764,7 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         self.execution_counts["warmup"] += 1
 
         if state.warmup_stream is None:
-            state.warmup_stream = torch.cuda.Stream()
+            state.warmup_stream = self._get_capture_stream()
 
         # Capture retains warmup activations beyond static buffer bytes. Keep the
         # highest per-device peak, including possible autotuning workspace.
@@ -710,7 +815,7 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         # ordering; queued warmups keep running while the host records the graph.
         state = self.graph_state_by_key[input_key]
         if state.warmup_stream is None:
-            state.warmup_stream = torch.cuda.Stream()
+            state.warmup_stream = self._get_capture_stream()
 
         state.warmup_stream.wait_stream(torch.cuda.current_stream())
 
@@ -730,8 +835,17 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             + tensor_bytes(state.static_output)
         )
         self._reserve_graph_budget(input_key)
-        # Include warmup activations retained by the graph mempool.
-        capture_bytes = state.working_set_bytes + state.warmup_peak_activation_bytes
+        # Incremental activation bytes needed beyond what the shared graph pool already holds.
+        existing_pool_peak = max(
+            (
+                s.warmup_peak_activation_bytes
+                for k, s in self.graph_state_by_key.items()
+                if k != input_key and s.graph is not None
+            ),
+            default=0,
+        )
+        incremental_act_bytes = max(0, state.warmup_peak_activation_bytes - existing_pool_peak)
+        capture_bytes = state.working_set_bytes + incremental_act_bytes
         static_inputs = (state.static_input_arg, state.static_input_kwargs)
         check = check_capacity_for_capture(working_set_bytes=capture_bytes, input_container=static_inputs)
         if check.gpu_short:
@@ -750,19 +864,46 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             self._revert_to_eager(input_key)
             return False
 
-        # Capture on the warmup stream to preserve allocator stream ownership.
+        # Capture on the shared stream into the shared pool so cached shapes reuse activation blocks.
+        # In multi-stream mode, serialize captures under _CAPTURE_LOCK (with thread_local mode) so
+        # sibling streams can keep replaying live graphs concurrently without capture-mode conflicts.
+        multi_stream = _STREAM_SLOT.get() > 0
+        if not multi_stream:
+            device = container_device(static_inputs)
+            if device is not None and device.type == "cuda":
+                unused_cache = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                if unused_cache > (2 << 30) and free_bytes < capture_bytes + (4 << 30):
+                    torch.cuda.empty_cache()
+                    self.execution_counts["cache_release"] += 1
+
         graph = torch.cuda.CUDAGraph()
+        pool_token = _CAPTURE_POOL.set(self._get_graph_pool())
         try:
-            with graph_owned_cublas_workspace(), _capture_without_barrier(graph, state.warmup_stream):
-                state.static_output = self._f_capture(
-                    state.static_input_arg,
-                    state.static_input_kwargs,
-                    input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
-                )
+            if multi_stream:
+                with (
+                    _CAPTURE_LOCK,
+                    graph_owned_cublas_workspace(),
+                    _capture_without_barrier(graph, state.warmup_stream),
+                ):
+                    state.static_output = self._f_capture(
+                        state.static_input_arg,
+                        state.static_input_kwargs,
+                        input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
+                    )
+            else:
+                with graph_owned_cublas_workspace(), _capture_without_barrier(graph, state.warmup_stream):
+                    state.static_output = self._f_capture(
+                        state.static_input_arg,
+                        state.static_input_kwargs,
+                        input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
+                    )
 
         except Exception as exc:  # noqa: BLE001 - any capture failure -> eager
             self._revert_unless_fatal(input_key, "capture", exc)
             return False
+        finally:
+            _CAPTURE_POOL.reset(pool_token)
 
         state.graph = graph
         self.execution_counts["capture"] += 1
@@ -922,6 +1063,8 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         keys = list(self.graph_state_by_key.keys())
         for key in keys:
             self._evict_key(key)
+        if not self._shared_graph_pool.has_live_graphs():
+            self._shared_graph_pool.invalidate()
         return len(keys)
 
     def _revert_to_eager(self, key: str) -> None:

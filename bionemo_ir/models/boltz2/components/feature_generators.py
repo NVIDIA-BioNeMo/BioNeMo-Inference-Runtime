@@ -86,12 +86,15 @@ class Boltz2TokenFeatureGenerator(FeatureGeneratorBase):
         structure = row["structure"]
         tokens = row["tokens"]
         token_bonds = row["token_bonds"]
+        from .gpu_features import boltz2_gpu_compact_enabled
+
         return process_token_features(
             tokens,
             token_bonds,
             structure,
             override_method=None,
             max_tokens=None,
+            compact=boltz2_gpu_compact_enabled(),
         )
 
 
@@ -119,12 +122,15 @@ class Boltz2AtomFeatureGenerator(FeatureGeneratorBase):
         tokens = row["tokens"]
         molecules = row["molecules"]
         ensemble_ref_idxs = batch["ensemble_ref_idxs"]
+        from .gpu_features import boltz2_gpu_compact_enabled
+
         return process_atom_features(
             structure,
             tokens,
             molecules,
             ensemble_ref_idxs=ensemble_ref_idxs,
             max_tokens=None,
+            compact=boltz2_gpu_compact_enabled(),
         )
 
 
@@ -140,6 +146,8 @@ class Boltz2MsaFeatureGenerator(FeatureGeneratorBase):
         tokens = row["tokens"]
         msa_parsed_per_chain = row["msa_parsed_per_chain"]
         paired_msa_per_chain = row.get("paired_msa_per_chain")
+        from .gpu_features import boltz2_gpu_compact_enabled
+
         return process_msa_features(
             tokens,
             msa_parsed_per_chain=msa_parsed_per_chain,
@@ -147,6 +155,7 @@ class Boltz2MsaFeatureGenerator(FeatureGeneratorBase):
             max_seqs=max_msa_seqs,
             max_paired=max_paired_seqs,
             max_tokens=None,
+            compact=boltz2_gpu_compact_enabled(),
         )
 
 

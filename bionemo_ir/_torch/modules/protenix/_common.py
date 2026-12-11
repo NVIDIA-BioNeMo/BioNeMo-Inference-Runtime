@@ -35,11 +35,17 @@ DIFFUSION_CONSUMED_FEATURES: tuple[str, ...] = ("relp",) + tuple(
     k for k in ATOM_ENCODER_FEATURE_KEYS if k != "atom_to_token_idx"
 )
 
-# Every feature the denoiser reads: the uncached path also takes ``relp`` and the
-# precomputed ``atom_reduction``; the cached path reads only ``atom_to_token_idx``.
-DENOISER_FEATURE_KEYS: tuple[str, ...] = ("relp", *ATOM_ENCODER_FEATURE_KEYS, "atom_reduction")
+# CUDA graph replay must refresh the validity masks together with the feature tensors.
+DENOISER_FEATURE_KEYS: tuple[str, ...] = (
+    "relp",
+    *ATOM_ENCODER_FEATURE_KEYS,
+    "atom_reduction",
+    "atom_mask",
+    "token_mask",
+    "pair_mask",
+)
 
 
 def atom_encoder_kwargs(features: dict) -> dict:
     """Assemble atom-encoder keyword args from a feature dict (stable key set)."""
-    return {k: features[k] for k in ATOM_ENCODER_FEATURE_KEYS}
+    return {k: features[k] for k in ATOM_ENCODER_FEATURE_KEYS} | {"atom_mask": features.get("atom_mask")}

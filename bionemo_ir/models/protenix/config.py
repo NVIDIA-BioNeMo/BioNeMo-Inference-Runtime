@@ -426,7 +426,7 @@ class TrunkConfig(BaseConfig):
         single_last=("token_mask",),
         pair_last=("pair_mask",),
         feature_dict=FeatureDictPadSpec(
-            single_last=("msa", "has_deletion", "deletion_value", "asym_id", "template_aatype"),
+            single_last=("msa", "msa_mask", "has_deletion", "deletion_value", "asym_id", "template_aatype"),
             pair_last=("template_pseudo_beta_mask", "template_backbone_frame_mask"),
             pair_channel=("template_distogram", "template_unit_vector"),
         ),

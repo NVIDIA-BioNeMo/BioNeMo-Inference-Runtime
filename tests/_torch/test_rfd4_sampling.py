@@ -847,6 +847,19 @@ def test_rfproteina_latest_schema_consumes_na_secondary_structure_conditions() -
     )
 
 
+def test_cuda_schedule_resolves_host_times_during_validation() -> None:
+    times = torch.tensor([1.0, 0.5, 0.25], device="cuda")
+    schedule = FlowMatchingSchedule(times=times, noise_rate=times[1:])
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        assert schedule.host_times == (1.0, 0.5, 0.25)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    with pytest.raises(ValueError, match="nonnegative"):
+        FlowMatchingSchedule(times=times, noise_rate=-times[1:])
+
+
 def test_rfproteina_velocity_trunk_cudagraph_matches_eager() -> None:
     """Graphing the velocity trunk must not change the rollout.
 

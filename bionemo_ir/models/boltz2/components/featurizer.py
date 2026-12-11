@@ -295,6 +295,7 @@ def process_token_features(
     structure: Structure,
     override_method: str | None = None,
     max_tokens: int | None = None,
+    compact: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build token-level feature tensors."""
     n = len(tokens)
@@ -324,7 +325,7 @@ def process_token_features(
 
     tok_to_idx = {t.token_idx: i for i, t in enumerate(tokens)}
     bonds = torch.zeros(num_tok, num_tok, dtype=torch.float32)
-    bonds_type = torch.zeros(num_tok, num_tok, dtype=torch.long)
+    bonds_type = torch.zeros(num_tok, num_tok, dtype=torch.uint8 if compact else torch.long)
     for tb in token_bonds:
         i1 = tok_to_idx.get(tb.token_1)
         i2 = tok_to_idx.get(tb.token_2)
@@ -335,15 +336,13 @@ def process_token_features(
             bonds_type[i2, i1] = tb.type
     bonds = bonds.unsqueeze(-1)
 
-    contact_conditioning_np = np.full((n, n), contact_conditioning_info["UNSELECTED"], dtype=np.int64)
-    contact_threshold = np.zeros((n, n), dtype=np.float32)
-    if np.all(contact_conditioning_np == contact_conditioning_info["UNSELECTED"]):
-        contact_conditioning_np = (
-            contact_conditioning_np - contact_conditioning_info["UNSELECTED"] + contact_conditioning_info["UNSPECIFIED"]
-        )
-    contact_conditioning = torch.from_numpy(contact_conditioning_np).long()
-    contact_conditioning = one_hot(contact_conditioning, num_classes=len(contact_conditioning_info))
-    contact_threshold = torch.from_numpy(contact_threshold).float()
+    if compact:
+        contact_conditioning_idx = torch.zeros((num_tok, num_tok), dtype=torch.uint8)
+        contact_conditioning_idx[:n, :n] = contact_conditioning_info["UNSPECIFIED"]
+    else:
+        contact_conditioning = torch.zeros((num_tok, num_tok, len(contact_conditioning_info)), dtype=torch.long)
+        contact_conditioning[:n, :n, contact_conditioning_info["UNSPECIFIED"]] = 1
+    contact_threshold = torch.zeros((num_tok, num_tok), dtype=torch.float32)
 
     if pad_len > 0:
         token_index = pad_dim(token_index.unsqueeze(0), 1, pad_len).squeeze(0)
@@ -361,12 +360,8 @@ def process_token_features(
         pad_mask = pad_dim(pad_mask.unsqueeze(0), 1, pad_len).squeeze(0)
         resolved_mask = pad_dim(resolved_mask.unsqueeze(0), 1, pad_len).squeeze(0)
         disto_mask = pad_dim(disto_mask.unsqueeze(0), 1, pad_len).squeeze(0)
-        contact_conditioning = pad_dim(contact_conditioning, 0, pad_len)
-        contact_conditioning = pad_dim(contact_conditioning, 1, pad_len)
-        contact_threshold = pad_dim(contact_threshold, 0, pad_len)
-        contact_threshold = pad_dim(contact_threshold, 1, pad_len)
 
-    return {
+    out = {
         "token_index": token_index,
         "residue_index": residue_index,
         "asym_id": asym_id,
@@ -380,13 +375,17 @@ def process_token_features(
         "token_pad_mask": pad_mask,
         "token_resolved_mask": resolved_mask,
         "token_disto_mask": disto_mask,
-        "contact_conditioning": contact_conditioning,
         "contact_threshold": contact_threshold,
         "method_feature": method_feature,
         "modified": modified,
         "cyclic_period": cyclic_period,
         "affinity_token_mask": affinity_mask,
     }
+    if compact:
+        out["contact_conditioning_idx"] = contact_conditioning_idx
+    else:
+        out["contact_conditioning"] = contact_conditioning
+    return out
 
 
 def process_ensemble_features() -> dict[str, torch.Tensor]:
@@ -405,6 +404,7 @@ def process_atom_features(
     atoms_per_window_queries: int = 32,
     max_atoms: int | None = None,
     max_tokens: int | None = None,
+    compact: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build atom-level feature tensors from structure and tokens."""
     n_tokens = len(tokens)
@@ -424,7 +424,6 @@ def process_atom_features(
     frame_data = []
     resolved_frame_data = []
     coord_data_list = []
-    disto_coords_list = []
     atom_idx = 0
     chain_res_ids = {}
     res_index_to_conf_id = {}
@@ -432,6 +431,14 @@ def process_atom_features(
     res_name_to_reference: dict[str, dict[str, Any]] = {}
     # Per atom name, its ``AtomNameChars.from_str`` encoding.
     atom_name_to_chars: dict[str, AtomNameChars] = {}
+    # Per (res_name, conf_id, mol_type) for standard canonical polymer tokens: pre-packed atom attribute lists.
+    std_token_atom_cache: dict[tuple[str, int, int], tuple[list, list, list, list, list, list]] = {}
+    prot_mol_type = chain_type_ids["PROTEIN"]
+    na_mol_types = (chain_type_ids["DNA"], chain_type_ids["RNA"])
+    prot_bb_offset = len(protein_backbone_atom_index)
+
+    is_contiguous_atoms = True
+    disto_idx_list: list[int] = []
 
     for token_id, token in enumerate(tokens):
         chain_idx, res_id = token.asym_id, token.res_idx
@@ -439,12 +446,13 @@ def process_atom_features(
         if key not in chain_res_ids:
             chain_res_ids[key] = len(chain_res_ids)
         new_idx = chain_res_ids[key]
-        mol = molecules.get(token.res_name)
+        res_name = token.res_name
+        mol = molecules.get(res_name)
         if mol is None:
-            raise ValueError(f"Missing molecule for residue: {token.res_name}")
-        reference = res_name_to_reference.get(token.res_name)
+            raise ValueError(f"Missing molecule for residue: {res_name}")
+        reference = res_name_to_reference.get(res_name)
         if reference is None:
-            reference = res_name_to_reference[token.res_name] = _reference_atoms(mol)
+            reference = res_name_to_reference[res_name] = _reference_atoms(mol)
         conf_ids = reference["conf_ids"]
         if (chain_idx, res_id) not in res_index_to_conf_id:
             res_index_to_conf_id[(chain_idx, res_id)] = int(_python_rng().choice(conf_ids)) if conf_ids else 0
@@ -455,95 +463,138 @@ def process_atom_features(
             positions = reference["positions"][conf_id] = mol.GetConformer(conf_id).GetPositions().tolist()
 
         start = token.atom_idx
-        end = token.atom_idx + token.atom_num
+        end = start + token.atom_num
+        if start != atom_idx:
+            is_contiguous_atoms = False
         token_atoms = structure.atoms[start:end]
+        chain = structure.chains[token.asym_id]
+        mol_type = chain.mol_type
 
         ref_space_uid.extend([new_idx] * token.atom_num)
         atom_to_token.extend([token_id] * token.atom_num)
 
-        # Upstream-aligned: bfactor/plddt from structure in the same order as
-        # atom_data (see ``process_atom_features``)
-        atom_bfactor_list.extend(structure.bfactor[start:end].tolist())
-        atom_plddt_list.extend(structure.plddt[start:end].tolist())
+        if not is_contiguous_atoms:
+            atom_bfactor_list.extend(structure.bfactor[start:end].tolist())
+            atom_plddt_list.extend(structure.plddt[start:end].tolist())
 
-        ref_index = reference["index"]
-        for a in token_atoms:
-            name_chars = atom_name_to_chars.get(a.name)
-            if name_chars is None:
-                name_chars = atom_name_to_chars[a.name] = AtomNameChars.from_str(a.name)
-            atom_name_list.append(name_chars)
-            # An atom absent from the reference molecule keeps the structure's element, charge, position and
-            # chirality.
-            ref_idx = ref_index.get(a.name)
-            if ref_idx is not None:
-                atom_element_list.append(reference["element"][ref_idx])
-                atom_charge_list.append(reference["charge"][ref_idx])
-                atom_conformer_list.append(positions[ref_idx])
-                atom_chirality_list.append(reference["chirality"][ref_idx])
+        ref_atom_names = ref_atoms.get(res_name)
+        use_std_cache = (
+            ref_atom_names is not None
+            and token.atom_num == len(ref_atom_names)
+            and all(a.name == rn for a, rn in zip(token_atoms, ref_atom_names, strict=True))
+        )
+        if use_std_cache:
+            cache_key = (res_name, conf_id, mol_type)
+            cached = std_token_atom_cache.get(cache_key)
+            if cached is None:
+                c_names, c_elems, c_charges, c_confs, c_chirs, c_bb = [], [], [], [], [], []
+                ref_index = reference["index"]
+                for a in token_atoms:
+                    nc = atom_name_to_chars.get(a.name)
+                    if nc is None:
+                        nc = atom_name_to_chars[a.name] = AtomNameChars.from_str(a.name)
+                    c_names.append(nc)
+                    ri = ref_index.get(a.name)
+                    if ri is not None:
+                        c_elems.append(reference["element"][ri])
+                        c_charges.append(reference["charge"][ri])
+                        c_confs.append(positions[ri])
+                        c_chirs.append(reference["chirality"][ri])
+                    else:
+                        c_elems.append(a.element)
+                        c_charges.append(a.charge)
+                        c_confs.append(a.conformer)
+                        c_chirs.append(a.chirality)
+                    if mol_type == prot_mol_type:
+                        c_bb.append(protein_backbone_atom_index.get(a.name, -1) + 1)
+                    elif mol_type in na_mol_types:
+                        bi = nucleic_backbone_atom_index.get(a.name, -1)
+                        c_bb.append(bi + 1 + prot_bb_offset if bi >= 0 else 0)
+                    else:
+                        c_bb.append(0)
+                cached = std_token_atom_cache[cache_key] = (c_names, c_elems, c_charges, c_confs, c_chirs, c_bb)
+            atom_name_list.extend(cached[0])
+            atom_element_list.extend(cached[1])
+            atom_charge_list.extend(cached[2])
+            atom_conformer_list.extend(cached[3])
+            atom_chirality_list.extend(cached[4])
+            backbone_feat_index.extend(cached[5])
+        else:
+            ref_index = reference["index"]
+            for a in token_atoms:
+                name_chars = atom_name_to_chars.get(a.name)
+                if name_chars is None:
+                    name_chars = atom_name_to_chars[a.name] = AtomNameChars.from_str(a.name)
+                atom_name_list.append(name_chars)
+                ref_idx = ref_index.get(a.name)
+                if ref_idx is not None:
+                    atom_element_list.append(reference["element"][ref_idx])
+                    atom_charge_list.append(reference["charge"][ref_idx])
+                    atom_conformer_list.append(positions[ref_idx])
+                    atom_chirality_list.append(reference["chirality"][ref_idx])
+                else:
+                    atom_element_list.append(a.element)
+                    atom_charge_list.append(a.charge)
+                    atom_conformer_list.append(a.conformer)
+                    atom_chirality_list.append(a.chirality)
+            if mol_type == prot_mol_type:
+                for a in token_atoms:
+                    backbone_feat_index.append(protein_backbone_atom_index.get(a.name, -1) + 1)
+            elif mol_type in na_mol_types:
+                for a in token_atoms:
+                    bi = nucleic_backbone_atom_index.get(a.name, -1)
+                    backbone_feat_index.append(bi + 1 + prot_bb_offset if bi >= 0 else 0)
             else:
-                atom_element_list.append(a.element)
-                atom_charge_list.append(a.charge)
-                atom_conformer_list.append(a.conformer)
-                atom_chirality_list.append(a.chirality)
+                backbone_feat_index.extend([0] * token.atom_num)
 
         token_to_rep_atom.append(atom_idx + token.disto_idx - start)
-        chain = structure.chains[token.asym_id]
+        disto_idx_list.append(token.disto_idx)
 
-        if chain.mol_type == chain_type_ids["PROTEIN"]:
-            for a in token_atoms:
-                bi = protein_backbone_atom_index.get(a.name, -1) + 1 if a.name in protein_backbone_atom_index else 0
-                backbone_feat_index.append(bi)
-        elif chain.mol_type in (chain_type_ids["DNA"], chain_type_ids["RNA"]):
-            for a in token_atoms:
-                bi = (
-                    nucleic_backbone_atom_index.get(a.name, -1) + 1 + len(protein_backbone_atom_index)
-                    if a.name in nucleic_backbone_atom_index
-                    else 0
-                )
-                backbone_feat_index.append(bi)
-        else:
-            backbone_feat_index.extend([0] * token.atom_num)
-
-        # OSS-aligned: coord_data and disto from structure.coords + ensemble offsets
-        token_coords = np.array(
-            [structure.coords[ea_start + start : ea_start + end] for ea_start in ensemble_atom_starts],
-            dtype=np.float32,
-        )
-        coord_data_list.append(token_coords)
-        disto_coords_list.append(
-            np.array(
-                [structure.coords[ea_start + token.disto_idx] for ea_start in ensemble_atom_starts],
+        if not is_contiguous_atoms:
+            token_coords = np.array(
+                [structure.coords[ea_start + start : ea_start + end] for ea_start in ensemble_atom_starts],
                 dtype=np.float32,
             )
-        )
-        if token.atom_num >= 3 and token.res_name in ref_atoms and ref_atoms[token.res_name][:3] == ["N", "CA", "C"]:
+            coord_data_list.append(token_coords)
+
+        if token.atom_num >= 3 and ref_atom_names is not None and ref_atom_names[:3] == ["N", "CA", "C"]:
             frame_data.append([start, start + 1, start + 2])
-        elif (
-            token.atom_num >= 3
-            and token.res_name in ref_atoms
-            and chain.mol_type in (chain_type_ids["DNA"], chain_type_ids["RNA"])
-        ):
-            # Nucleic acid frame: C1' (idx_0), C3' (idx_2), C4' (idx_1)
-            # matches OSS featurizerv2 compute_frames_polymer.
+        elif token.atom_num >= 3 and ref_atom_names is not None and mol_type in na_mol_types:
             try:
-                ref = ref_atoms[token.res_name]
-                idx_c1 = ref.index("C1'")
-                idx_c3 = ref.index("C3'")
-                idx_c4 = ref.index("C4'")
+                idx_c1 = ref_atom_names.index("C1'")
+                idx_c3 = ref_atom_names.index("C3'")
+                idx_c4 = ref_atom_names.index("C4'")
                 frame_data.append([start + idx_c1, start + idx_c3, start + idx_c4])
             except ValueError:
                 frame_data.append([token.center_idx, token.center_idx, token.center_idx])
         else:
             frame_data.append([token.center_idx, token.center_idx, token.center_idx])
-        # OSS-aligned: frame_resolved_mask from structure (featurizerv2 resolved_frame_data)
         resolved_frame_data.append(
-            _frame_resolved_mask_oss(token_atoms, chain.mol_type, token.res_name, token.atom_num, token.res_type)
+            _frame_resolved_mask_oss(token_atoms, mol_type, res_name, token.atom_num, token.res_type)
         )
         atom_idx += token.atom_num
 
     # Upstream compute_frames path:
     # frame_resolved_mask = resolved_frame_data & mask_collinear
-    coord_data = np.concatenate(coord_data_list, axis=1)
+    if is_contiguous_atoms:
+        coord_data = np.stack(
+            [structure.coords[ea_start : ea_start + atom_idx] for ea_start in ensemble_atom_starts],
+            axis=0,
+        ).astype(np.float32, copy=False)
+    else:
+        # Backfill contiguous prefix if contiguity broke mid-way.
+        if len(coord_data_list) < n_tokens:
+            coord_data_list = [
+                np.array(
+                    [
+                        structure.coords[ea_start + t.atom_idx : ea_start + t.atom_idx + t.atom_num]
+                        for ea_start in ensemble_atom_starts
+                    ],
+                    dtype=np.float32,
+                )
+                for t in tokens
+            ]
+        coord_data = np.concatenate(coord_data_list, axis=1)
     frame_data_arr = np.array(frame_data, dtype=np.int64)
 
     # OSS compute_frames_nonpolymer: for each NONPOLYMER chain, replace the
@@ -565,10 +616,13 @@ def process_atom_features(
     resolved_frame_data_np = np.array([float(x) for x in resolved_frame_data], dtype=np.float32)
     resolved_frame_data_np = resolved_frame_data_np * mask_collinear
 
-    coord_data = np.concatenate(coord_data_list, axis=1)
-    disto_coords_ensemble = np.stack(disto_coords_list, axis=0)
-    disto_coords_ensemble = torch.from_numpy(disto_coords_ensemble).float()
-    disto_coords_ensemble = disto_coords_ensemble.permute(1, 0, 2)
+    disto_idx_arr = np.asarray(disto_idx_list, dtype=np.intp)
+    disto_coords_ensemble = torch.from_numpy(
+        np.stack(
+            [structure.coords[ea_start + disto_idx_arr] for ea_start in ensemble_atom_starts],
+            axis=0,
+        ).astype(np.float32, copy=False)
+    )
 
     atom_name_arr = np.array(atom_name_list, dtype=np.int32)
     atom_element_arr = np.array(atom_element_list, dtype=np.int64)
@@ -584,8 +638,19 @@ def process_atom_features(
         dtype=torch.float32,
     )
     pad_mask = torch.ones(atom_idx, dtype=torch.float32)
-    bfactor = torch.tensor(atom_bfactor_list, dtype=torch.float32)
-    plddt = torch.tensor(atom_plddt_list, dtype=torch.float32)
+    if is_contiguous_atoms:
+        bfactor = torch.from_numpy(np.array(structure.bfactor[:atom_idx], dtype=np.float32, copy=True))
+        plddt = torch.from_numpy(np.array(structure.plddt[:atom_idx], dtype=np.float32, copy=True))
+    else:
+        if len(atom_bfactor_list) < atom_idx:
+            atom_bfactor_list = [
+                v for t in tokens for v in structure.bfactor[t.atom_idx : t.atom_idx + t.atom_num].tolist()
+            ]
+            atom_plddt_list = [
+                v for t in tokens for v in structure.plddt[t.atom_idx : t.atom_idx + t.atom_num].tolist()
+            ]
+        bfactor = torch.tensor(atom_bfactor_list, dtype=torch.float32)
+        plddt = torch.tensor(atom_plddt_list, dtype=torch.float32)
 
     ref_pos = torch.from_numpy(atom_conformer_arr).float()
     ref_atom_name_chars = torch.from_numpy(atom_name_arr).long()
@@ -613,28 +678,41 @@ def process_atom_features(
         pad_len_atom = max_atoms - atom_idx
     n_padded_atoms = atom_idx + max(pad_len_atom, 0)
 
-    backbone_feat_index_t = one_hot(
-        backbone_feat_index_t,
-        num_classes=1 + len(protein_backbone_atom_index) + len(nucleic_backbone_atom_index),
-    )
-    ref_atom_name_chars = one_hot(ref_atom_name_chars, num_classes=64)
-    ref_element = one_hot(ref_element, num_classes=num_elements)
-    # The atom-token maps are N_atom x N_token: built at their padded size, as padding would copy them.
-    # atom_to_token is [n_padded_atoms, n_tokens] and token_to_rep_atom [n_tokens, n_padded_atoms]; their padded
-    # atom rows and columns are zero, as pad_dim would leave them.
-    atom_to_token_t = torch.zeros(n_padded_atoms, n_tokens, dtype=torch.long)
-    atom_to_token_t[torch.arange(atom_idx), torch.tensor(atom_to_token, dtype=torch.long)] = 1
-    token_to_rep_atom_t = one_hot(torch.tensor(token_to_rep_atom, dtype=torch.long), num_classes=n_padded_atoms)
+    if compact:
+        backbone_feat_idx_t = backbone_feat_index_t.to(torch.uint8)
+        ref_atom_name_chars_idx_t = ref_atom_name_chars.to(torch.uint8)
+        ref_element_idx_t = ref_element.to(torch.uint8)
+        atom_to_token_idx_t = torch.zeros(n_padded_atoms, dtype=torch.int32)
+        atom_to_token_idx_t[:atom_idx] = torch.tensor(atom_to_token, dtype=torch.int32)
+        token_to_rep_atom_idx_t = torch.tensor(token_to_rep_atom, dtype=torch.int32)
+    else:
+        backbone_feat_index_t = one_hot(
+            backbone_feat_index_t,
+            num_classes=1 + len(protein_backbone_atom_index) + len(nucleic_backbone_atom_index),
+        )
+        ref_atom_name_chars = one_hot(ref_atom_name_chars, num_classes=64)
+        ref_element = one_hot(ref_element, num_classes=num_elements)
+        # The atom-token maps are N_atom x N_token: built at their padded size, as padding would copy them.
+        # atom_to_token is [n_padded_atoms, n_tokens] and token_to_rep_atom [n_tokens, n_padded_atoms]; their padded
+        # atom rows and columns are zero, as pad_dim would leave them.
+        atom_to_token_t = torch.zeros(n_padded_atoms, n_tokens, dtype=torch.long)
+        atom_to_token_t[torch.arange(atom_idx), torch.tensor(atom_to_token, dtype=torch.long)] = 1
+        token_to_rep_atom_t = one_hot(torch.tensor(token_to_rep_atom, dtype=torch.long), num_classes=n_padded_atoms)
 
     if pad_len_atom > 0:
         pad_mask = pad_dim(pad_mask, 0, pad_len_atom)
         ref_pos = pad_dim(ref_pos, 0, pad_len_atom)
         resolved_mask = pad_dim(resolved_mask, 0, pad_len_atom)
-        ref_atom_name_chars = pad_dim(ref_atom_name_chars, 0, pad_len_atom)
-        ref_element = pad_dim(ref_element, 0, pad_len_atom)
+        if compact:
+            ref_atom_name_chars_idx_t = pad_dim(ref_atom_name_chars_idx_t, 0, pad_len_atom)
+            ref_element_idx_t = pad_dim(ref_element_idx_t, 0, pad_len_atom)
+            backbone_feat_idx_t = pad_dim(backbone_feat_idx_t, 0, pad_len_atom)
+        else:
+            ref_atom_name_chars = pad_dim(ref_atom_name_chars, 0, pad_len_atom)
+            ref_element = pad_dim(ref_element, 0, pad_len_atom)
+            backbone_feat_index_t = pad_dim(backbone_feat_index_t, 0, pad_len_atom)
         ref_charge = pad_dim(ref_charge, 0, pad_len_atom)
         ref_chirality = pad_dim(ref_chirality, 0, pad_len_atom)
-        backbone_feat_index_t = pad_dim(backbone_feat_index_t, 0, pad_len_atom)
         ref_space_uid_t = pad_dim(ref_space_uid_t, 0, pad_len_atom)
         coords = pad_dim(coords, 1, pad_len_atom)
         bfactor = pad_dim(bfactor, 0, pad_len_atom)
@@ -648,26 +726,36 @@ def process_atom_features(
         disto_coords_ensemble = pad_dim(disto_coords_ensemble, 1, pl)
         frames_idx = pad_dim(frames_idx, 1, pl)
         frame_resolved_mask = pad_dim(frame_resolved_mask, 1, pl)
+        if compact:
+            token_to_rep_atom_idx_t = pad_dim(token_to_rep_atom_idx_t, 0, pl)
 
-    return {
+    out = {
         "ref_pos": ref_pos,
         "atom_resolved_mask": resolved_mask,
-        "ref_atom_name_chars": ref_atom_name_chars,
-        "ref_element": ref_element,
         "ref_charge": ref_charge,
         "ref_chirality": ref_chirality,
-        "atom_backbone_feat": backbone_feat_index_t,
         "ref_space_uid": ref_space_uid_t,
         "coords": coords,
         "atom_pad_mask": pad_mask,
-        "atom_to_token": atom_to_token_t,
-        "token_to_rep_atom": token_to_rep_atom_t,
         "disto_coords_ensemble": disto_coords_ensemble,
         "bfactor": bfactor,
         "plddt": plddt,
         "frames_idx": frames_idx,
         "frame_resolved_mask": frame_resolved_mask,
     }
+    if compact:
+        out["ref_atom_name_chars_idx"] = ref_atom_name_chars_idx_t
+        out["ref_element_idx"] = ref_element_idx_t
+        out["atom_backbone_feat_idx"] = backbone_feat_idx_t
+        out["atom_to_token_idx"] = atom_to_token_idx_t
+        out["token_to_rep_atom_idx"] = token_to_rep_atom_idx_t
+    else:
+        out["ref_atom_name_chars"] = ref_atom_name_chars
+        out["ref_element"] = ref_element
+        out["atom_backbone_feat"] = backbone_feat_index_t
+        out["atom_to_token"] = atom_to_token_t
+        out["token_to_rep_atom"] = token_to_rep_atom_t
+    return out
 
 
 def _msa_from_parsed(
@@ -816,6 +904,7 @@ def process_msa_features(
     max_paired: int = 8192,
     max_tokens: int | None = None,
     pad_to_max_seqs: bool = False,
+    compact: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Build MSA feature tensors with optional taxonomy-paired rows."""
     from bionemo_ir.models.boltz2.const import prot_letter_to_token
@@ -1051,13 +1140,13 @@ def process_msa_features(
         profile = pad_dim(profile, 0, pl)
         deletion_mean = pad_dim(deletion_mean, 0, pl)
     return {
-        "msa": msa,
-        "msa_paired": paired,
+        "msa": msa.to(torch.uint8) if compact else msa,
+        "msa_paired": paired.bool() if compact else paired,
         "deletion_value": deletion_val,
         "has_deletion": has_deletion,
         "deletion_mean": deletion_mean,
         "profile": profile,
-        "msa_mask": msa_mask,
+        "msa_mask": msa_mask.bool() if compact else msa_mask,
     }
 
 

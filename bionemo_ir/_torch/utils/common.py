@@ -14,10 +14,42 @@
 # limitations under the License.
 
 import contextlib
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator
 
 import torch
 from torch import nn
+
+_deferred_folds = threading.local()
+
+
+@contextlib.contextmanager
+def defer_weight_folds() -> Iterator[None]:
+    """Fold each layer once from its final weights at the outermost constructor's exit.
+
+    Forward paths can still prepare weights on demand. A failed constructor
+    discards pending folds and leaves surviving layers ready for this fallback.
+    """
+    if getattr(_deferred_folds, "pending", None) is not None:
+        yield
+        return
+    pending: dict[int, Callable[[], None]] = {}
+    _deferred_folds.pending = pending
+    try:
+        yield
+    finally:
+        del _deferred_folds.pending
+    for fold in pending.values():
+        fold()
+
+
+def defer_weight_fold(layer: object, fold: Callable[[], None]) -> bool:
+    """Queue a layer's preparation if the calling thread is constructing a model."""
+    pending = getattr(_deferred_folds, "pending", None)
+    if pending is None:
+        return False
+    pending[id(layer)] = fold
+    return True
 
 
 def make_graph_safe_generator(device: torch.device) -> torch.Generator:

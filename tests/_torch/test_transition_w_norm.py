@@ -35,7 +35,7 @@ from bionemo_ir._torch.layers import transition
 from bionemo_ir._torch.layers.normalization import FusedLayerNorm, replace_with_fused_layernorm
 from bionemo_ir._torch.layers.transition import MSATransition, PairTransition, Transition
 from bionemo_ir._torch.utils import ChunkPolicy
-from bionemo_ir._torch.utils.common import recursive_calling_load_weights
+from bionemo_ir._torch.utils.common import defer_weight_folds, recursive_calling_load_weights
 from tests._torch import cutedsl_test_modes, require_cubin_family, run_cutedsl_test_mode, skip_if_not_sm90
 
 _SOURCE = "bionemo_ir._torch.custom_ops.transition_mlp_w_norm._source"
@@ -333,6 +333,42 @@ def test_folds_when_built_and_again_after_each_load(reference_op, site) -> None:
     layer.post_load_weights()
     _changed(layer, z, mask)
     assert layer._w_norm_op.calls == 3
+
+
+@pytest.mark.parametrize("site", _SMALL, ids=str)
+def test_model_construction_folds_final_transition_weights_once(reference_op, monkeypatch, site) -> None:
+    reference = _loaded(site, 7)
+    calls = []
+    pack = transition.pack_weights
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return pack(*args, **kwargs)
+
+    monkeypatch.setattr(transition, "pack_weights", counted)
+    with defer_weight_folds():
+        layer = _layer(site).cuda()
+        with defer_weight_folds():
+            layer.load_state_dict(reference.state_dict())
+            layer.post_load_weights()
+        assert layer._w_norm_pack is None and not calls
+    assert len(calls) == 1
+    z, mask = _inputs(site, "rows")
+    with torch.inference_mode():
+        assert torch.equal(reference(z, mask), layer(z, mask))
+
+
+def test_failed_transition_construction_can_fold_on_first_use(reference_op) -> None:
+    site = _SMALL[0]
+    reference = _loaded(site, 11)
+    with pytest.raises(ValueError, match="aborted"), defer_weight_folds():
+        layer = _layer(site).cuda()
+        layer.load_state_dict(reference.state_dict())
+        raise ValueError("aborted")
+    assert layer._w_norm_pack is None
+    z, mask = _inputs(site, "rows")
+    with torch.inference_mode():
+        assert torch.equal(reference(z, mask), layer(z, mask))
 
 
 @pytest.mark.parametrize("site", _SMALL, ids=str)

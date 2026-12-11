@@ -77,6 +77,10 @@ from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
     resolve_stage_config,
 )
 from bionemo_ir.experimental.workflows.tasks.folding.stages.engine_stage import FoldingEngineWrapper
+from bionemo_ir.experimental.workflows.tasks.folding.stages.fused_prep_stage import (
+    FusedPrepStage,
+    fuse_ray_prep_enabled,
+)
 from bionemo_ir.experimental.workflows.tasks.folding.stages.writer_stage import (
     normalize_writer_formats,
     program_metrics_json,
@@ -498,16 +502,37 @@ class FoldingAdapter(ProcessorAdapter):
         return None
 
     def prep_stages(self, engine: Any, stages: Any, execution: Any) -> Sequence[StatefulStage]:
-        """Build the folding prep stages: parser, tokenizer and feature generator."""
+        """Build the folding prep stages: parser, tokenizer and feature generator.
+
+        Under Ray execution, fuses the three CPU prep stages into a single
+        :class:`FusedPrepStage` actor pool when they share identical Ray
+        resource/runtime settings and use row-based execution, eliminating two
+        intermediate Plasma pickle round-trips per request.
+        """
         stages_cfg = stages if isinstance(stages, FoldingStagesSpec) else FoldingStagesSpec()
         runtime_args = engine.resolve_runtime_args()
         metadata = engine.resolve_metadata()
         defaults = _cpu_defaults(engine, execution)
-        return [
+        prep = [
             _build_parser_stage(stages_cfg, execution, defaults),
             _build_tokenizer_stage(engine, stages_cfg, execution, defaults, metadata),
             _build_feature_generator_stage(engine, stages_cfg, execution, defaults, metadata, runtime_args),
         ]
+        if (
+            execution.backend == "ray"
+            and fuse_ray_prep_enabled()
+            and all(stage.compute_by_rows for stage in prep)
+            and all(stage.map_batches_kwargs == prep[0].map_batches_kwargs for stage in prep[1:])
+        ):
+            return [
+                FusedPrepStage(
+                    fn_constructor_kwargs={"stages": prep},
+                    map_batches_kwargs=dict(prep[0].map_batches_kwargs),
+                    compute_by_rows=False,
+                    drop_keys=None,
+                )
+            ]
+        return prep
 
     def engine_binding(self, engine: Any, stages: Any, execution: Any) -> EngineBinding:
         """Return engine constructor args and device placement for the folding model slot."""
@@ -527,10 +552,13 @@ class FoldingAdapter(ProcessorAdapter):
             runtime_env=execution.runtime_env,
             executor_backend=execution.backend,
         )
+        engine_kwargs = engine.folding_engine_kwargs()
+        if execution.backend == "pipelined" and execution.pin_memory:
+            engine_kwargs["non_blocking_h2d"] = True
         return EngineBinding(
             engine_args={
                 "model": engine.model_source,
-                "engine_kwargs": engine.folding_engine_kwargs(),
+                "engine_kwargs": engine_kwargs,
                 "runtime_args": runtime_args or None,
             },
             map_batches_kwargs=map_batches_kwargs,

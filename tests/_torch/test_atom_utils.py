@@ -317,3 +317,19 @@ def test_protenix_prepared_reduction(device: str, dtype: torch.dtype) -> None:
         features.mul_(2)
         graph.replay()
         torch.testing.assert_close(captured, expected * 2)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_reduction_ignores_dummy_owners_and_empty_tokens(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    from bionemo_ir._torch.modules.protenix.atom_attention import _aggregate_atom_to_token
+
+    owners = torch.tensor([[0, 0, 2, -1, 100]], device=device)
+    physical = torch.tensor([[True, True, True, False, False]], device=device)
+    x = torch.tensor([[[2.0], [6.0], [7.0], [70.0], [100.0]]], device=device)
+    metadata = prepare_indexed_reduction(owners, 4, physical)
+    assert metadata is not None
+    for slots in (None, metadata):
+        got = _aggregate_atom_to_token(x, owners, 4, slots, physical)
+        torch.testing.assert_close(got.flatten(), x.new_tensor([4.0, 0.0, 7.0, 0.0]), atol=0, rtol=0)

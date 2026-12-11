@@ -424,6 +424,13 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         for _train_only_key in ("disto_target", "token_to_center_atom", "r_set_to_rep_atom"):
             feed_dict.pop(_train_only_key, None)
 
+        if "atom_to_token_idx" in feed_dict or (
+            isinstance(feed_dict.get("msa"), torch.Tensor) and feed_dict["msa"].dtype != torch.int64
+        ):
+            from bionemo_ir.models.boltz2.components.gpu_features import expand_boltz2_compact_features
+
+            feed_dict = expand_boltz2_compact_features(feed_dict)
+
         if steering_args is None:
             steering_args = self.steering_args
         # A forced frame reuse period rejects steering or an unevaluated step count before the trunk runs.
@@ -434,7 +441,7 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         # until the host catches up.
         has_templates = feed_dict.get("has_templates", True)
         if isinstance(has_templates, torch.Tensor):
-            has_templates = bool(has_templates.reshape(-1)[0].item())
+            has_templates = bool(has_templates.any().item())
         has_cyclic_period = feed_dict.get("has_cyclic_period")
         if has_cyclic_period is None:
             cyclic_period = feed_dict.get("cyclic_period")

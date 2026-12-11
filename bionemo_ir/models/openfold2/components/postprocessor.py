@@ -89,10 +89,15 @@ class PostProcessor(PostProcessorBase):
 
     def __call__(self, batch: dict[str, Any], output: dict[str, Any]) -> FoldingOutput:
         np_batch = {}
-        # Get only the last element of the tensor, we don't need all the recycling steps
+        # Get only the last element of the tensor, we don't need all the recycling steps.
+        # In compact lazy-recycle mode, residue_index / aatype / asym_id are already 1-D [N_res].
         for k in ["residue_index", "aatype", "asym_id", "final_atom_positions", "final_atom_mask"]:
             if k in batch:
-                np_batch[k] = batch[k][..., -1].cpu().numpy()
+                val = batch[k]
+                if k in ("residue_index", "aatype", "asym_id") and val.ndim == 1:
+                    np_batch[k] = val.cpu().numpy()
+                else:
+                    np_batch[k] = val[..., -1].cpu().numpy()
         plddt = output["plddt"].cpu().numpy()
         plddt_b_factors = np.repeat(plddt[..., None], rc.atom_type_num, axis=-1)
 

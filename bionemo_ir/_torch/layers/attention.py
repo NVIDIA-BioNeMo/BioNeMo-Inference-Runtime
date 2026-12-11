@@ -15,6 +15,8 @@
 
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
+from functools import lru_cache
 
 import torch
 import torch.nn as nn
@@ -36,6 +38,12 @@ from ..attention_backend.utils import (
     create_window_attention,
     triangle_bias_pad_multiple,
 )
+
+
+@lru_cache(maxsize=16)
+def attention_projection_stream(main: torch.cuda.Stream) -> torch.cuda.Stream:
+    """Reuse a projection stream across graphs captured on the same main stream."""
+    return torch.cuda.Stream(device=main.device)
 
 
 def _make_norm(norm_type: str, dim: int, eps: float = 1e-5, dtype: torch.dtype = None, bias: bool = True) -> nn.Module:
@@ -967,6 +975,7 @@ class AttentionPairBias(nn.Module):
         residual: torch.Tensor | None = None,
         output_gate_logits: torch.Tensor | None = None,
         adaln_conditioning: tuple[torch.Tensor, ...] | None = None,
+        projection_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """Single and TP Distributed version for AttentionPairBias.
 
@@ -1013,6 +1022,7 @@ class AttentionPairBias(nn.Module):
                 the output projection, the output gate and this add.
             output_gate_logits: ``output_projection(single_embedding)``, when the
                 caller already projected it; it then replaces that projection.
+            projection_stream: Optional stream ready to read the single inputs. Join after Q/K/V projection.
             adaln_conditioning: For separate local AdaLNs, the projected query and
                 key conditions ``(q_scale, q_shift, k_scale, k_shift)`` from
                 ``single_embedding``; they replace its two AdaLN projections.
@@ -1034,10 +1044,17 @@ class AttentionPairBias(nn.Module):
             and mask_bias is None
             and mask_bias_local is None
         )
-        s, kv_in, mask, mask_bias = self._prep_inputs(
-            s, mask, single_embedding, attn_metadata, mask_bias, mask_bias_local, adaln_conditioning, windowed
-        )
-        q, k, v, g = self._prep_qkvg(s, kv_in, local_keys=local)
+        with torch.cuda.stream(projection_stream) if projection_stream is not None else nullcontext():
+            s, kv_in, mask, mask_bias = self._prep_inputs(
+                s, mask, single_embedding, attn_metadata, mask_bias, mask_bias_local, adaln_conditioning, windowed
+            )
+            q, k, v, g = self._prep_qkvg(s, kv_in, local_keys=local)
+        if projection_stream is not None:
+            current = torch.cuda.current_stream(s.device)
+            current.wait_stream(projection_stream)
+            for value in (q, k, v, g, mask, mask_bias):
+                if value is not None:
+                    value.record_stream(current)
         biases = self._prep_mask_bias(s, z, mask, mask_bias)
         if windowed:
             mha_o = self._windowed_attention(q, k, v, biases[0])

@@ -176,6 +176,7 @@ _EXPORTS = {
     "WorkflowScorerSpec": ".config",
     "Workflow": ".workflow",
     "WorkflowScorer": ".workflow",
+    "CampaignSummary": ".workflow",
     "build_workflow": ".workflow",
     "BYTES_CODEC": ".collectors.contracts",
     "JSON_CODEC": ".collectors.contracts",
@@ -215,6 +216,9 @@ _EXPORTS = {
     "template_chain_id": ".collectors.templates",
     "template_source_kinds": ".collectors.templates",
     "register_template_source": ".collectors.templates",
+    "BatchExecutionMetrics": ".batching",
+    "CampaignCheckpointStore": ".batching",
+    "OfflineBatchConfig": ".batching",
 }
 
 __all__ = sorted(_EXPORTS)

@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .coordinator import GraphCacheCoordinator, GraphCacheSnapshot
 from .cuda_graph.runtime import eager_graphs
 from .region import GraphRegion
 from .rewrite import rewrite_modules
 
-__all__ = ["GraphRegion", "eager_graphs", "rewrite_modules"]
+__all__ = ["GraphCacheCoordinator", "GraphCacheSnapshot", "GraphRegion", "eager_graphs", "rewrite_modules"]

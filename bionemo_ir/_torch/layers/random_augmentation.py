@@ -162,9 +162,12 @@ def random_quaternions(
     if isinstance(device, str):
         device = torch.device(device)
     o = torch.randn((n, 4), dtype=dtype, device=device, generator=generator)
-    s = (o * o).sum(1)
-    o = o / _copysign(torch.sqrt(s), o[:, 0])[:, None]
-    return o
+    return _normalize_random_quaternions(o)
+
+
+def _normalize_random_quaternions(o: torch.Tensor) -> torch.Tensor:
+    norm = torch.sqrt((o * o).sum(1))
+    return o / _copysign(norm, o[:, 0])[:, None]
 
 
 def random_rotations(
@@ -200,8 +203,10 @@ def random_rotations(
         quaternions = quaternions / quaternions.norm(dim=-1, keepdim=True)
         r, i, j, k = torch.unbind(quaternions, -1)
         return _quaternion_components_to_matrix(r, i, j, k, 2.0)
-    quaternions = random_quaternions(n, dtype=dtype, device=device, generator=generator)
-    return quaternion_to_matrix(quaternions)
+    quaternions = torch.randn((n, 4), dtype=dtype, device=device, generator=generator)
+    if quaternions.is_cuda and quaternions.dtype == torch.float32:
+        return quaternion_matrix(quaternions, normalize=True)
+    return quaternion_to_matrix(_normalize_random_quaternions(quaternions))
 
 
 def broadcast_atom_mask(positions: torch.Tensor, atom_mask: torch.Tensor) -> torch.Tensor:

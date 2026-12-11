@@ -191,6 +191,7 @@ class TemplatePairBlock(nn.Module):
         for i in range(len(single_templates)):
             single = single_templates[i].to(self.dtype)
             single_mask = single_templates_masks[i].to(self.dtype)
+            single_leading = single.shape[:-3]
 
             if self.tri_mul_first:
                 # Check if single tensor contain multiple samples
@@ -208,6 +209,8 @@ class TemplatePairBlock(nn.Module):
                 single = self.trimul_update(single, single_mask, trimul_metadata)
 
             single = self.pair_transition(single, single_mask, residual=True)
+            if single.shape[:-3] != single_leading:
+                single = single.reshape(*single_leading, *single.shape[-3:])
 
             single_templates[i] = single
 

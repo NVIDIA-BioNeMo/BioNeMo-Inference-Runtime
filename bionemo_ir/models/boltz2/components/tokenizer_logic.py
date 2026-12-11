@@ -24,7 +24,7 @@ bonds via the ``atom_to_token`` mapping.
 
 from __future__ import annotations
 
-import numpy as np
+import math
 
 from bionemo_ir.models.boltz2.const import Structure, Token, TokenBond, chain_type_ids, unk_token_ids
 
@@ -35,24 +35,28 @@ def compute_frame(
     c: tuple[float, float, float],
 ) -> tuple[tuple[tuple[float, float, float], ...], tuple[float, float, float]]:
     """Compute backbone frame from N, CA, C. Returns (3x3 rotation as 3 tuples, translation)."""
-    n_arr = np.array(n, dtype=np.float64)
-    ca_arr = np.array(ca, dtype=np.float64)
-    c_arr = np.array(c, dtype=np.float64)
-    v1 = c_arr - ca_arr
-    v2 = n_arr - ca_arr
-    e1 = v1 / (np.linalg.norm(v1) + 1e-10)
-    u2 = v2 - e1 * np.dot(e1, v2)
-    e2 = u2 / (np.linalg.norm(u2) + 1e-10)
-    e3 = np.cross(e1, e2)
-    rot = np.column_stack([e1, e2, e3])
-    t = ca_arr
+    ax, ay, az = float(ca[0]), float(ca[1]), float(ca[2])
+    v1x, v1y, v1z = float(c[0]) - ax, float(c[1]) - ay, float(c[2]) - az
+    v2x, v2y, v2z = float(n[0]) - ax, float(n[1]) - ay, float(n[2]) - az
+
+    inv_n1 = 1.0 / (math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z) + 1e-10)
+    e1x, e1y, e1z = v1x * inv_n1, v1y * inv_n1, v1z * inv_n1
+
+    dot = e1x * v2x + e1y * v2y + e1z * v2z
+    u2x, u2y, u2z = v2x - e1x * dot, v2y - e1y * dot, v2z - e1z * dot
+    inv_n2 = 1.0 / (math.sqrt(u2x * u2x + u2y * u2y + u2z * u2z) + 1e-10)
+    e2x, e2y, e2z = u2x * inv_n2, u2y * inv_n2, u2z * inv_n2
+
+    e3x = e1y * e2z - e1z * e2y
+    e3y = e1z * e2x - e1x * e2z
+    e3z = e1x * e2y - e1y * e2x
+
     rot_tuples = (
-        (float(rot[0, 0]), float(rot[0, 1]), float(rot[0, 2])),
-        (float(rot[1, 0]), float(rot[1, 1]), float(rot[1, 2])),
-        (float(rot[2, 0]), float(rot[2, 1]), float(rot[2, 2])),
+        (e1x, e2x, e3x),
+        (e1y, e2y, e3y),
+        (e1z, e2z, e3z),
     )
-    t_tup = (float(t[0]), float(t[1]), float(t[2]))
-    return rot_tuples, t_tup
+    return rot_tuples, (ax, ay, az)
 
 
 _IDENTITY_ROT: tuple[tuple[float, float, float], ...] = (

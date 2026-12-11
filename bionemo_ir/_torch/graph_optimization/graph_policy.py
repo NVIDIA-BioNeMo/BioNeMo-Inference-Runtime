@@ -118,7 +118,7 @@ def exact_graph_config(
         num_calls_for_memory_allocator=1 if repeated else 3,
         capture_on_first_call=True,
         verify_capture=repeated and _VERIFY_REPEATED_CAPTURES,
-        num_graphs_max_for_this_module=4 if repeated else 1,
+        num_graphs_max_for_this_module=2 if repeated else 1,
         graph_cache_budget_bytes=(4 << 30) if repeated else None,
     )
 

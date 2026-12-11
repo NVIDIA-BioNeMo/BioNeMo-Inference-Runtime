@@ -317,6 +317,163 @@ only one short request per GPU and includes pipeline and model setup in the
 worklist time. The stable result is that `completed_structures` matches the
 request count and every reported output path contains a non-empty CIF file.
 
+## Optimize Ray Workflows
+
+Beyond single-request scaling, BioIR combines fused CPU preparation,
+compact GPU wire transport, VRAM-budgeted `B > 1` batching, and bounded
+CUDA-graph pools to maximize throughput on Ray.
+
+### Automatic Ray Pipeline Optimizations
+
+When `ExecutionSpec(backend="ray")` builds a folding workflow, BioIR activates
+four runtime optimizations automatically:
+
+- **Fused CPU preparation (`FusedPrepStage`)**: combines `ParserStage`,
+  `TokenizerStage`, and `FeatureGeneratorStage` into a single Ray actor pool
+  whenever all three stages share resource settings. Fusion eliminates two
+  Plasma serialization round-trips per request and keeps parsed alignments in
+  process. Set `BIOIR_FUSE_RAY_PREP=0` to run the three stages separately.
+- **Vectorized A3M parsing**: parses ASCII alignments directly with NumPy and
+  falls back to Biopython only for non-ASCII or non-standard headers.
+- **Compact GPU wire transport**: replaces large dense CPU tensors with compact
+  index and boolean representations expanded on device. Boltz-2 transfers
+  compact index arrays and boolean `msa_paired` / `msa_mask` tensors
+  (`BIOIR_BOLTZ2_GPU_COMPACT=0` disables this). OpenFold2 transports raw MSA
+  arrays and builds each recycle lazily on device (`BIOIR_OF2_GPU_RECYCLE=0`
+  disables this). OpenFold3 builds template features directly on the GPU.
+- **Shared CUDA-graph pools**: when offline batching is enabled,
+  `GraphCacheCoordinator` shares one `SharedGraphPool` across model regions and
+  bounds each repeated region to two cached graphs, preventing unbounded VRAM
+  growth across heterogeneous sequence lengths.
+
+### Enable Offline Batching on Ray
+
+Attach `OfflineBatchConfig` to `ExecutionSpec.batching` (or pass
+`batching=True` for defaults) to pack compatible requests into `B > 1` GPU
+forwards within a VRAM ceiling. Under Ray, `build_workflow` applies
+`window_size` only to `ProgramStage`; `FusedPrepStage` and `WriterStage` keep
+`ExecutionSpec.batch_size` so CPU preparation and structure writing stay
+parallel across every CPU actor.
+
+```python
+from pathlib import Path
+
+from bionemo_ir.experimental.workflows import (
+    ExecutionSpec,
+    OfflineBatchConfig,
+    WorkflowConfig,
+    build_workflow,
+)
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
+    EngineStageConfig,
+    WriterStageConfig,
+)
+
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(
+        model_source="boltz-2",
+        runtime_args={"recycling_steps": 3, "num_sampling_steps": 200, "diffusion_samples": 1},
+    ),
+    stages=FoldingStagesSpec(
+        engine=EngineStageConfig(compute=1),
+        writer=WriterStageConfig(output_path=str(Path.cwd() / "output/cifs"), format="cif"),
+    ),
+    execution=ExecutionSpec(
+        backend="ray",
+        concurrency=(8, 8),
+        batch_size=1,
+        max_concurrent_batches=1,
+        should_continue_on_error=True,
+        batching=OfflineBatchConfig(
+            max_batch_size=8,
+            window_size=64,
+            vram_budget_fraction=0.85,
+            reserve_vram_gb=2.0,
+            max_padding_overhead=0.25,
+            sort_by_length=True,
+            dynamic_chunking=True,
+            oom_recovery=True,
+        ),
+    ),
+)
+```
+
+Key configuration settings:
+
+- `concurrency=(N, N)`: pin the CPU actor pool size for `FusedPrepStage` and
+  `WriterStage` so Ray starts all preparation workers immediately instead of
+  scaling up from one actor.
+- `batch_size=1`: keep CPU prep and writer tasks fine-grained so one slow
+  target cannot block shorter targets on the same CPU actor.
+- `window_size`: number of featurized rows `ProgramStage` inspects together
+  when forming batches. Choose a window large enough to expose same-bucket
+  neighbors (typically `32`–`64`).
+- `max_batch_size` and `max_padding_overhead`: bound the batch size and the
+  maximum quadratic $N^2$ token padding waste tolerated when packing unequal
+  lengths.
+- `sort_by_length=True`: sorts requests by estimated sequence length before
+  featurization so adjacent batches share bucket shapes and reuse CUDA graphs.
+- `vram_budget_fraction` / `vram_budget_gb` and `reserve_vram_gb`: control VRAM
+  admission. When a large complex approaches the ceiling, `dynamic_chunking`
+  applies pair-row chunking and `oom_recovery` retries through eager fallback,
+  batch splitting, and chunk step-down without altering scientific settings.
+- `msa_buckets`: snaps Boltz-2 MSA depths to coarse anchors
+  (`(128, 512, 1024, 2048)` by default) to reduce CUDA-graph recaptures.
+
+### Per-Model Batching Guidance
+
+Each registered folding adapter defines its own compatibility rules and
+beneficial `B > 1` token caps through the `BatchAdapter` contract. All four
+adapters separate shallow MSAs ($\le 512$ rows) from deep MSAs ($> 512$ rows)
+so short or single-sequence inputs are never padded up to deep MSA depths
+inside a batch.
+
+- **Boltz-2**: batches up to `B = 8` for `num_tokens <= 512` and runs `B = 1`
+  above `512` tokens to avoid cubic triangle-multiplication padding overhead.
+- **Protenix-v2**: batches up to `B = 8` for `num_tokens <= 256` (and up to
+  `B = 4` for `num_tokens <= 450` when `diffusion_samples <= 2`), sharing
+  diffusion conditioning across the batch while running `B = 1` for larger
+  multi-sample complexes.
+- **OpenFold3**: batches up to `B = 8` for `num_tokens <= 256` and up to
+  `B = 4` (`diffusion_samples <= 2`) or `B = 2` (`diffusion_samples > 2`) for
+  `num_tokens <= 512`, keeping exact per-batch atom counts.
+- **RFProteína (design)**: packs compatible design requests up to `B = 16` for
+  `num_tokens <= 384` (aligning heterogeneous lengths to multiples of 16 while
+  keeping exact lengths for equal-length replicates) and overlaps sub-batch CPU
+  preparation, batched GPU rollouts, and deferred CPU structure restoration
+  across Ray writer actors. Setting `window_size=16` and `max_batch_size=16` on
+  a 32-design worklist overlaps sub-batch preparation and CIF writing with GPU
+  sampling; `BeamSearch` with `rng_mode="keyed"` batches all checkpoint branches
+  into one GPU rollout.
+- **OpenFold2**: compacts zero extra-MSA rows, skips empty multimer MSA
+  branches, caches pass-0 monomer templates across recycles, and batches up to
+  `B = 8` for `num_tokens <= 256` and `B = 4` (`<= 512` MSA rows) or `B = 2`
+  for `num_tokens <= 384`.
+
+### Large Campaigns and Checkpointing
+
+For large offline worklists, call `workflow.run_campaign(...)` instead of
+`workflow.run(...)`. It processes requests in bounded-RAM chunks, records
+completed and failed IDs in a JSONL journal when `checkpoint_dir` is set, and
+resumes without re-running completed inputs.
+
+```python
+with build_workflow(config) as workflow:
+    summary = workflow.run_campaign(
+        requests,
+        checkpoint_dir="output/checkpoint",
+        resume=True,
+        chunk_size=64,
+    )
+print(summary.completed, summary.structures_per_hour, summary.failed)
+```
+
+For single-GPU local runs without Ray, use
+`ExecutionSpec(backend="pipelined", prefetch_workers=4, pin_memory=True, batching=...)`
+to overlap multi-process CPU preparation and pinned host-to-device transfers
+with the same `OfflineBatchConfig` engine.
+
 ## Next Steps
 
 - Configure stage resources and larger worklists in

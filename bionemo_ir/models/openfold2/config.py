@@ -35,6 +35,20 @@ def _trunk_graph_config() -> CUDAGraphOptimizationConfig:
     )
 
 
+def _structure_graph_config() -> CUDAGraphOptimizationConfig:
+    return exact_graph_config(
+        named_dims=(
+            NamedDimTies(
+                name="num_tokens",
+                input_dims=(("s", (-2,)), ("z", (-2, -3)), ("aatype", (-1,)), ("mask", (-1,))),
+                output_dims=((0, (-2,)), (1, (-4,)), (2, (-3,)), (3, (-3,)), (4, (-3,)), (5, (-2,))),
+            ),
+        ),
+        max_tokens=1024,
+        repeated=True,
+    )
+
+
 class _Default:
     c_z: int = 128
     c_s: int = 384
@@ -250,6 +264,7 @@ class StructureModuleConfig(BaseConfig):
     epsilon: float = 1e-05
     inf: float = 100000.0
     is_multimer: bool = _Default.is_multimer
+    graph_optimization_config: CUDAGraphOptimizationConfig | None = Field(default_factory=_structure_graph_config)
 
 
 class PerResidueLddtConfig(BaseConfig):

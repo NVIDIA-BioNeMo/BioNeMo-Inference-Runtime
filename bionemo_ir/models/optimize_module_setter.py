@@ -24,15 +24,15 @@ from bionemo_ir.configs import AcceleratedConfig, BackendType
 
 @contextmanager
 def model_construction_scope() -> Iterator[None]:
-    """Scope a model constructor: compile cold Triton kernels in parallel and fold TriMul weights once.
+    """Compile cold Triton kernels in parallel and fold TriMul and transition weights once.
 
-    The TriMul folds run as the scope exits, while the compiler workers
+    The folds run as the scope exits, while the compiler workers
     finish; the kernels load and the workers stop after them.
     """
-    from bionemo_ir._torch.layers.triangle_nodes import defer_kf_folds
+    from bionemo_ir._torch.utils.common import defer_weight_folds
     from bionemo_ir.dsl_kernels.triton_cache import triton_warmup_session
 
-    with triton_warmup_session(), defer_kf_folds():
+    with triton_warmup_session(), defer_weight_folds():
         yield
 
 

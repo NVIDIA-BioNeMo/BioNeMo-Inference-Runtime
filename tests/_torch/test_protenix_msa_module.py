@@ -273,3 +273,34 @@ def test_msa_sampling_matches_upstream(device: str, depth: int) -> None:
         sampled = module._sample_rows(features, None)
         for name in dims:
             assert torch.equal(sampled[name][:, sampled["msa_row_mask"]], reference[name])
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_msa_sample_skips_padding_at_arbitrary_row_indices(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    module = ProtenixMSAModule(_config(Scenario(dtype="float32")))
+    rows = torch.arange(7, device=device).reshape(1, 7, 1)
+    valid = (rows % 2) == 0
+
+    def sample(features: torch.Tensor, mask: torch.Tensor) -> dict:
+        return module._sample_rows(
+            {"msa": features, "deletion_value": features.float(), "has_deletion": features.float(), "msa_mask": mask},
+            torch.Generator().manual_seed(42),
+            torch.Generator(device=device).manual_seed(42),
+        )
+
+    result = sample(rows, valid)
+    ref = sample(rows[:, ::2], valid[:, ::2])
+    for key in ("msa", "msa_mask", "msa_row_mask"):
+        assert torch.equal(result[key], ref[key])
+
+
+def test_msa_fillers_do_not_gather_invalid_symbols() -> None:
+    module = ProtenixMSAModule(_config(Scenario(dtype="float32")))
+    msa = torch.tensor([[[-1], [6], [-1]], [[1], [2], [3]], [[-1], [-1], [-1]]])
+    features = {"msa": msa, "deletion_value": msa.float(), "has_deletion": msa.float(), "msa_mask": msa >= 0}
+    result = module._sample_rows(features, torch.Generator().manual_seed(1))
+    assert (result["msa"][0] == 6).all()
+    assert (result["msa"][2] == 0).all()
+    assert not result["msa_row_mask"][2].any()

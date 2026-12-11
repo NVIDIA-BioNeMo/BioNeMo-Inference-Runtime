@@ -297,16 +297,16 @@ class ProtenixDiffusionModule(nn.Module):
             "atom_c_l": atom_c_l,
             "atom_p_lm": atom_p_lm,
             "atom_encoder_pair_biases": self.atom_attention_encoder.prepare_pair_biases(
-                atom_p_lm, n_atom, attn_metadata
+                atom_p_lm, n_atom, attn_metadata, input_feature_dict.get("atom_mask")
             ),
             # The cached path decodes with the same step-invariant p_lm as its skip.
             "atom_decoder_pair_biases": self.atom_attention_decoder.prepare_pair_biases(
-                atom_p_lm, n_atom, attn_metadata
+                atom_p_lm, n_atom, attn_metadata, input_feature_dict.get("atom_mask")
             ),
             "attn_metadata": attn_metadata,
             "n_token": s_trunk.shape[-2],
             "atom_reduction": self.atom_attention_encoder.prepare_reduction(
-                input_feature_dict["atom_to_token_idx"], s_trunk.shape[-2]
+                input_feature_dict["atom_to_token_idx"], s_trunk.shape[-2], input_feature_dict.get("atom_mask")
             ),
         }
         # Both atom transformers condition on the step-invariant c_l: project it once per rollout,
@@ -319,7 +319,9 @@ class ProtenixDiffusionModule(nn.Module):
         )
         # A wrapped or engine-backed token transformer keeps its own bias path.
         if isinstance(self.diffusion_transformer, ProtenixDiffusionTransformer):
-            cache["token_pair_biases"] = self.diffusion_transformer.prepare_pair_biases(pair_z)
+            cache["token_pair_biases"] = self.diffusion_transformer.prepare_pair_biases(
+                pair_z, pair_mask=input_feature_dict.get("pair_mask")
+            )
             # Read from the live parameters each rollout, as the pair-bias mega weight is.
             weights = self.diffusion_transformer.conditioning_weights()
             if weights is not None:
@@ -368,6 +370,7 @@ class ProtenixDiffusionModule(nn.Module):
                 n_token,
                 attn_metadata,
                 reduction=cache.get("atom_reduction"),
+                atom_mask=input_feature_dict.get("atom_mask"),
                 prepared_pair_biases=cache.get("atom_encoder_pair_biases"),
                 prepared_conditioning=cache.get("atom_encoder_conditioning"),
             )
@@ -398,33 +401,46 @@ class ProtenixDiffusionModule(nn.Module):
         a_token = a_token.to(self.dtype)
         a_token = a_token + self.linear_no_bias_s(self.layernorm_s(s_single))
 
-        # Flatten B*S for the token path (numerically important) but keep the
-        # sample-independent pair at [B, N, N, c_z] — avoids S copies of z_pair
-        # and per-layer pair-bias projection. Default inference has B=1 so the
-        # [1, H, N, N] bias broadcasts; CuTeDSL infers mult=S from Q's batch.
+        # The pair bias has one copy per item. Keep the sample axis visible to
+        # backends that broadcast it across samples.
         BS = B * S
         a_bs = a_token.reshape(BS, n_token, -1).to(self._token_dtype)
         # Shared noise keeps conditioning at [B, 1, N, C] through its projection.
-        shared = B == 1 and (s_single.shape[1] == 1 or s_single.stride(1) == 0)
+        shared = s_single.shape[1] == 1 or s_single.stride(1) == 0
         if shared and isinstance(self.diffusion_transformer, ProtenixDiffusionTransformer):
             # One noise level for every sample: one row set, broadcast over the samples.
-            s_bs = s_single[:, :1].reshape(1, n_token, -1).to(self._token_dtype)
+            s_bs = s_single[:, 0].to(self._token_dtype)
+            if B > 1 and S > 1:
+                a_bs = a_bs.view(B, S, n_token, -1)
+                s_bs = s_bs.unsqueeze(1)
+        elif B > 1 and S > 1 and isinstance(self.diffusion_transformer, ProtenixDiffusionTransformer):
+            a_bs = a_bs.view(B, S, n_token, -1)
+            s_bs = s_single.to(self._token_dtype)
         else:
-            # Expand at the token boundary; kernels expect dense B*S rows.
+            # External transformers retain their flat input contract.
             s_bs = s_single.expand(B, S, n_token, -1).reshape(BS, n_token, -1).to(self._token_dtype).contiguous()
         token_kwargs = {}
         if cache is not None and "token_pair_biases" in cache:
             token_kwargs["prepared_pair_biases"] = cache["token_pair_biases"]
+        elif input_feature_dict.get("pair_mask") is not None and isinstance(
+            self.diffusion_transformer, ProtenixDiffusionTransformer
+        ):
+            token_kwargs["prepared_pair_biases"] = self.diffusion_transformer.prepare_pair_biases(
+                z_pair, pair_mask=input_feature_dict["pair_mask"]
+            )
         # Prepared biases replace the pair, which then skips its cast.
         z_token = z_pair if token_kwargs else z_pair.to(self._token_dtype)
         if cache is not None and "token_conditioning_weights" in cache:
             token_kwargs["prepared_conditioning_weights"] = cache["token_conditioning_weights"]
-        token_mask = a_bs.new_ones(B, n_token)
+        token_mask = input_feature_dict.get("token_mask")
+        if token_mask is None:
+            token_mask = a_bs.new_ones(B, n_token)
         a_bs = self.diffusion_transformer(a_bs, s_bs, z_token, token_mask, **token_kwargs)
-        a_bs = self.layernorm_a(a_bs.to(self.dtype))
+        a_bs = self.layernorm_a(a_bs.reshape(BS, n_token, -1).to(self.dtype))
 
         a2t_bs = input_feature_dict["atom_to_token_idx"].unsqueeze(1).expand(B, S, -1).reshape(BS, -1)
         decoder_biases = None if cache is None else cache.get("atom_decoder_pair_biases")
+        atom_mask = input_feature_dict.get("atom_mask")
         r_update = self.atom_attention_decoder(
             a2t_bs,
             a_bs,
@@ -433,6 +449,7 @@ class ProtenixDiffusionModule(nn.Module):
             # Prepared biases replace the skip pair, which then only gives the window count.
             p_skip[:, 0] if decoder_biases is not None else p_skip.reshape(BS, *p_skip.shape[2:]),
             attn_metadata=attn_metadata,
+            atom_mask=None if atom_mask is None else atom_mask[:, None].expand(B, S, -1).reshape(BS, -1),
             prepared_pair_biases=decoder_biases,
             prepared_conditioning=None if cache is None else cache.get("atom_decoder_conditioning"),
         )
@@ -585,12 +602,15 @@ class ProtenixDiffusionSampler(nn.Module):
         device, dtype = s_inputs.device, s_inputs.dtype
         if atom_mask is None:
             atom_mask = input_feature_dict.get("ref_mask")
+            physical = input_feature_dict.get("atom_mask")
+            if physical is not None:
+                atom_mask = physical if atom_mask is None else atom_mask * physical
         mask = None if atom_mask is None else atom_mask.unsqueeze(-2).to(dtype)
         schedule = self.noise_schedule(num_sampling_steps, device, torch.float32)
         sampling_features = input_feature_dict
         if not self.use_cache:
             reduction = self.diffusion_module.atom_attention_encoder.prepare_reduction(
-                input_feature_dict["atom_to_token_idx"], s_trunk.shape[-2]
+                input_feature_dict["atom_to_token_idx"], s_trunk.shape[-2], input_feature_dict.get("atom_mask")
             )
             if reduction is not None:
                 sampling_features = {**input_feature_dict, "atom_reduction": reduction}
@@ -605,12 +625,22 @@ class ProtenixDiffusionSampler(nn.Module):
                     input_feature_dict.pop(name, None)
             elif drop_consumed_relp:
                 input_feature_dict.pop("relp", None)
+        item_streams = ()
+        physical = input_feature_dict.get("atom_mask")
+        if seed is not None and physical is not None and len(batch_shape) == 1:
+            # Draw quaternion, translation and atom noise in the same order and shapes as B=1.
+            # Use the last physical slot so an internal hole never truncates later atoms.
+            slots = torch.arange(1, N_atom + 1, device=device)
+            lengths = (slots * physical.bool()).amax(-1).tolist()
+            if len(lengths) > 1 or lengths[0] < N_atom:
+                item_streams = tuple((n, torch.Generator(device=device).manual_seed(seed)) for n in lengths)
         plan = EDMRolloutPlan(
             schedule=schedule,
             coords_shape=(*batch_shape, N_sample, N_atom, 3),
             device=device,
             dtype=dtype,
             atom_mask=mask,
+            item_streams=item_streams,
             integrator_config=self.integrator.config,
         )
 

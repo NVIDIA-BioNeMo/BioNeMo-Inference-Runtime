@@ -36,7 +36,12 @@ from bionemo_ir.dsl_kernels.triton.atom_gather_kernel import reduce_atom_slots
 
 
 def atom_windows(
-    position: torch.Tensor, uid: torch.Tensor, metadata: AttentionMetadata, queries: int, keys: int
+    position: torch.Tensor,
+    uid: torch.Tensor,
+    metadata: AttentionMetadata,
+    queries: int,
+    keys: int,
+    atom_mask: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor | dict[str, torch.Tensor | int]]:
     """Window reference positions and conformer groups for atom attention.
 
@@ -49,22 +54,28 @@ def atom_windows(
         metadata: Sequence-local attention metadata providing ``query_to_keys``.
         queries: Query window size ``W``.
         keys: Key window size ``H``.
+        atom_mask: Physical atom validity per item, independent of reference validity.
 
     Returns:
         ``d_lm`` ``[B, K, W, H, 3]``, ``v_lm`` ``[B, K, W, H, 1]`` and ``pad_info``
-        with ``mask_trunked`` ``[K, W, H]``.
+        with ``mask_trunked`` ``[B, K, W, H]`` for per-item masks or ``[K, W, H]`` for a shared grid.
     """
     n = position.shape[-2]
     blocks = -(-n // queries)
     # One gather moves positions, group ids (exact below 2**24) and validity together.
-    packed = torch.cat([position.float(), uid[..., None].float(), torch.ones_like(position[..., :1])], dim=-1)
+    physical = torch.ones_like(uid) if atom_mask is None else atom_mask
+    packed = torch.cat([position.float(), uid[..., None].float(), physical[..., None].float()], dim=-1)
     query = to_blocks(packed, blocks, queries)
     key = metadata.query_to_keys(query)
+    pair_mask = (query[..., :, None, 4] > 0) & (key[..., None, :, 4] > 0)
+    same_uid = query[..., :, None, 3] == key[..., None, :, 3]
+    if atom_mask is not None:
+        same_uid = same_uid & pair_mask
     return {
         "d_lm": query[..., :, None, :3] - key[..., None, :, :3],
-        "v_lm": (query[..., :, None, 3] == key[..., None, :, 3]).unsqueeze(-1),
+        "v_lm": same_uid.unsqueeze(-1),
         "pad_info": {
-            "mask_trunked": (query[0, ..., :, None, 4] > 0) & (key[0, ..., None, :, 4] > 0),
+            "mask_trunked": pair_mask if atom_mask is not None else pair_mask[0],
             "q_pad": blocks * queries - n,
             "k_pad_left": (keys - queries) // 2,
             "k_pad_right": blocks * queries + (keys - queries) // 2 - n,
@@ -82,6 +93,7 @@ def _aggregate_atom_to_token(
     atom_to_token_idx: torch.Tensor,
     n_token: int,
     reduction: IndexedReduction | None = None,
+    atom_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mean per-atom features into tokens (OSS ``aggregate_atom_to_token``).
 
@@ -89,7 +101,9 @@ def _aggregate_atom_to_token(
     inputs use scatter.
     """
     if reduction is None or not x_atom.is_cuda or x_atom.dtype != torch.float32:
-        return aggregate_indexed_atom_features(x_atom, atom_to_token_idx, n_token, deterministic=False)
+        return aggregate_indexed_atom_features(
+            x_atom, atom_to_token_idx, n_token, atom_mask=atom_mask, count_mask=atom_mask, deterministic=False
+        )
     indices, valid, counts = reduction
     # The kernel reads [B, S, N_atom, C]; samples arrive folded into the batch axis.
     features = x_atom.reshape(indices.shape[0], -1, *x_atom.shape[-2:])
@@ -248,7 +262,9 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         self.atom_transformer.enable_window_attention(self.n_queries, self.n_keys)
         self.linear_no_bias_q = Linear(c_atom, c_token, bias=False, dtype=dtype, skip_create_weights=skip)
 
-    def prepare_reduction(self, atom_to_token_idx: torch.Tensor, n_token: int) -> IndexedReduction | None:
+    def prepare_reduction(
+        self, atom_to_token_idx: torch.Tensor, n_token: int, atom_mask: torch.Tensor | None = None
+    ) -> IndexedReduction | None:
         """Prepare the token slots of the atom-to-token mean, outside graph capture.
 
         Args:
@@ -261,7 +277,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         """
         if self.dtype != torch.float32:
             return None
-        return prepare_indexed_reduction(atom_to_token_idx, n_token)
+        return prepare_indexed_reduction(atom_to_token_idx, n_token, atom_mask)
 
     def prepare_cache(
         self,
@@ -319,6 +335,8 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         z: torch.Tensor | None = None,
         attn_metadata: AttentionMetadata | None = None,
         reduction: IndexedReduction | None = None,
+        atom_mask: torch.Tensor | None = None,
+        n_token: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed reference-conformer atom features → ``(a, q_l, c_l, p_lm)``.
 
@@ -345,8 +363,9 @@ class ProtenixAtomAttentionEncoder(nn.Module):
             ``p_lm`` ``[B, K, W, H, c_atompair]``.
             With ``has_coords``: same ranks with leading ``[B, S, ...]``.
         """
-        n_atom = ref_pos.shape[-2]
-
+        if atom_mask is None:
+            atom_mask = torch.ones_like(ref_mask)
+        atom_to_token_idx = atom_to_token_idx.masked_fill(~atom_mask.bool(), 0)
         d = self.dtype
         ref_pos, ref_charge, ref_mask = ref_pos.to(d), ref_charge.to(d), ref_mask.to(d)
         ref_element = ref_element.to(d)
@@ -368,24 +387,26 @@ class ProtenixAtomAttentionEncoder(nn.Module):
             attn_metadata = self.atom_transformer.build_attn_metadata(K, self.n_queries, self.n_keys, c_l.device)
 
         if self.has_coords:
-            return self._forward_coords(atom_to_token_idx, p_lm, c_l, r_l, s, z, K, attn_metadata, reduction)
+            return self._forward_coords(atom_to_token_idx, p_lm, c_l, r_l, s, z, K, attn_metadata, reduction, atom_mask)
 
         q_l = c_l
-        n_token = int(atom_to_token_idx.max().item()) + 1
+        if n_token is None:
+            n_token = int(atom_to_token_idx.max().item()) + 1
         c_l_q = to_blocks(c_l, K, self.n_queries)
         c_l_k = attn_metadata.query_to_keys(c_l_q)
         p_lm = p_lm + self.linear_no_bias_cl(F.relu(c_l_q[..., None, :]))
         p_lm = p_lm + self.linear_no_bias_cm(F.relu(c_l_k[..., None, :, :]))
         p_lm = p_lm + self.small_mlp(p_lm)
 
-        atom_mask = ref_mask.new_ones(*ref_mask.shape[:-1], n_atom)
         q_l = _run_atom_transformer(
             self.atom_transformer, self.dtype, q_l, c_l, p_lm, atom_mask, self.n_queries, self.n_keys, attn_metadata
         )
 
         if reduction is None:
-            reduction = self.prepare_reduction(atom_to_token_idx, n_token)
-        a = _aggregate_atom_to_token(F.relu(self.linear_no_bias_q(q_l)), atom_to_token_idx, n_token, reduction)
+            reduction = self.prepare_reduction(atom_to_token_idx, n_token, atom_mask)
+        a = _aggregate_atom_to_token(
+            F.relu(self.linear_no_bias_q(q_l)), atom_to_token_idx, n_token, reduction, atom_mask
+        )
         return a, q_l, c_l, p_lm
 
     def _prepare_coords(
@@ -431,6 +452,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         n_token: int,
         attn_metadata: AttentionMetadata,
         *,
+        atom_mask: torch.Tensor | None = None,
         reduction: IndexedReduction | None = None,
         prepared_pair_biases: list[torch.Tensor] | None = None,
         prepared_conditioning: list[tuple[torch.Tensor, ...]] | None = None,
@@ -439,7 +461,8 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         W, H = self.n_queries, self.n_keys
         BS = c_l.shape[0]
         q_l = c_l + self.linear_no_bias_r(r_l.reshape(BS, *r_l.shape[2:]))
-        atom_mask = c_l.new_ones(BS, c_l.shape[-2])
+        if atom_mask is None:
+            atom_mask = c_l.new_ones(BS, c_l.shape[-2])
         q_l = _run_atom_transformer(
             self.atom_transformer,
             self.dtype,
@@ -453,7 +476,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
             prepared_pair_biases,
             prepared_conditioning,
         )
-        a = _aggregate_atom_to_token(F.relu(self.linear_no_bias_q(q_l)), a2t, n_token, reduction)
+        a = _aggregate_atom_to_token(F.relu(self.linear_no_bias_q(q_l)), a2t, n_token, reduction, atom_mask)
         return a, q_l
 
     def _forward_coords(
@@ -466,12 +489,15 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         z: torch.Tensor,
         K: int,
         attn_metadata: AttentionMetadata,
-        reduction: IndexedReduction | None = None,
+        reduction: IndexedReduction | None,
+        atom_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Coordinate-conditioned (``has_coords``) encoder path -> ``[B, S, ...]``."""
         B, S, n_token = s.shape[0], s.shape[1], s.shape[-2]
         c_l, p_lm, a2t = self._prepare_coords(atom_to_token_idx, p_lm, c_l, s, z, K, attn_metadata)
-        a, q_l = self._run_coords(a2t, c_l, p_lm, r_l, n_token, attn_metadata, reduction=reduction)
+        a, q_l = self._run_coords(
+            a2t, c_l, p_lm, r_l, n_token, attn_metadata, reduction=reduction, atom_mask=_expand_bs(atom_mask, B, S)
+        )
         return (
             a.reshape(B, S, n_token, -1),
             q_l.reshape(B, S, q_l.shape[-2], -1),
@@ -493,6 +519,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         s: torch.Tensor,
         z: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
+        atom_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, AttentionMetadata]:
         """Sample-independent ``c_l`` / ``p_lm`` for the cached diffusion path.
 
@@ -514,6 +541,8 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         ref_element = ref_element.to(d)
         ref_atom_name_chars = ref_atom_name_chars.to(d)
         d_lm = d_lm.to(d)
+        if atom_mask is not None:
+            atom_to_token_idx = atom_to_token_idx.masked_fill(~atom_mask.bool(), 0)
         s, z = s.to(d).unsqueeze(1), z.to(d).unsqueeze(1)
         p_lm, c_l = self.prepare_cache(
             ref_pos, ref_charge, ref_mask, ref_element, ref_atom_name_chars, atom_to_token_idx, d_lm, v_lm, pad_info
@@ -525,21 +554,25 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         return c_l, p_lm, attn_metadata
 
     def prepare_pair_biases(
-        self, p_lm: torch.Tensor, num_atoms: int, attn_metadata: AttentionMetadata
+        self,
+        p_lm: torch.Tensor,
+        num_atoms: int,
+        attn_metadata: AttentionMetadata,
+        atom_mask: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Project the cached ``p_lm`` and its key mask into every atom-transformer layer's bias once per rollout.
 
         Args:
             p_lm: ``[B, K, W, H, c_atompair]`` from :meth:`prepare_coords_cache`
-            num_atoms: Atom count. The coordinate path attends over every atom, so
-                the key mask only drops window padding.
+            num_atoms: Physical size of the batched atom axis.
+            atom_mask: Per-item validity within this axis.
             attn_metadata: Metadata whose ``query_to_keys`` gathers the key windows.
 
         Returns:
             One bias per layer with the local path's singleton sample axis, for
             :meth:`run_coords_cached`.
         """
-        mask = p_lm.new_ones(p_lm.shape[0], num_atoms)
+        mask = p_lm.new_ones(p_lm.shape[0], num_atoms) if atom_mask is None else atom_mask
         return self.atom_transformer.prepare_pair_biases(p_lm.unsqueeze(1), mask, attn_metadata)
 
     def run_coords_cached(
@@ -551,6 +584,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         n_token: int,
         attn_metadata: AttentionMetadata,
         *,
+        atom_mask: torch.Tensor | None = None,
         reduction: IndexedReduction | None = None,
         prepared_pair_biases: list[torch.Tensor] | None = None,
         prepared_conditioning: list[tuple[torch.Tensor, ...]] | None = None,
@@ -578,6 +612,8 @@ class ProtenixAtomAttentionEncoder(nn.Module):
         B, S = r_l.shape[0], r_l.shape[1]
         r_l = r_l.to(self.dtype)
         c_l = _expand_bs(c_l, B, S)
+        if atom_mask is not None:
+            atom_to_token_idx = atom_to_token_idx.masked_fill(~atom_mask.bool(), 0)
         a2t = _expand_bs(atom_to_token_idx, B, S)
         if prepared_pair_biases is not None:
             # Prepared biases replace p_lm, which then only gives the window count; the samples share them.
@@ -594,6 +630,7 @@ class ProtenixAtomAttentionEncoder(nn.Module):
             n_token,
             attn_metadata,
             reduction=reduction,
+            atom_mask=None if atom_mask is None else _expand_bs(atom_mask, B, S),
             prepared_pair_biases=prepared_pair_biases,
             prepared_conditioning=prepared_conditioning,
         )
@@ -660,21 +697,25 @@ class ProtenixAtomAttentionDecoder(nn.Module):
         )
 
     def prepare_pair_biases(
-        self, p_lm: torch.Tensor, num_atoms: int, attn_metadata: AttentionMetadata
+        self,
+        p_lm: torch.Tensor,
+        num_atoms: int,
+        attn_metadata: AttentionMetadata,
+        atom_mask: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Project a step-invariant ``p_lm`` and its key mask into every atom-transformer layer's bias once per rollout.
 
         Args:
             p_lm: ``[B, K, W, H, c_atompair]``, the cached encoder pair
-            num_atoms: Atom count. :meth:`forward` attends over every atom, so the
-                key mask only drops window padding.
+            num_atoms: Physical size of the batched atom axis.
+            atom_mask: Per-item validity within this axis.
             attn_metadata: Metadata whose ``query_to_keys`` gathers the key windows.
 
         Returns:
             One bias per layer with the local path's singleton sample axis, for
             :meth:`forward`.
         """
-        mask = p_lm.new_ones(p_lm.shape[0], num_atoms)
+        mask = p_lm.new_ones(p_lm.shape[0], num_atoms) if atom_mask is None else atom_mask
         return self.atom_transformer.prepare_pair_biases(p_lm.unsqueeze(1), mask, attn_metadata)
 
     def forward(
@@ -687,6 +728,7 @@ class ProtenixAtomAttentionDecoder(nn.Module):
         attn_metadata: AttentionMetadata | None = None,
         prepared_pair_biases: list[torch.Tensor] | None = None,
         prepared_conditioning: list[tuple[torch.Tensor, ...]] | None = None,
+        atom_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Decode per-token features to a per-atom coordinate update.
 
@@ -709,12 +751,15 @@ class ProtenixAtomAttentionDecoder(nn.Module):
         a, q_skip = a.to(d), q_skip.to(d)
         c_skip = None if _takes_prepared_conditioning(prepared_pair_biases, prepared_conditioning) else c_skip.to(d)
         p_skip = p_skip.to(d)
+        if atom_mask is not None:
+            atom_to_token_idx = atom_to_token_idx.masked_fill(~atom_mask.bool(), 0)
         q = _broadcast_token_to_atom(self.linear_no_bias_a(a), atom_to_token_idx) + q_skip
 
         K = p_skip.shape[1]
         if attn_metadata is None:
             attn_metadata = self.atom_transformer.build_attn_metadata(K, self.n_queries, self.n_keys, q.device)
-        atom_mask = q.new_ones(*q.shape[:-1])
+        if atom_mask is None:
+            atom_mask = q.new_ones(*q.shape[:-1])
         q = _run_atom_transformer(
             self.atom_transformer,
             self.dtype,

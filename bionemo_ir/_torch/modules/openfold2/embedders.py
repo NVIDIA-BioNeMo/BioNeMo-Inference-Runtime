@@ -555,45 +555,16 @@ class TemplateEmbedder(nn.Module):
         if not_loaded_weight:
             raise ValueError(f"The following weights are not loaded: {not_loaded_weight}")
 
-    def forward(
+    def embed_pair_stack(
         self,
         batch: dict[str, torch.Tensor],
-        z: torch.Tensor,
-        pair_mask: torch.Tensor,
-        templ_dim: int,
-        skip_template_pair_stack: bool = False,
-        template_mask_any: bool = True,
-    ) -> dict[str, torch.Tensor]:
-        """Embed the templates.
-
-        ``template_mask_any=False`` asserts that every ``template_mask`` entry
-        is 0. The pair embedding is then the pointwise attention times 0, so
-        the ``template_pair_embedding`` entry is omitted instead of computed.
-        """
-        ret = {}
-        if template_mask_any:
-            ret["template_pair_embedding"] = self._embed_pair(batch, z, pair_mask, templ_dim, skip_template_pair_stack)
-
-        if self.config.embed_angles:
-            desired_dtype = self.config.template_single_embedder.torch_dtype
-            template_angle_feat = build_template_angle_feat(batch)
-
-            # [*, S_t, N, C_m]
-            a = self.template_single_embedder(template_angle_feat.to(dtype=desired_dtype))
-
-            ret["template_single_embedding"] = a
-
-        return ret
-
-    def _embed_pair(
-        self,
-        batch: dict[str, torch.Tensor],
-        z: torch.Tensor,
         pair_mask: torch.Tensor,
         templ_dim: int,
         skip_template_pair_stack: bool,
+        *,
+        target_dtype: torch.dtype,
     ) -> torch.Tensor:
-        # Embed the templates one at a time (with a poor man's vmap)
+        """Compute the recycle-invariant template pair-stack representation ``[*, S_t, N, N, C_t]``."""
         pair_embeds = []
         n_templ = batch["template_aatype"].shape[templ_dim]
 
@@ -611,39 +582,103 @@ class TemplateEmbedder(nn.Module):
                 min_bin=self.config.distogram.min_bin,
                 max_bin=self.config.distogram.max_bin,
                 no_bins=self.config.distogram.no_bins,
-            ).to(z)
+            ).to(dtype=target_dtype, device=pair_mask.device)
             t = t.to(dtype=self.config.template_pair_embedder.torch_dtype)
             t = self.template_pair_embedder(t)
 
             pair_embeds.append(t)
 
         t_pair = torch.stack(pair_embeds, dim=templ_dim)
-
-        # Cast pair_embedder output to template_pair_stack's dtype — these
-        # modules may carry independent dtypes (e.g., pair_embedder fp32 and
-        # pair_stack bf16 for the SM80 triangle-attention kernel path).
         t_pair = t_pair.to(dtype=self.config.template_pair_stack.torch_dtype)
 
-        # [*, S_t, N, N, C_z]
-        t = self.template_pair_stack(
+        return self.template_pair_stack(
             t_pair,
             pair_mask.unsqueeze(-3).to(t_pair),
             skip_template_pair_stack=skip_template_pair_stack,
         )
 
-        # [*, N, N, C_z]
+    def embed_pair_attention(
+        self,
+        t_stack: torch.Tensor,
+        z: torch.Tensor,
+        template_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply template pointwise attention against recycled pair state ``z``."""
         desired_dtype = self.config.template_pointwise_attention.torch_dtype
         t = self.template_pointwise_att(
-            t.to(dtype=desired_dtype),
+            t_stack.to(dtype=desired_dtype),
             z.to(dtype=desired_dtype),
-            template_mask=batch["template_mask"].to(dtype=desired_dtype),
+            template_mask=template_mask.to(dtype=desired_dtype),
         )
 
-        t_mask = torch.sum(batch["template_mask"], dim=-1) > 0
-        # Append singletons
+        t_mask = torch.sum(template_mask, dim=-1) > 0
         t_mask = t_mask.reshape(*t_mask.shape, *([1] * (len(t.shape) - len(t_mask.shape))))
-
         return t * t_mask.to(t)
+
+    def embed_single(self, batch: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Compute the recycle-invariant template torsion-angle single embedding ``[*, S_t, N, C_m]``."""
+        desired_dtype = self.config.template_single_embedder.torch_dtype
+        template_angle_feat = build_template_angle_feat(batch)
+        return self.template_single_embedder(template_angle_feat.to(dtype=desired_dtype))
+
+    def forward(
+        self,
+        batch: dict[str, torch.Tensor],
+        z: torch.Tensor,
+        pair_mask: torch.Tensor,
+        templ_dim: int,
+        skip_template_pair_stack: bool = False,
+        template_mask_any: bool = True,
+        cached_template_pair_stack: torch.Tensor | None = None,
+        cached_template_single: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Embed the templates.
+
+        ``template_mask_any=False`` asserts that every ``template_mask`` entry
+        is 0. The pair embedding is then the pointwise attention times 0, so
+        the ``template_pair_embedding`` entry is omitted instead of computed.
+        When ``cached_template_pair_stack`` / ``cached_template_single`` are
+        provided (monomer pass-0 cache), the recycle-invariant pair stack and
+        angle embedder are reused without recomputation.
+        """
+        ret = {}
+        if template_mask_any:
+            t_stack = (
+                cached_template_pair_stack
+                if cached_template_pair_stack is not None
+                else self.embed_pair_stack(
+                    batch,
+                    pair_mask,
+                    templ_dim,
+                    skip_template_pair_stack,
+                    target_dtype=z.dtype,
+                )
+            )
+            ret["template_pair_embedding"] = self.embed_pair_attention(t_stack, z, batch["template_mask"])
+
+        if self.config.embed_angles:
+            ret["template_single_embedding"] = (
+                cached_template_single if cached_template_single is not None else self.embed_single(batch)
+            )
+
+        return ret
+
+    def _embed_pair(
+        self,
+        batch: dict[str, torch.Tensor],
+        z: torch.Tensor,
+        pair_mask: torch.Tensor,
+        templ_dim: int,
+        skip_template_pair_stack: bool,
+    ) -> torch.Tensor:
+        t_stack = self.embed_pair_stack(
+            batch,
+            pair_mask,
+            templ_dim,
+            skip_template_pair_stack,
+            target_dtype=z.dtype,
+        )
+        return self.embed_pair_attention(t_stack, z, batch["template_mask"])
 
 
 class TemplatePairEmbedderMultimer(nn.Module):

@@ -15,6 +15,7 @@
 
 """Reusable inference blocks accepting caller-defined tensor masks."""
 
+from contextlib import nullcontext
 from typing import Literal
 
 import torch
@@ -163,12 +164,14 @@ class ConditionedTransformerBlock(nn.Module):
         buffers: PreallocatedBuffers | None = None,
         precomputed_single_masks: PrecomputedSingleMasks | None = None,
         projected_condition: tuple[torch.Tensor, torch.Tensor] | None = None,
+        projection_stream: torch.cuda.Stream | None = None,
     ) -> torch.Tensor:
         """Run conditioned attention, then the conditioned transition, each with a masked residual.
 
         ``precomputed_single_masks`` may carry ``excluded`` and ``value_mask`` forms of
         ``mask``; ``projected_condition`` is :meth:`project_condition` of ``condition``.
-        A trunk computes both once instead of in every layer.
+        A trunk computes both once instead of in every layer. The caller forks ``projection_stream`` after
+        producing the single and condition. Attention joins it before using the pair bias.
         """
         if self.require_inference_mode and torch.is_grad_enabled():
             raise RuntimeError("BioIR blocks require no_grad or inference_mode; use native blocks for gradients")
@@ -183,9 +186,12 @@ class ConditionedTransformerBlock(nn.Module):
             excluded = precomputed_single_masks.excluded
             value_mask = precomputed_single_masks.value_mask
             mask_bias = precomputed_single_masks.mask_bias
-        attention_condition, transition_condition = projected_condition or self._project_condition(condition)
+        if projection_stream is not None and self.sanitize_masked_inputs:
+            projection_stream.wait_stream(torch.cuda.current_stream(x.device))
+        with torch.cuda.stream(projection_stream) if projection_stream is not None else nullcontext():
+            attention_condition, transition_condition = projected_condition or self._project_condition(condition)
+            attended = self.adaln(x, condition, mask=mask, excluded=excluded, projected_condition=attention_condition)
         residual = x
-        attended = self.adaln(x, condition, mask=mask, excluded=excluded, projected_condition=attention_condition)
         # Where tuned, one epilogue kernel gates the attention output, projects it, applies the adaLN-zero gate
         # and adds the residual. Masked rows hold residual plus update until the transition's masked residual
         # zeroes them.
@@ -198,8 +204,11 @@ class ConditionedTransformerBlock(nn.Module):
             mask_bias=mask_bias,
             buffers=buffers,
             residual=residual,
+            projection_stream=projection_stream,
         )
 
+        if projection_stream is not None:
+            transition_condition.record_stream(torch.cuda.current_stream(x.device))
         residual = x
         x = self.transition(
             x,

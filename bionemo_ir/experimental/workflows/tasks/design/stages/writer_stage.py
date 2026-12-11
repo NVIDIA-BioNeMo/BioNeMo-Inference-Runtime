@@ -178,8 +178,24 @@ class DesignWriterUDF(StatefulStageUDF):
             raise ValueError(f"the design writer writes the candidates a program stage lists in {CANDIDATES_COLUMN}")
         written_entries: list[dict[str, Any]] = []
         used_stems: set[str] = set()
+        from bionemo_ir.experimental.workflows.tasks.design.batch_adapters import (
+            DEFERRED_RESTORE_KEY,
+            materialize_deferred_restore,
+        )
+        from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_design_metrics
+
         for idx, entry in enumerate(entries):
             payload = dict(entry.get("payload") or {})
+            entry_metrics = dict(entry.get("metrics") or {})
+            if DEFERRED_RESTORE_KEY in payload:
+                payload = materialize_deferred_restore(payload)
+                struct = payload.get("structure")
+                ref = payload.get("input_structure")
+                if isinstance(struct, AnnotatedStructure):
+                    computed_metrics = compute_design_metrics(
+                        struct, ref if isinstance(ref, AnnotatedStructure) else None
+                    )
+                    entry_metrics = {**computed_metrics, **entry_metrics}
             # A program names its candidates uniquely; this keeps two that sanitize alike from overwriting. A lone
             # candidate is named after its request.
             base_stem = (
@@ -194,7 +210,7 @@ class DesignWriterUDF(StatefulStageUDF):
             cif_text, written_path = self._render_candidate(payload, record_id, file_stem)
             payload["cif_text"] = cif_text
             payload["designed_structure_path"] = written_path
-            written_entries.append({**entry, "payload": payload})
+            written_entries.append({**entry, "payload": payload, "metrics": entry_metrics})
 
         primary = written_entries[0] if written_entries else {}
         extra = {

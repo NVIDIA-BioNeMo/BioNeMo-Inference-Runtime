@@ -147,10 +147,15 @@ class PostProcessor(PostProcessorBase):
         best_coords_flat = _cpu(coords[0, best_idx]).numpy()  # (N_atoms_pad, 3)
 
         # --- Atom-to-token mapping ----------------------------------------------
-        token_per_atom = one_hot_indices(torch.as_tensor(batch["atom_to_token"])[0])  # (N_atoms_pad,)
+        if "atom_to_token" in batch:
+            token_per_atom = one_hot_indices(torch.as_tensor(batch["atom_to_token"])[0])  # (N_atoms_pad,)
+        else:
+            token_per_atom = _cpu(torch.as_tensor(batch["atom_to_token_idx"])[0]).numpy().astype(np.int64)
 
         # --- Decode atom names --------------------------------------------------
         raw_atom_names = batch.get("ref_atom_name_chars")
+        if raw_atom_names is None:
+            raw_atom_names = batch.get("ref_atom_name_chars_idx")
         if raw_atom_names is not None:
             raw_atom_names = torch.as_tensor(raw_atom_names)[0]
         flat_atom_names = decode_atom_name_chars(raw_atom_names, atom_mask_bool)
@@ -159,6 +164,8 @@ class PostProcessor(PostProcessorBase):
         # Boltz2 one-hots ``ref_element`` by atomic number directly (see
         # ``boltz2/const.py`` ``num_elements = 128``), so no index offset.
         raw_elements = batch.get("ref_element")
+        if raw_elements is None:
+            raw_elements = batch.get("ref_element_idx")
         if raw_elements is not None:
             raw_elements = torch.as_tensor(raw_elements)[0]
         flat_atom_elements = decode_element_symbols(raw_elements, atom_mask_bool, index_offset=0)

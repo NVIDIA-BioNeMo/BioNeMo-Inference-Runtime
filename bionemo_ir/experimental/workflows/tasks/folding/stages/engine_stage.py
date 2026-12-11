@@ -60,6 +60,9 @@ class FoldingEngineWrapper:
         postprocessor_class = get_postprocessor(model)
         device_config = engine_kwargs.get("device", None) or DeviceConfig()
         profile_inference = engine_kwargs.get("profile_inference", False)
+        extra_engine_config = (
+            {"non_blocking_h2d": engine_kwargs["non_blocking_h2d"]} if "non_blocking_h2d" in engine_kwargs else {}
+        )
         engine_config = EngineConfig(
             name=model,
             model=model_config,
@@ -69,6 +72,7 @@ class FoldingEngineWrapper:
             profile_inference=profile_inference,
             all_samples=engine_kwargs.get("all_samples", False),
             keep_extras=engine_kwargs.get("keep_extras", False),
+            **extra_engine_config,
         )
         self.engine = engine_class(engine_config, model_class, postprocessor_class, runtime_args=runtime_args)
         self.model_config = model_config

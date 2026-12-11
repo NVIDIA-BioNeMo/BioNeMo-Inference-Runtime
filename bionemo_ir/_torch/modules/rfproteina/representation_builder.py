@@ -666,6 +666,13 @@ class RFProteinaRepresentationBuilder(nn.Module):
         features = torch.cat(features, dim=-1).to(self.dtype)
         return self.single_projection(features * parts.valid) * parts.valid
 
+    @staticmethod
+    def _validate_recycle_index(feature: str, index: int, depth: int) -> None:
+        if index < 1:
+            raise ValueError(f"recycle_index is one-based, got {index}")
+        if feature == "recycle_remaining" and index > depth:
+            raise ValueError(f"recycle pass {index} of a {depth}-pass run has no remaining count")
+
     def _recycle_feature(
         self, feature: str, recycle_index: int, recycle_depth: int, batch: int, device: torch.device
     ) -> torch.Tensor:
@@ -675,6 +682,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         still to come, saturating at the last slot; the first pass of any run reads the
         all-zero slot, which is also the whole of a single-pass run.
         """
+        self._validate_recycle_index(feature, recycle_index, recycle_depth)
         if feature == "recycle_index":
             scaled = torch.full(
                 (batch,),
@@ -687,8 +695,6 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 self.config.time_embedding_dim,
                 max_positions=RECYCLE_EMBEDDING_MAX_POSITIONS,
             )
-        if recycle_index > recycle_depth:
-            raise ValueError(f"recycle pass {recycle_index} of a {recycle_depth}-pass run has no remaining count")
         width = self.config.recycle_remaining_dim
         remaining = torch.zeros((batch, width), device=device, dtype=torch.float32)
         if recycle_index > 1:
@@ -730,8 +736,6 @@ class RFProteinaRepresentationBuilder(nn.Module):
         features = [time.unsqueeze(1).expand(batch, tokens, -1), cath]
         feature = self.config.recycle_feature
         if feature is not None:
-            if recycle_index < 1:
-                raise ValueError(f"recycle_index is one-based, got {recycle_index}")
             recycle = self._recycle_feature(feature, recycle_index, recycle_depth, batch, cath.device)
             features.append(recycle.unsqueeze(1).expand(batch, tokens, -1))
         projected = torch.cat(features, dim=-1).to(self.dtype)
@@ -754,16 +758,39 @@ class RFProteinaRepresentationBuilder(nn.Module):
         cath: torch.Tensor,
         valid: torch.Tensor,
         recycle_depth: int,
-        first: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """``[recycle_depth, B, N, condition_dim]`` conditions in the output dtype; ``first`` is pass 1's if held."""
-        passes = [
-            first
-            if cycle == 0 and first is not None
-            else self._condition_from(time, cath, valid, cycle + 1, recycle_depth).to(self.output_dtype)
-            for cycle in range(recycle_depth)
-        ]
-        return torch.stack(passes)
+        """Build all passes' inputs together, preserving the single-pass projection's reduction order."""
+        config = self.config
+        batch, tokens = cath.shape[:2]
+        # After the first (zero) pass, all remaining counts above the final one-hot slot
+        # have identical inputs. The release has just one slot, even on six-pass steps.
+        if config.recycle_feature == "recycle_remaining":
+            distinct = min(recycle_depth, 1 + config.recycle_remaining_dim)
+            cycles = torch.arange(distinct, device=cath.device)
+            slots = distinct - 1 - cycles
+            columns = torch.arange(config.recycle_remaining_dim, device=cath.device)
+            recycle = (slots[:, None] == columns) & (cycles[:, None] != 0)
+        else:
+            # The scalar path rounds the Python quotient to FP32 before forming the sinusoid.
+            distinct = recycle_depth
+            cycles = torch.arange(1, distinct + 1, dtype=torch.float64, device=cath.device)
+            index = (cycles / RECYCLE_EMBEDDING_MAX_POSITIONS).float()
+            recycle = _time_embedding(index, config.time_embedding_dim, RECYCLE_EMBEDDING_MAX_POSITIONS)
+        features = torch.cat(
+            (
+                time[:, None].expand(distinct, batch, tokens, -1),
+                cath.expand(distinct, -1, -1, -1),
+                recycle[:, None, None].expand(-1, batch, tokens, -1),
+            ),
+            dim=-1,
+        ).to(self.dtype)
+        # Splitting the weights or folding passes into the GEMM's row count changes BF16 rounding.
+        projected = torch.stack([self.condition_projection(row * valid) for row in features.unbind()])
+        conditions = (projected * valid).to(self.output_dtype)
+        if distinct < recycle_depth:
+            repeated = conditions[1:2].expand(recycle_depth - distinct, -1, -1, -1)
+            conditions = torch.cat((conditions[:1], repeated, conditions[1:]))
+        return conditions
 
     def condition_stack(
         self,
@@ -976,13 +1003,15 @@ class RFProteinaRepresentationBuilder(nn.Module):
 
         # Match upstream evaluation order; coordinate-group randomization in
         # the single factory consumes the global random stream.
-        condition = self._condition_from(time, parts.cath, parts.valid, recycle_index, 1)
+        if recycle_depth > 1 and self.conditions_per_recycle_pass:
+            if recycle_index != 1:
+                # Keep the single-pass index validation for callers supplying an explicit index.
+                self._validate_recycle_index(self.config.recycle_feature, recycle_index, 1)
+            condition = self._conditions(time, parts.cath, parts.valid, recycle_depth)
+        else:
+            condition = self._condition_from(time, parts.cath, parts.valid, recycle_index, 1).to(self.output_dtype)
         single = self._single(static_features, state, self_conditioning, self_conditioning_active, padding_mask, parts)
         pair = self._pair(parts, state, time, self_conditioning, self_conditioning_active, out=pair_out)
-        condition = condition.to(self.output_dtype)
-        if recycle_depth > 1 and self.conditions_per_recycle_pass:
-            first = condition if recycle_index == 1 else None
-            condition = self._conditions(time, parts.cath, parts.valid, recycle_depth, first)
         return RFProteinaRepresentations(
             single=single.to(self.output_dtype),
             pair=pair.to(self.output_dtype),

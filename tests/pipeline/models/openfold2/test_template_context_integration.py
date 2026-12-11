@@ -188,7 +188,8 @@ def test_multimer_context_allows_zero_template_limit():
     assert not result["is_template_present"]
 
 
-def test_real_stage_specs_transform_and_derive_template_features():
+def test_real_stage_specs_transform_and_derive_template_features(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("BIOIR_OF2_GPU_RECYCLE", "0")
     parsed = InputParsed(
         input_id="real_stage_specs",
         polymers=[PolymerParsed(chain_id="Q", sequence="MR", msas=None, templates=[_template()])],
@@ -251,7 +252,8 @@ def test_real_stage_specs_transform_and_derive_template_features():
 
 
 @pytest.mark.parametrize("with_template", [False, True])
-def test_real_multimer_stage_specs_preserve_template_atom_mask(with_template):
+def test_real_multimer_stage_specs_preserve_template_atom_mask(with_template, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("BIOIR_OF2_GPU_RECYCLE", "0")
     parsed = InputParsed(
         input_id="real_multimer_stage_specs",
         polymers=[

@@ -314,6 +314,26 @@ def test_batched_starting_node_matches_the_unfused_layer(shape: tuple[int, int, 
     _assert_matches(actual, expected)
 
 
+@requires_kernel
+@pytest.mark.parametrize("batch", [2, 4])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_batched_ending_epilogue_replays_transposed_residual(batch: int, inplace: bool) -> None:
+    shape = SHAPES[0]
+    op = get_attn_epilogue_op(torch.bfloat16, *shape, has_bias=True)
+    mha, gate, weight, residual = _operands(shape, 7, 131, True, batch=batch)
+    bias = torch.randn(shape[-1], **BF16)
+    dest = residual if inplace else torch.empty_like(residual)
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph):
+        actual = op(mha, gate, weight, residual, dest, bias=bias)
+    assert actual is dest
+    for _ in range(2):
+        residual.normal_()
+        expected = _unfused(mha, gate, weight, residual, bias)
+        graph.replay()
+        _assert_matches(actual, expected)
+
+
 # (heads, head_dim, channels) of the biased output projections: OpenFold2's triangle and MSA attentions.
 BIAS_SHAPES = [(4, 32, 128), (8, 32, 256)]
 # The atom transformers' attention, whose update the adaLN-Zero output gate scales.
@@ -1013,3 +1033,16 @@ def test_token_epilogue_replays_from_a_cuda_graph(
     with torch.inference_mode():
         expected = op(*operands, bias=bias, output_gate=logits)
         assert torch.equal(_replayed(op, *operands, bias=bias, output_gate=logits), expected)
+
+
+def test_transposed_inplace_epilogue_declines_misaligned_batch_stride_before_writing() -> None:
+    op = AttnEpilogue(_NoKernel(), 4, 32, 128)
+    mha, gate, weight, residual = _operands(SHAPES[0], 3, 7, True, batch=2)
+    # Only the second batch's gate would be misaligned.
+    storage = torch.empty(gate.numel() + 1, **BF16)
+    stride = list(gate.contiguous().stride())
+    stride[0] += 1
+    gate = storage.as_strided(gate.shape, stride)
+    original = residual.clone()
+    assert op(mha, gate, weight, residual, residual) is None
+    assert torch.equal(residual, original)

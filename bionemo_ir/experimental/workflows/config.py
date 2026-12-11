@@ -46,6 +46,7 @@ from bionemo_ir.data.schemas import (
 )
 from bionemo_ir.data.schemas.design import is_annotated_or_atom_array
 from bionemo_ir.experimental.workflows.adapter import DEFAULT_ADAPTER, get_adapter
+from bionemo_ir.experimental.workflows.batching.config import OfflineBatchConfig
 from bionemo_ir.experimental.workflows.candidates import Candidate
 from bionemo_ir.experimental.workflows.collectors.registry import CollectorSpec
 from bionemo_ir.experimental.workflows.contracts import (
@@ -144,6 +145,13 @@ class ExecutionSpec(StrictModel):
         description="'pipelined' runs CPU stages on threads beside the engine; 'inline' runs every stage in "
         "turn on the calling thread, for a workflow nested in another program; 'ray' runs on Ray Data.",
     )
+    prefetch_workers: NonBoolInt = Field(
+        default=1, ge=1, description="CPU preparation workers. Multiple workers run in separate processes."
+    )
+    max_prefetch_host_bytes: NonBoolInt | None = Field(
+        default=None, ge=1, description="Maximum queued prepared array bytes. A larger request queues alone."
+    )
+    pin_memory: bool = Field(default=False, description="Stage prepared IPC buffers in pinned host memory for CUDA.")
     prefetch: NonBoolInt = Field(default=2, ge=1, description="Requests prepared ahead of the engine ('pipelined').")
     batch_size: NonBoolInt = Field(default=1, ge=1, description="Rows per batch handed to each stage.")
     concurrency: int | tuple[int, int] = Field(
@@ -160,6 +168,19 @@ class ExecutionSpec(StrictModel):
     should_continue_on_error: bool = Field(
         default=False, description="Report a failed request on its result instead of raising."
     )
+    batching: OfflineBatchConfig | None = Field(
+        default=None,
+        description="Optional memory-aware offline batching config (pass True for device-scaled defaults).",
+    )
+
+    @field_validator("batching", mode="before")
+    @classmethod
+    def _coerce_batching(cls, value: Any) -> Any:
+        if value is False or value is None:
+            return None
+        if value is True:
+            return OfflineBatchConfig()
+        return value
 
     @field_validator("concurrency", mode="before")
     @classmethod

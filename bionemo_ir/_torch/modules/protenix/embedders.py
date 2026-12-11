@@ -83,6 +83,8 @@ class ProtenixInputFeatureEmbedder(nn.Module):
             input_feature_dict["v_lm"],
             input_feature_dict["pad_info"],
             attn_metadata=attn_metadata,
+            atom_mask=input_feature_dict.get("atom_mask"),
+            n_token=input_feature_dict["restype"].shape[-2],
         )
 
         batch_shape = input_feature_dict["restype"].shape[:-1]

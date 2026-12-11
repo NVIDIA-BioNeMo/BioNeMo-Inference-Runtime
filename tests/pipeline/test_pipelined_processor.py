@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import pickle
 import signal
 import subprocess
 import sys
@@ -802,3 +803,211 @@ def test_batched_collector_stage_emits_single_row_array_slices(workers: str) -> 
         assert row["value"] == exp["value"]
         assert row["score"] == exp["score"]
         assert row["features"] == exp["features"]
+
+
+def test_prefetch_budget_blocks_until_oversized_batch_consumed() -> None:
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    from bionemo_ir.experimental.workflows.processor.pipelined import _PrefetchBudget
+
+    budget = _PrefetchBudget(8)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # A later small item cannot block the oversized head of the queue.
+        later = pool.submit(budget.acquire, 1, 5)
+        try:
+            assert budget.acquire(0, 13)
+            with pytest.raises(TimeoutError):
+                later.result(timeout=0.05)
+            budget.release(13)
+            assert later.result(timeout=5)
+            assert budget.acquire(2, 3)
+            assert budget.queued.value == 8
+            assert budget.peak.value == 13
+        finally:
+            budget.close()
+
+
+def test_prefetch_process_workers_preserve_order_and_seed_across_calls() -> None:
+    cfg = ProcessorConfig(prefetch_workers=2, max_prefetch_host_bytes=1)
+    expected = SerialProcessor(cfg, _stages())(_records(5))
+    with PipelinedSerialProcessor(cfg, _stages(), prefetch=4) as pipe:
+        for _ in range(2):
+            rows = pipe(_records(5))
+            assert _comparable(rows) == _comparable(expected)
+            assert len({r["prologue_pid"] for r in rows}) == 2
+
+
+def test_prefetch_worker_error_closes_blocked_producers() -> None:
+    cfg = ProcessorConfig(prefetch_workers=2, max_prefetch_host_bytes=1)
+    with PipelinedSerialProcessor(cfg, _stages(raise_on=2), prefetch=4) as pipe:
+        with pytest.raises(RuntimeError, match="engine failure"):
+            pipe(_records(6))
+        assert pipe._prologue is None
+
+
+@pytest.mark.parametrize(
+    "pin", [False, pytest.param(True, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))]
+)
+def test_unpack_stages_shared_storage_before_h2d(pin: bool) -> None:
+    data = torch.arange(119)
+    payload = _pack_batch({"__data__": [{"x": data, "y": data.numpy()}]})
+    _, shared = payload["__shared_tensors__"]
+    assert shared.is_shared()
+    row = _unpack_batch(payload, pin_memory=pin)["__data__"][0]
+    shared.zero_()
+    for value in row.values():
+        staged = torch.as_tensor(value)
+        assert torch.equal(staged, data)
+        assert not staged.is_shared()
+        assert staged.is_pinned() == pin
+        if pin:
+            assert torch.equal(staged.to("cuda", non_blocking=True).cpu(), data)
+
+
+def test_prefetch_worker_initialization_error_reaches_consumer() -> None:
+    cfg = ProcessorConfig(prefetch_workers=2, max_prefetch_host_bytes=32)
+    stages = _stages()
+    stages[0] = StatefulStage(fn=_FailingPrepareUDF)
+    with PipelinedSerialProcessor(cfg, stages, prefetch=2) as pipe:
+        with pytest.raises(RuntimeError, match="no CCD"):
+            pipe(_records(2))
+
+
+def test_unpack_stages_nested_tensors_sent_by_the_process_queue() -> None:
+    shared = torch.arange(8).share_memory_()
+    batch = {"__data__": [{"items": [{"index": shared}]}]}
+    restored = _unpack_batch(batch)["__data__"][0]["items"][0]["index"]
+    assert torch.equal(restored, shared)
+    assert not restored.is_shared()
+
+
+class _UnpicklableOutputUDF(StatefulStageUDF):
+    async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {**row, "bad": lambda value: value}
+
+
+def test_process_worker_submit_serialization_error_aborts_without_hanging() -> None:
+    cfg = ProcessorConfig(prefetch_workers=2)
+    records = _records(2)
+    records[1]["unpicklable"] = lambda value: value
+    with PipelinedSerialProcessor(cfg, _stages(), prefetch=2) as pipe:
+        with pytest.raises((AttributeError, TypeError, pickle.PicklingError)):
+            pipe(records)
+        assert pipe._prologue is None
+
+
+def test_process_worker_result_serialization_error_reports_and_aborts() -> None:
+    cfg = ProcessorConfig(prefetch_workers=2)
+    stages = _stages()
+    stages[0] = StatefulStage(fn=_UnpicklableOutputUDF)
+    with PipelinedSerialProcessor(cfg, stages, prefetch=2) as pipe:
+        with pytest.raises(RuntimeError, match="stage worker failed"):
+            pipe(_records(2))
+        assert pipe._prologue is None
+
+
+@pytest.mark.parametrize("include_prologue", [False, True])
+def test_collector_path_batches_device_windows_and_streams_epilogue(include_prologue: bool) -> None:
+    first_window_written = threading.Event()
+    device_batch_sizes: list[int] = []
+    writer_batches: list[list[str]] = []
+
+    class _GatedCollectorUDF(StatefulStageUDF):
+        async def udf_for_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+            ids = list(batch[StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN])
+            if "r2" in ids:
+                assert first_window_written.wait(timeout=5.0), (
+                    "epilogue never received first window before next collect"
+                )
+            return {**batch, "collected": [f"c:{rid}" for rid in ids]}
+
+    class _PassPrologueUDF(StatefulStageUDF):
+        async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+            return {**row, "prepped": f"p:{row['collected']}"}
+
+    class _WindowedDeviceUDF(StatefulStageUDF):
+        pack_output = False
+
+        async def udf_for_rows(self, rows: list[dict[str, Any]]):
+            device_batch_sizes.append(len(rows))
+            for row in rows:
+                yield {**row, "device": f"d:{row.get('prepped', row['collected'])}"}
+
+    class _StreamingWriterUDF(StatefulStageUDF):
+        pack_output = False
+
+        async def udf_for_rows(self, rows: list[dict[str, Any]]):
+            ids = [str(row[StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN]) for row in rows]
+            writer_batches.append(ids)
+            if set(ids) == {"r0", "r1"}:
+                first_window_written.set()
+            for row in rows:
+                yield {**row, "written": f"w:{row['device']}"}
+
+    stages = [
+        StatefulStage(fn=_GatedCollectorUDF, batched_input=True, compute_by_rows=False, batch_size=2),
+        *([StatefulStage(fn=_PassPrologueUDF)] if include_prologue else []),
+        StatefulStage(fn=_WindowedDeviceUDF, map_batches_kwargs={"num_gpus": 1}),
+        StatefulStage(fn=_StreamingWriterUDF),
+    ]
+    records = [{StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN: f"r{idx}", "value": idx} for idx in range(4)]
+    config = ProcessorConfig(model_source="test")
+    with PipelinedSerialProcessor(
+        config, stages, workers="thread", prefetch=2, device_window_size=2, stream_epilogue=True
+    ) as processor:
+        outputs = processor(records)
+
+    assert device_batch_sizes == [2, 2]
+    assert writer_batches == [["r0", "r1"], ["r2", "r3"]]
+    assert [row[StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN] for row in outputs] == ["r0", "r1", "r2", "r3"]
+    assert first_window_written.is_set()
+
+
+@pytest.mark.parametrize("include_prologue", [False, True])
+def test_collector_path_runs_partial_windows_when_collector_blocked_on_credits(include_prologue: bool) -> None:
+    device_batch_sizes: list[int] = []
+
+    class _SmallWindowCollectorUDF(StatefulStageUDF):
+        async def udf_for_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+            values = list(batch["value"])
+            return {**batch, "collected": [val + 10 for val in values]}
+
+    class _PassPrologueUDF(StatefulStageUDF):
+        async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+            return {**row, "prepped": row["collected"] + 100}
+
+    class _WindowedDeviceUDF(StatefulStageUDF):
+        pack_output = False
+
+        async def udf_for_rows(self, rows: list[dict[str, Any]]):
+            device_batch_sizes.append(len(rows))
+            for row in rows:
+                yield {**row, "done": row.get("prepped", row["collected"]) + 1000}
+
+    class _WriterUDF(StatefulStageUDF):
+        pack_output = False
+
+        async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
+            return {**row, "written": True}
+
+    # Collector window_size=2 < device_window_size=4: after emitting 2 rows, collector blocks waiting
+    # for device credits; partial windows must run so credits return and no deadlock occurs.
+    stages = [
+        StatefulStage(fn=_SmallWindowCollectorUDF, batched_input=True, compute_by_rows=False, batch_size=2),
+        *([StatefulStage(fn=_PassPrologueUDF)] if include_prologue else []),
+        StatefulStage(fn=_WindowedDeviceUDF, map_batches_kwargs={"num_gpus": 1}),
+        StatefulStage(fn=_WriterUDF),
+    ]
+    records = [{StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN: f"r{idx}", "value": idx} for idx in range(5)]
+    config = ProcessorConfig(model_source="test")
+    with PipelinedSerialProcessor(
+        config, stages, workers="thread", prefetch=2, device_window_size=4, stream_epilogue=True
+    ) as processor:
+        outputs = processor(records)
+
+    assert sum(device_batch_sizes) == 5
+    assert all(1 <= size <= 2 for size in device_batch_sizes)
+    assert [row[StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN] for row in outputs] == [f"r{idx}" for idx in range(5)]
+    expected_offset = 1110 if include_prologue else 1010
+    assert [row["done"] for row in outputs] == [idx + expected_offset for idx in range(5)]
+    assert all(row["written"] is True for row in outputs)

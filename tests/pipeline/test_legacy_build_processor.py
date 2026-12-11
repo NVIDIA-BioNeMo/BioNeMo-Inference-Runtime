@@ -118,6 +118,9 @@ def test_legacy_signatures_preserved() -> None:
 
     expected_fields = {
         "batch_size",
+        "prefetch_workers",
+        "max_prefetch_host_bytes",
+        "pin_memory",
         "accelerator_type",
         "concurrency",
         "model_source",

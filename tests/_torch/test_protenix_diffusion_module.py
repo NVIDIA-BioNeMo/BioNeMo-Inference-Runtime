@@ -468,6 +468,46 @@ def _sampler_inputs(device: torch.device, sc: Scenario, module):
 
 
 @pytest.mark.parametrize("use_cache", [False, True])
+def test_diffusion_ignores_masked_atom_values(use_cache: bool) -> None:
+    from bionemo_ir._torch.layers.sequence_local_atom import build_local_attn_metadata
+    from bionemo_ir._torch.modules.protenix.atom_attention import atom_windows
+
+    torch.manual_seed(42)
+    sc = Scenario(dtype="float32", z_pair_dtype="float32")
+    model = ProtenixDiffusionModule(_build_config(sc)).cuda().eval()
+    batch, s_inputs, s, z = _sampler_inputs(torch.device("cuda"), sc, model)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.normal_(std=0.02)
+    physical = torch.arange(sc.n_atom, device=s.device)[None, :] < sc.n_atom - 7
+    batch["atom_mask"] = physical
+    batch["ref_space_uid"] = batch["atom_to_token_idx"].clone()
+    batch["ref_mask"][:, 0] = 0  # A physical atom without a reference position.
+    batch["token_mask"] = torch.ones_like(s_inputs[..., 0])
+    coords = torch.randn(1, 3, sc.n_atom, 3, device=s.device)
+    level = coords.new_ones(1, 1)
+    meta = build_local_attn_metadata(sc.n_queries, sc.n_keys)
+
+    def run(features: dict, x: torch.Tensor) -> torch.Tensor:
+        features = {
+            **features,
+            **atom_windows(features["ref_pos"], features["ref_space_uid"], meta, sc.n_queries, sc.n_keys, physical),
+        }
+        cache = model.prepare_cache(features, s_inputs, s, z) if use_cache else None
+        return model(x, level, features, s_inputs, s, z, cache=cache)[..., physical[0], :]
+
+    with torch.inference_mode():
+        ref = run(batch, coords)
+        changed = {
+            **batch,
+            "ref_pos": batch["ref_pos"].masked_fill(~physical[..., None], 19),
+            "atom_to_token_idx": batch["atom_to_token_idx"].masked_fill(~physical, -7),
+        }
+        actual = run(changed, coords.masked_fill(~physical[:, None, :, None], -14))
+    torch.testing.assert_close(actual, ref, atol=1e-5, rtol=1e-6)
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
 def test_sampler_respects_seed(use_cache: bool) -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
@@ -616,6 +656,7 @@ def test_token_conditioning_matches_layers() -> None:
         check_layers()
 
 
+@pytest.mark.parametrize("backend", ["CuTeDSL", "SDPA"])
 @pytest.mark.parametrize("batch_size", [1, 2])
 @pytest.mark.parametrize("use_cache", [False, True], ids=["uncached", "cached"])
 @pytest.mark.parametrize(
@@ -628,12 +669,13 @@ def test_token_conditioning_matches_layers() -> None:
     ],
     ids=["fp32_bf16_tokens", "fp32_bf16_score"],
 )
-def test_shared_noise_level_matches_per_sample_levels(sc: Scenario, use_cache: bool, batch_size: int) -> None:
+def test_shared_noise_level_matches_per_sample_levels(
+    sc: Scenario, use_cache: bool, batch_size: int, backend: str
+) -> None:
     """A ``[B, 1]`` noise level (the sampler shares one level across its samples) denoises as that
     level expanded to ``[B, S]``, with and without the rollout cache and for a batch of two. The token
-    transformer runs on CuTeDSL, the production backend (SDPA cannot broadcast a ``[B, H, N, N]`` pair
-    bias over ``B * S`` folded samples when ``B > 1``, on either level shape)."""
-    skip_if_cutedsl("CuTeDSL", "pairwise_attention")
+    transformer runs on both backends."""
+    skip_if_cutedsl(backend, "pairwise_attention")
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(0)
@@ -642,7 +684,7 @@ def test_shared_noise_level_matches_per_sample_levels(sc: Scenario, use_cache: b
     B, S = batch_size, 3
     config = _build_config(sc)
     config = config.model_copy(
-        update={"token_transformer_config": _token_tc(sc, sc.token_dtype or sc.dtype, backend="CuTeDSL")}
+        update={"token_transformer_config": _token_tc(sc, sc.token_dtype or sc.dtype, backend=backend)}
     )
     module = ProtenixDiffusionModule(config).to(device).eval()
     with torch.no_grad():
@@ -657,6 +699,11 @@ def test_shared_noise_level_matches_per_sample_levels(sc: Scenario, use_cache: b
     if B > 1:
         batch = {k: v if k == "pad_info" else v.expand(B, *v.shape[1:]).contiguous() for k, v in batch.items()}
         s_inputs, s_trunk, z_trunk = (x.expand(B, *x.shape[1:]).contiguous() for x in (s_inputs, s_trunk, z_trunk))
+    batch["token_mask"] = torch.ones_like(s_inputs[..., 0])
+    batch["token_mask"][0, -1] = 0
+    # Restrict an edge between two physical tokens independently of token padding.
+    batch["pair_mask"] = torch.ones(B, sc.n_token, sc.n_token, dtype=torch.bool, device=device)
+    batch["pair_mask"][0, 0, 1] = False
     # Different rows per batch element, so a broadcast across the batch would show.
     s_inputs = s_inputs * 0.1 * torch.arange(1, B + 1, device=device).view(B, 1, 1)
     s_trunk = s_trunk * 0.1
@@ -667,8 +714,21 @@ def test_shared_noise_level_matches_per_sample_levels(sc: Scenario, use_cache: b
     with torch.inference_mode():
         cache = module.prepare_cache(batch, s_inputs, s_trunk, z_trunk) if use_cache else None
         # The per-sample levels first: the path every caller had before the shared level.
-        per_sample = module(x_noisy, level.expand(B, S), batch, s_inputs, s_trunk, z_trunk, cache=cache)
-        shared = module(x_noisy, level, batch, s_inputs, s_trunk, z_trunk, cache=cache)
+        per_sample = module(x_noisy, level.expand(B, S).contiguous(), batch, s_inputs, s_trunk, z_trunk, cache=cache)
+        shapes = []
+
+        def record_conditioning(_, args, kwargs):
+            shapes.append(args[1].shape)
+            for bias in kwargs["prepared_pair_biases"]:
+                assert (bias[0, :, 0, 1] == torch.finfo(bias.dtype).min).all()
+                assert (bias[0, :, 0, 0] > torch.finfo(bias.dtype).min).all()
+
+        hook = module.diffusion_transformer.register_forward_pre_hook(record_conditioning, with_kwargs=True)
+        try:
+            shared = module(x_noisy, level, batch, s_inputs, s_trunk, z_trunk, cache=cache)
+        finally:
+            hook.remove()
+        assert shapes[0].numel() == B * sc.n_token * s_trunk.shape[-1]
 
     assert shared.shape == per_sample.shape == (B, S, sc.n_atom, 3)
     assert torch.isfinite(shared).all()

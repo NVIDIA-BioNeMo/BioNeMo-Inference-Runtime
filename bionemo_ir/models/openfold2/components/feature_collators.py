@@ -31,7 +31,6 @@ from .common import (
     gumbel_max_sample_indices,
     make_one_hot,
     shaped_categorical,
-    unsorted_segment_sum,
 )
 
 logger = logging.getLogger(__name__)
@@ -63,7 +62,7 @@ class SampleMsa(FeatureCollatorBase):
             g = torch.Generator(device=features["msa"].device)
             g.manual_seed(seed)
 
-        shuffled = torch.randperm(num_seq - 1, generator=g) + 1
+        shuffled = torch.randperm(num_seq - 1, generator=g, device=features["msa"].device) + 1
         index_order = torch.cat((torch.tensor([0], device=shuffled.device), shuffled), dim=0)
         num_sel = min(max_seq, num_seq)
         sel_seq, not_sel_seq = torch.split(index_order, [num_sel, num_seq - num_sel])
@@ -153,70 +152,116 @@ class MakeMaskedMsa(FeatureCollatorBase):
         return features
 
 
+_EXTRA_MSA_CHUNK_BYTES = 32 << 20
+
+
+def _extra_msa_chunk_rows(num_extra: int, num_res: int, *, channels: int = 23) -> int:
+    if num_extra <= 0:
+        return 1
+    row_bytes = max(1, num_res * channels * 4)
+    return max(1, min(num_extra, _EXTRA_MSA_CHUNK_BYTES // row_bytes))
+
+
 class NearestNeighborClusters(FeatureCollatorBase):
-    def __init__(self, config: BaseConfig | None = None, gap_agreement_weight: float = 0.0, **kwargs):
+    def __init__(
+        self,
+        config: BaseConfig | None = None,
+        gap_agreement_weight: float = 0.0,
+        chunk_size: int | None = None,
+        **kwargs,
+    ):
         super().__init__(config, **kwargs)
         self.gap_agreement_weight = gap_agreement_weight
+        self.chunk_size = chunk_size
 
     def is_enabled(self) -> bool:
         return self.config.msa_cluster_features
 
     def __call__(self, features: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
+        msa = features["msa"]
         weights = torch.cat(
             [
-                torch.ones(21, device=features["msa"].device),
-                self.gap_agreement_weight * torch.ones(1, device=features["msa"].device),
-                torch.zeros(1, device=features["msa"].device),
+                torch.ones(21, device=msa.device),
+                self.gap_agreement_weight * torch.ones(1, device=msa.device),
+                torch.zeros(1, device=msa.device),
             ],
             0,
         )
 
         # Make agreement score as weighted Hamming distance
-        msa_one_hot = make_one_hot(features["msa"], 23)
-        sample_one_hot = features["msa_mask"][:, :, None] * msa_one_hot
-        extra_msa_one_hot = make_one_hot(features["extra_msa"], 23)
-        extra_one_hot = features["extra_msa_mask"][:, :, None] * extra_msa_one_hot
-
+        sample_one_hot = features["msa_mask"][:, :, None] * make_one_hot(msa, 23)
         num_seq, num_res, _ = sample_one_hot.shape
-        extra_num_seq, _, _ = extra_one_hot.shape
+        weighted_sample_t = torch.reshape(sample_one_hot * weights, [num_seq, num_res * 23]).transpose(0, 1)
+        del sample_one_hot
+
+        extra_msa = features["extra_msa"]
+        extra_msa_mask = features["extra_msa_mask"]
+        extra_num_seq = extra_msa.shape[0]
+        assignment = torch.empty(extra_num_seq, dtype=torch.int64, device=extra_msa.device)
+        chunk_rows = self.chunk_size or _extra_msa_chunk_rows(extra_num_seq, num_res)
 
         # Compute tf.einsum('mrc,nrc,c->mn', sample_one_hot, extra_one_hot, weights)
-        # in an optimized fashion to avoid possible memory or computation blowup.
-        agreement = torch.matmul(
-            torch.reshape(extra_one_hot, [extra_num_seq, num_res * 23]),
-            torch.reshape(sample_one_hot * weights, [num_seq, num_res * 23]).transpose(0, 1),
-        )
+        # in row chunks to avoid materializing a full [extra_rows, num_res, 23] tensor.
+        for start in range(0, extra_num_seq, chunk_rows):
+            stop = min(start + chunk_rows, extra_num_seq)
+            chunk_one_hot = make_one_hot(extra_msa[start:stop], 23).to(dtype=weighted_sample_t.dtype)
+            chunk_one_hot.mul_(extra_msa_mask[start:stop, :, None])
+            agreement = torch.matmul(
+                torch.reshape(chunk_one_hot, [stop - start, num_res * 23]),
+                weighted_sample_t,
+            )
+            assignment[start:stop] = torch.argmax(agreement, dim=1).to(torch.int64)
+            del chunk_one_hot, agreement
 
         # Assign each sequence in the extra sequences to the closest MSA sample
-        features["extra_cluster_assignment"] = torch.argmax(agreement, dim=1).to(torch.int64)
+        features["extra_cluster_assignment"] = assignment
 
         return features
 
 
 class SummarizeClusters(FeatureCollatorBase):
-    def __init__(self, config: BaseConfig | None = None, **kwargs):
+    def __init__(self, config: BaseConfig | None = None, chunk_size: int | None = None, **kwargs):
         super().__init__(config, **kwargs)
+        self.chunk_size = chunk_size
 
     def is_enabled(self) -> bool:
         return self.config.msa_cluster_features
 
     def __call__(self, features: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
         """Produce profile and deletion_matrix_mean within each cluster."""
-        num_seq = features["msa"].shape[0]
+        msa = features["msa"]
+        num_seq, num_res = msa.shape
+        extra_msa = features["extra_msa"]
+        extra_mask = features["extra_msa_mask"]
+        extra_del = features["extra_deletion_matrix"]
+        assignment = features["extra_cluster_assignment"]
+        extra_num_seq = extra_msa.shape[0]
 
-        def csum(x):
-            return unsorted_segment_sum(x, features["extra_cluster_assignment"], num_seq)
+        mask_counts = 1e-6 + features["msa_mask"]  # Include center
+        msa_sum = make_one_hot(msa, 23)  # Original sequence
+        del_sum = features["deletion_matrix"].clone()  # Original sequence
 
-        mask = features["extra_msa_mask"]
-        mask_counts = 1e-6 + features["msa_mask"] + csum(mask)  # Include center
+        chunk_rows = self.chunk_size or _extra_msa_chunk_rows(extra_num_seq, num_res)
+        for start in range(0, extra_num_seq, chunk_rows):
+            stop = min(start + chunk_rows, extra_num_seq)
+            chunk_len = stop - start
+            chunk_assign = assignment[start:stop]
+            chunk_mask = extra_mask[start:stop]
+            idx_2d = chunk_assign[:, None].expand(chunk_len, num_res)
+            idx_3d = chunk_assign[:, None, None].expand(chunk_len, num_res, 23)
 
-        msa_sum = csum(mask[:, :, None] * make_one_hot(features["extra_msa"], 23))
-        msa_sum += make_one_hot(features["msa"], 23)  # Original sequence
+            mask_counts.scatter_add_(0, idx_2d, chunk_mask.to(dtype=mask_counts.dtype))
+
+            chunk_one_hot = make_one_hot(extra_msa[start:stop], 23).to(dtype=msa_sum.dtype)
+            chunk_one_hot.mul_(chunk_mask[:, :, None])
+            msa_sum.scatter_add_(0, idx_3d, chunk_one_hot)
+            del chunk_one_hot
+
+            del_sum.scatter_add_(0, idx_2d, (chunk_mask * extra_del[start:stop]).to(dtype=del_sum.dtype))
+
         features["cluster_profile"] = msa_sum / mask_counts[:, :, None]
         del msa_sum
 
-        del_sum = csum(mask * features["extra_deletion_matrix"])
-        del_sum += features["deletion_matrix"]  # Original sequence
         features["cluster_deletion_mean"] = del_sum / mask_counts
         del del_sum
 
@@ -234,7 +279,9 @@ class CropExtraMsa(FeatureCollatorBase):
     def __call__(self, features: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
         num_seq = features["extra_msa"].shape[0]
         num_sel = min(self.config.max_extra_msa, num_seq)
-        select_indices = torch.randperm(num_seq, generator=_torch_generator())[:num_sel]
+        select_indices = torch.randperm(num_seq, generator=_torch_generator(), device=features["extra_msa"].device)[
+            :num_sel
+        ]
         for k in MSA_FEATURE_NAMES:
             if "extra_" + k in features:
                 features["extra_" + k] = torch.index_select(features["extra_" + k], 0, select_indices)

@@ -254,3 +254,17 @@ def test_euler_update_scalar_matches_tensor(device: str, sigma_hat: float, sigma
         x_noisy, x_denoised, torch.tensor(sigma_hat, device=device), torch.tensor(sigma_next, device=device), 1.5
     )
     torch.testing.assert_close(fused, reference, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel requires a GPU")
+@pytest.mark.parametrize("size", [0, 17, 3001])
+def test_tensor_euler_keeps_each_fp32_rounding(size: int) -> None:
+    from bionemo_ir._torch.sampling.edm import edm_euler_update
+
+    x, denoised = torch.randn(2, size, 3, device="cuda")
+    schedule = torch.tensor([2560.0, 7.123, 0.004, 0.0], device="cuda")
+    for sigma_hat, sigma_next in zip(schedule[:-1], schedule[1:], strict=True):
+        direction = (x - denoised) / sigma_hat
+        expected = x + 1.5 * (sigma_next - sigma_hat) * direction
+        actual = edm_euler_update(x, denoised, sigma_hat, sigma_next, 1.5)
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

@@ -298,6 +298,8 @@ class _StubTrunk(nn.Module):
         s_inputs: torch.Tensor,
         s_init: torch.Tensor,
         z_init: torch.Tensor,
+        pair_mask: torch.Tensor | None = None,
+        token_mask: torch.Tensor | None = None,
         num_cycles: int = 1,
         generator: torch.Generator | None = None,
         row_generator: torch.Generator | None = None,

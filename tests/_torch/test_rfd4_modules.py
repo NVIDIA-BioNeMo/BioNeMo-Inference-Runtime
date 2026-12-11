@@ -17,8 +17,10 @@ import collections
 import datetime
 import inspect
 import math
+import os
 import pickle
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -376,6 +378,28 @@ def test_sequence_probability_representation_matches_340k_widths() -> None:
     assert config.supports_nucleic_acid_secondary_structure
 
 
+@pytest.mark.parametrize("has_annotation", [False, True])
+def test_rasa_in_packed_single_features_uses_upstream_bins(has_annotation: bool) -> None:
+    """An exposed atom has bin 3. Masked atoms and missing annotations have bin 0."""
+    config = RFProteinaRepresentationConfig(input_schema="latest", latent_dim=4)
+    builder = RFProteinaRepresentationBuilder(config, _small_config())
+    padding = torch.ones(1, 2, dtype=torch.bool)
+    atom_mask = torch.zeros(1, 2, 37, dtype=torch.bool)
+    atom_mask[0, 0, :4] = True
+    features = {"token_type": torch.zeros_like(padding, dtype=torch.long), "atom37_mask": atom_mask}
+    expected = torch.zeros_like(atom_mask, dtype=builder.dtype)
+    if has_annotation:
+        values = torch.full(atom_mask.shape, 3, dtype=torch.int16)
+        values[0, 0, :4] = torch.arange(4)
+        features[representation_builder.CONDITION_RASA] = values
+        expected[0, 0, :4] = torch.arange(4)
+
+    packed, _, _ = builder._single_static(features, padding)
+    # Token type, residue type, and two xyz-plus-mask atom37 features precede RASA.
+    offset = config.token_type_embedding_dim + config.num_conditional_residue_types + 2 * 37 * 4
+    torch.testing.assert_close(packed[..., offset : offset + 37], expected, rtol=0, atol=0)
+
+
 def _sequence_probability_batch(device: torch.device) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict]:
     tokens = 3
     probabilities = {
@@ -518,6 +542,27 @@ def test_remaining_pass_conditioning_counts_down_and_saturates(width: int) -> No
         stacked = builder.condition_stack(static, times, static["padding_mask"], recycle_depth=3)
     torch.testing.assert_close(stacked[0], first)
     assert not torch.allclose(stacked[1], stacked[2])
+
+
+@pytest.mark.parametrize(("feature", "width", "distinct"), [("recycle_index", 2, 6), ("recycle_remaining", 3, 4)])
+def test_condition_stack_preserves_each_pass_projection(feature: str, width: int, distinct: int) -> None:
+    config = RFProteinaRepresentationConfig(
+        input_schema="sequence_probability", latent_dim=4, recycle_conditioning=feature, recycle_remaining_dim=width
+    )
+    builder = RFProteinaRepresentationBuilder(config, _small_config(dtype="bfloat16")).cuda()
+    tokens = 17
+    static = {"condition_cath-label_1_residue": torch.randint(-1, 4, (2, tokens, 3), device="cuda")}
+    mask = torch.rand(2, tokens, device="cuda") > 0.2
+    times = {name: torch.rand(2, device="cuda") for name in ("bb_ca", "local_latents")}
+    with torch.inference_mode():
+        expected = torch.stack([builder._condition(static, times, mask, i + 1, 6) for i in range(6)]).bfloat16()
+        with patch.object(
+            builder.condition_projection, "forward", wraps=builder.condition_projection.forward
+        ) as project:
+            stack = builder.condition_stack(static, times, mask, 6)
+    assert project.call_count == distinct
+    assert torch.equal(stack, expected)
+    assert torch.count_nonzero(stack[:, ~mask]) == 0
 
 
 def test_absolute_coordinates_use_finite_values_when_the_mask_is_absent() -> None:
@@ -1861,6 +1906,62 @@ def test_masked_pair_pads_and_masks_in_one_pass() -> None:
         assert all(torch.equal(buffer, expected) for buffer in buffers)
 
 
+@pytest.mark.parametrize("backend", ["CuTeDSL", "SDPA"])
+def test_gb300_fork_replays_match_single_stream(backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    if SM_VERSION != 103:
+        pytest.skip("the attention fork is tuned on SM103")
+    monkeypatch.setenv("BIOIR_RFD4_FORK_ATTN", "1")
+    torch.manual_seed(43)
+    config = RFProteinaTrunkConfig(num_layers=2, pairwise_attention_backend=backend)
+    trunk = LocalLatentsTransformer(config).cuda().eval()
+    init_module_weights(trunk)
+    options = {"device": "cuda", "dtype": trunk.dtype}
+    mask = torch.arange(116, device="cuda")[None] < 113
+    single = torch.randn(1, 116, config.token_dim, **options)
+    pair = torch.randn(1, 116, 116, config.pair_dim, **options)
+    condition = torch.randn(3, 1, 116, config.condition_dim, **options)
+
+    def evaluate(raw: torch.Tensor) -> torch.Tensor:
+        return trunk.forward_features(single, pair, raw, mask, recycle_depth=3, return_pair=False)[0]
+
+    streams = []
+
+    def observe_projection(_module: nn.Module, _args: tuple) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            streams.append(torch.cuda.current_stream())
+
+    hook = trunk.transformer_layers[1].mha.in_proj.register_forward_pre_hook(observe_projection)
+    with torch.inference_mode():
+        with graph_runtime.eager_graphs():
+            reference = evaluate(condition)
+            changed = evaluate(condition.flip(0))
+        for enabled in (False, True):
+            trunk.trunk_graph.reset()
+            monkeypatch.setattr(trunk, "_fork_attention", enabled)
+            streams.clear()
+            held = evaluate(condition)
+            updated = evaluate(condition.flip(0))
+            tracker = trunk.trunk_graph.tracker
+            (state,) = tracker.graph_state_by_key.values()
+            assert len(streams) == 1 and (streams[0] != state.warmup_stream) == enabled
+            assert tracker.execution_counts["capture"] == 1 and tracker.execution_counts["replay"] == 5
+            assert not tracker.fallback_to_eager_by_key
+            assert torch.equal(held, reference) and torch.equal(updated, changed)
+    hook.remove()
+
+
+def test_release_bundle_folds_each_trimul_once() -> None:
+    bundle = os.getenv("RFPROTEINA_BUNDLE")
+    if SM_VERSION != 103 or not bundle:
+        pytest.skip("requires a local release bundle and the GB300 TriMul chain")
+    from bionemo_ir._torch.layers import triangle_nodes
+
+    with patch.object(triangle_nodes, "fold_input_weights", wraps=triangle_nodes.fold_input_weights) as fold:
+        model = RFProteina.from_bundle(bundle, device="cuda")
+    nodes = [node for node in model.modules() if isinstance(node, TriangleMultiplicationNode) and node.kf_available]
+    assert nodes and fold.call_count == len(nodes)
+
+
 def test_captured_trunk_passes_leave_the_next_pair_in_their_static_buffer(
     monkeypatch: pytest.MonkeyPatch, graph_copies: list
 ) -> None:
@@ -1883,7 +1984,7 @@ def test_captured_trunk_passes_leave_the_next_pair_in_their_static_buffer(
 
     def record(*args, **kwargs):
         single, pair = region_forward(*args, **kwargs)
-        returned.append(pair)
+        returned.append((single, pair))
         return single, pair
 
     monkeypatch.setattr(graphed.trunk_graph, "forward", record)
@@ -1894,9 +1995,10 @@ def test_captured_trunk_passes_leave_the_next_pair_in_their_static_buffer(
     tracker = graphed.trunk_graph.tracker
     assert tracker.execution_counts["replay"] >= 6 and not tracker.fallback_to_eager_by_key
     (state,) = tracker.graph_state_by_key.values()
-    buffer = state.static_input_kwargs["pair"]
-    assert all(pair is buffer for pair in returned)
-    assert not any(src is buffer for src in graph_copies), "a pass copied the pair it was handed back"
+    for index, name in enumerate(("single", "pair")):
+        buffer = state.static_input_kwargs[name]
+        assert all(outputs[index] is buffer for outputs in returned)
+        assert not any(src is buffer for src in graph_copies), f"a pass copied its own {name} buffer"
     torch.testing.assert_close(calls[-1], calls[-2], atol=0, rtol=0)
     torch.testing.assert_close(calls[-1], expected, atol=1e-5, rtol=1e-4)
 

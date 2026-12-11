@@ -49,7 +49,9 @@ def compute_tm(
     **kwargs,
 ) -> torch.Tensor:
     if residue_weights is None:
-        residue_weights = logits.new_ones(logits.shape[-2])
+        residue_weights = logits.new_ones(logits.shape[-2], dtype=torch.float32)
+    else:
+        residue_weights = residue_weights.to(device=logits.device, dtype=torch.float32)
 
     boundaries = torch.linspace(0, max_bin, steps=(no_bins - 1), device=logits.device)
 
@@ -74,6 +76,17 @@ def tm_from_expected(
     eps: float = 1e-8,
 ) -> torch.Tensor:
     """Reduce expected TM terms using OF2 residue weights and alignment selection."""
+    residue_weights = residue_weights.to(device=predicted_tm_term.device, dtype=torch.float32)
+
+    if predicted_tm_term.ndim == 3:
+        # Batched [B, N, N]: reduce each batch item independently so padded items get exact per-item TM scores.
+        batch_size = predicted_tm_term.shape[0]
+        scores = []
+        for b in range(batch_size):
+            w_b = residue_weights[b] if residue_weights.ndim >= 2 else residue_weights
+            asym_b = asym_id[b] if (asym_id is not None and asym_id.ndim >= 2) else asym_id
+            scores.append(tm_from_expected(predicted_tm_term[b], w_b, asym_b, interface=interface, eps=eps))
+        return torch.stack(scores, dim=0)
 
     n = residue_weights.shape[-1]
     pair_mask = residue_weights.new_ones((n, n), dtype=torch.int32)
@@ -105,10 +118,43 @@ def tm_from_expected(
 
 
 def compact_tm_scores(
-    pair: torch.Tensor, head: torch.nn.Module, asym_id: torch.Tensor | None, no_bins: int
+    pair: torch.Tensor,
+    head: torch.nn.Module,
+    asym_id: torch.Tensor | None,
+    no_bins: int,
+    residue_weights: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Stream OF2 PAE and TM expectations without retaining logits or probabilities."""
-    residue_weights = pair.new_ones(pair.shape[-2])
+    if pair.ndim == 4:
+        # Batched [B, N, N, C]: compute per-item d0 from each item's valid residue count.
+        batch_size = pair.shape[0]
+        per_item = [
+            compact_tm_scores(
+                pair[b],
+                head,
+                asym_id[b] if (asym_id is not None and asym_id.ndim >= 2) else asym_id,
+                no_bins,
+                residue_weights=(
+                    residue_weights[b]
+                    if (residue_weights is not None and residue_weights.ndim >= 2)
+                    else residue_weights
+                ),
+            )
+            for b in range(batch_size)
+        ]
+        out: dict[str, torch.Tensor] = {
+            "predicted_aligned_error": torch.stack([r["predicted_aligned_error"] for r in per_item], dim=0),
+            "max_predicted_aligned_error": per_item[0]["max_predicted_aligned_error"],
+            "ptm_score": torch.stack([r["ptm_score"] for r in per_item], dim=0),
+        }
+        if "iptm_score" in per_item[0]:
+            out["iptm_score"] = torch.stack([r["iptm_score"] for r in per_item], dim=0)
+        return out
+
+    if residue_weights is None:
+        residue_weights = pair.new_ones(pair.shape[-2], dtype=torch.float32)
+    else:
+        residue_weights = residue_weights.to(device=pair.device, dtype=torch.float32)
     boundaries = torch.linspace(0, 31, steps=no_bins - 1, device=pair.device)
     centers = _calculate_bin_centers(boundaries)
     clipped_n = max(torch.sum(residue_weights), 19)

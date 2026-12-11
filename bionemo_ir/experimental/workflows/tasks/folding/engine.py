@@ -170,6 +170,8 @@ class FoldingEngine(Engine):
             (``Workflow.run(..., overrides=...)``) has them merged over these for its own forward.
     """
 
+    _non_blocking_h2d = False
+
     def __init__(
         self,
         config: EngineConfig,
@@ -181,6 +183,9 @@ class FoldingEngine(Engine):
         self.model_name = config.name
         self.model_config = config.model
         self.device_config = config.device
+        self._non_blocking_h2d = (
+            bool(getattr(config, "non_blocking_h2d", False)) and torch.device(config.device.device).type == "cuda"
+        )
         self.postprocessor_config = config.postprocessor
         self.accelerated_configs = config.accelerated
         self.model_cls = model_cls
@@ -214,32 +219,43 @@ class FoldingEngine(Engine):
 
     def transfer_batch_to_device(self, batch: dict[str, Any]) -> dict[str, Any]:
         """Transfer the batch to the device."""
-        device_batch = {}
+        device_batch: dict[str, Any] = {}
+        target_device = torch.device(self.device_config.device)
+        is_cuda = target_device.type == "cuda"
+        non_blocking = self._non_blocking_h2d
         template_slots = batch.get(TEMPLATE_TRANSFER_COLUMN, {})
         for k, v in batch.items():
             if k == TEMPLATE_TRANSFER_COLUMN:
                 continue
             if (
-                k in template_slots
-                and torch.device(self.device_config.device).type == "cuda"
-                and (isinstance(v, np.ndarray) or isinstance(v, torch.Tensor) and v.device.type == "cpu")
+                is_cuda
+                and k in template_slots
+                and (isinstance(v, np.ndarray) or (isinstance(v, torch.Tensor) and v.device.type == "cpu"))
             ):
                 try:
-                    device_batch[k] = transfer_template_tensor(v, self.device_config.device, template_slots[k])
+                    device_batch[k] = transfer_template_tensor(
+                        v, target_device, template_slots[k], non_blocking=non_blocking
+                    )
                     continue
                 except ValueError as error:
                     # The dense feature is still exact: copy it instead of failing the request.
                     logger.warning(f"Copying {k} densely: {error}")
-            if isinstance(v, torch.Tensor):
-                device_batch[k] = torch.as_tensor(v, device=self.device_config.device)
-            elif isinstance(v, np.ndarray):
-                # Copy if read-only to avoid PyTorch UserWarning
+            if k == "of2_batched_items" and isinstance(v, list):
+                device_batch[k] = [self.transfer_batch_to_device(item) for item in v]
+                continue
+            if isinstance(v, np.ndarray):
                 arr = np.asarray(v, order="C")
                 if not arr.flags.writeable:
                     arr = arr.copy()
-                device_batch[k] = torch.as_tensor(arr, device=self.device_config.device)
-            else:
-                device_batch[k] = v
+                v = torch.from_numpy(arr)
+            if isinstance(v, torch.Tensor):
+                pinned = non_blocking and v.device.type == "cpu" and v.is_pinned()
+                v = v.to(target_device, non_blocking=pinned)
+            device_batch[k] = v
+        if non_blocking:
+            # NumPy views of the pinned IPC buffer can outlive their Torch storage
+            # wrapper. Finish all copies before the caller can recycle the host batch.
+            torch.cuda.current_stream(target_device).synchronize()
         return device_batch
 
     @torch.inference_mode()
@@ -260,31 +276,93 @@ class FoldingEngine(Engine):
                 output["model_inference_time"] = model_inference_time
         return outputs
 
-    def _forward(self, batch: dict[str, Any], finish: Callable[[dict[str, Any], Any], Any]) -> tuple[Any, float | None]:
-        """Run the model on ``batch`` and return ``finish`` of its raw output, with the forward's time when profiling."""
-        sampling_seed = batch.get(SAMPLING_SEED_COLUMN)
-        model_batch = {key: value for key, value in batch.items() if _is_model_column(key)}
-        device_batch = self.transfer_batch_to_device(model_batch)
-        runtime_args = {**self.runtime_args, **row_runtime_args(batch)}
+    def _resolve_runtime_args(self, row: Mapping[str, Any]) -> dict[str, Any]:
+        runtime_args = {**self.runtime_args, **row_runtime_args(row)}
+        sampling_seed = row.get(SAMPLING_SEED_COLUMN)
         if sampling_seed is not None and runtime_args.get(SAMPLING_SEED_ARG) is None:
             runtime_args[SAMPLING_SEED_ARG] = int(sampling_seed)
+        return runtime_args
 
-        model_inference_time = None
-        if self.config.profile_inference:
-            # Single GPU-synced model-forward timing: one measurement per
-            # call, with no repeat loop and no environment knob. To average
-            # over repeats, run the full pipeline several times over the
-            # same inputs rather than looping the forward pass here.
-            torch.cuda.synchronize()
-            _t0 = time.perf_counter()
-            output = self.model(device_batch, **runtime_args)
-            torch.cuda.synchronize()
-            model_inference_time = time.perf_counter() - _t0
-            logger.info(f"Model inference time: {model_inference_time:.4f} s")
-        else:
-            output = self.model(device_batch, **runtime_args)
+    def _run_model_forward(
+        self,
+        device_batch: dict[str, Any],
+        runtime_args: Mapping[str, Any],
+        *,
+        batch_size: int = 1,
+        log_timing: bool = False,
+    ) -> tuple[Any, float | None]:
+        if not self.config.profile_inference:
+            return self.model(device_batch, **runtime_args), None
+        from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import current_graph_stream_slot
 
+        sync_fn = torch.cuda.current_stream().synchronize if current_graph_stream_slot() > 0 else torch.cuda.synchronize
+        sync_fn()
+        t0 = time.perf_counter()
+        output = self.model(device_batch, **runtime_args)
+        sync_fn()
+        elapsed = (time.perf_counter() - t0) / max(batch_size, 1)
+        if log_timing:
+            logger.info(f"Model inference time: {elapsed:.4f} s")
+        return output, elapsed
+
+    def _forward(self, batch: dict[str, Any], finish: Callable[[dict[str, Any], Any], Any]) -> tuple[Any, float | None]:
+        """Run the model on ``batch`` and return ``finish`` of its raw output, with the forward's time when profiling."""
+        model_batch = {key: value for key, value in batch.items() if _is_model_column(key)}
+        device_batch = self.transfer_batch_to_device(model_batch)
+        runtime_args = self._resolve_runtime_args(batch)
+        output, model_inference_time = self._run_model_forward(device_batch, runtime_args, log_timing=True)
         return finish(device_batch, output), model_inference_time
+
+    @torch.inference_mode()
+    def execute_batch(
+        self,
+        items: Sequence[Any],
+        batch_adapter: Any,
+        *,
+        target_tokens: int,
+        target_atoms: int,
+        target_msa: int | None = None,
+    ) -> list[Any]:
+        """Run one VRAM-admitted batch of ``len(items)`` compatible requests and return per-item outputs.
+
+        When ``len(items) == 1`` and no bucket padding is requested, delegates directly to
+        :meth:`execute_samples` / :meth:`execute` so single-request semantics stay identical.
+        """
+        if not items:
+            return []
+        shape = {"target_tokens": target_tokens, "target_atoms": target_atoms}
+        if target_msa is not None:
+            shape["target_msa"] = target_msa
+        if len(items) == 1 and target_tokens == items[0].num_tokens and target_atoms == items[0].num_atoms:
+            row = dict(items[0].row)
+            if target_msa is not None and target_msa > items[0].num_msa:
+                row.update(batch_adapter.collate_batch(items, **shape))
+            return [self.execute_samples(row) if self.config.all_samples else self.execute(row)]
+
+        collated = batch_adapter.collate_batch(items, **shape)
+        device_batch = self.transfer_batch_to_device(collated)
+        runtime_args = self._resolve_runtime_args(items[0].row)
+        # Pass a shallow dict copy so model forwards that pop keys never corrupt device_batch for postprocessing.
+        raw_output, model_inference_time = self._run_model_forward(
+            dict(device_batch), runtime_args, batch_size=len(items)
+        )
+
+        per_item = batch_adapter.unbatch_outputs(
+            device_batch,
+            raw_output,
+            items,
+            self.postprocessor,
+            all_samples=self.config.all_samples,
+        )
+        for output in per_item:
+            if isinstance(output, list):
+                for sample in output:
+                    _own_arrays(sample)
+                    if model_inference_time is not None:
+                        sample["model_inference_time"] = model_inference_time
+            elif isinstance(output, Mapping) and model_inference_time is not None:
+                output["model_inference_time"] = model_inference_time
+        return per_item
 
     @staticmethod
     def capabilities_for(model: str | type[nn.Module], runtime_args: Mapping[str, Any] | None = None) -> Capabilities:
@@ -313,6 +391,13 @@ class FoldingEngine(Engine):
     def capabilities(self) -> Capabilities:
         """What this engine can do; see :meth:`capabilities_for`."""
         return self.capabilities_for(self.model_cls, self.runtime_args)
+
+    @property
+    def batch_adapter(self) -> Any:
+        """Return the model-specific :class:`BatchAdapter` for ``B > 1`` offline batching, if registered."""
+        from bionemo_ir.experimental.workflows.tasks.folding.batch_adapters import get_folding_batch_adapter
+
+        return get_folding_batch_adapter(self.model_name)
 
     def plan(self, task: Task) -> Plan:
         """Return a one-step plan: the whole sampling loop is one ``forward`` call."""
@@ -348,6 +433,17 @@ class FoldingEngine(Engine):
         seed = state.seed
         batch = prepared if seed is None else {**prepared, SAMPLING_SEED_COLUMN: seed}
         return _FoldingState(self.execute_samples(batch) if self.config.all_samples else self.execute(batch), seed)
+
+    def readout_output(
+        self,
+        prepared: Any,
+        output: Any,
+        *,
+        seed: int | None = None,
+        what: str = "final",
+    ) -> list[Candidate]:
+        """Read out candidates from a raw engine output without exposing internal state types."""
+        return self.readout(prepared, _FoldingState(output=output, seed=seed), what=what)
 
     def readout(self, prepared: Any, state: State, what: str = "final") -> list[Candidate]:
         """Return the output, already selected by the model's postprocessor, as one candidate.

@@ -29,8 +29,14 @@ Builds the per-row context for the downstream feature pipeline:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import pickle
+import stat
+import tempfile
 from collections import ChainMap
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,18 +48,170 @@ from bionemo_ir.data.utils import load_component_mol
 from bionemo_ir.experimental.workflows.components import ContextGeneratorBase
 
 # isort: off
-from bionemo_ir.models.boltz2.const import canonical_tokens
-from .structure import build_structure_from_input
+from bionemo_ir.models.boltz2.const import (
+    Atom,
+    canonical_tokens,
+    dna_letter_to_token,
+    prot_letter_to_token,
+    rna_letter_to_token,
+)
+from .structure import _parse_polymer_residue, build_structure_from_input
 from .tokenizer_logic import tokenize_structure
 
 with pipeline_extra():
     from rdkit import Chem
 # isort: on
 
+_CANONICAL_POLYMER_CODES: frozenset[str] = frozenset(
+    {
+        *prot_letter_to_token.values(),
+        *rna_letter_to_token.values(),
+        *dna_letter_to_token.values(),
+        "UNK",
+        "N",
+        "DN",
+    }
+)
+# Only build the canonical polymer sidecar for production-sized ccd.pkl (>5 MiB).
+_SIDECAR_MIN_BYTES = 5 * 1024 * 1024
+
 
 def _load_ccd(ccd_path: str | Path) -> dict[str, Any]:
     with open(ccd_path, "rb") as f:
         return pickle.load(f)
+
+
+class _LazyPolymerCCD(Mapping[str, Any]):
+    """Lazy wrapper around large ``ccd.pkl`` backed by a ~30 KB pre-parsed canonical polymer sidecar.
+
+    Avoids unpickling the 345 MB ``ccd.pkl`` (~3.4s) on worker startup when all
+    residues are canonical polymers and ligands are served from ``mol_dir``.
+    Any lookup outside the pre-parsed canonical polymers transparently lazy-loads
+    the full ``ccd.pkl`` on demand.
+    """
+
+    def __init__(self, ccd_path: Path) -> None:
+        self._ccd_path = ccd_path
+        self._full: dict[str, Any] | None = None
+        self.preparsed_polymers: dict[str, list[Atom]] = self._load_or_build_canonical()
+
+    def _private_cache_dir(self) -> Path | None:
+        """Return an owner-verified private directory for canonical polymer JSON sidecars."""
+        xdg_cache = os.environ.get("XDG_CACHE_HOME")
+        if xdg_cache:
+            root = Path(xdg_cache)
+        else:
+            try:
+                root = Path.home() / ".cache"
+            except RuntimeError:
+                return None
+        base = root / "bionemo_ir" / "boltz2_ccd_sidecars"
+        try:
+            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            st = base.lstat()
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+                return None
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                return None
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                os.chmod(base, 0o700)
+                st = base.lstat()
+                if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    return None
+            return base
+        except OSError:
+            return None
+
+    def _sidecar_path(self) -> Path | None:
+        cache_dir = self._private_cache_dir()
+        if cache_dir is None:
+            return None
+        resolved = self._ccd_path.resolve()
+        st = resolved.stat()
+        path_hash = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:16]
+        filename = f"canonical_polymers_v2_{path_hash}_{st.st_size}_{st.st_mtime_ns}.json"
+        return cache_dir / filename
+
+    def _load_or_build_canonical(self) -> dict[str, list[Atom]]:
+        sidecar = self._sidecar_path()
+        if sidecar is not None and sidecar.is_file() and not sidecar.is_symlink():
+            try:
+                st = sidecar.lstat()
+                if not (hasattr(os, "getuid") and st.st_uid != os.getuid()) and not (
+                    st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+                ):
+                    raw = json.loads(sidecar.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict) and raw:
+                        return {
+                            code: [
+                                Atom(
+                                    name=str(a["name"]),
+                                    element=int(a["element"]),
+                                    charge=int(a["charge"]),
+                                    coords=(float(a["coords"][0]), float(a["coords"][1]), float(a["coords"][2])),
+                                    conformer=(
+                                        float(a["conformer"][0]),
+                                        float(a["conformer"][1]),
+                                        float(a["conformer"][2]),
+                                    ),
+                                    is_present=bool(a["is_present"]),
+                                    chirality=int(a["chirality"]),
+                                )
+                                for a in atoms
+                            ]
+                            for code, atoms in raw.items()
+                        }
+            except (OSError, ValueError, IndexError, KeyError, TypeError):
+                pass
+
+        full = self._ensure_full()
+        preparsed: dict[str, list[Atom]] = {}
+        for code in sorted(_CANONICAL_POLYMER_CODES):
+            if code in full:
+                try:
+                    preparsed[code] = _parse_polymer_residue(code, full)
+                except (KeyError, ValueError):
+                    continue
+        if preparsed and sidecar is not None:
+            tmp_path: Path | None = None
+            try:
+                payload = {code: [a.to_dict() for a in atoms] for code, atoms in preparsed.items()}
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=sidecar.parent,
+                    prefix=f".{sidecar.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as handle:
+                    tmp_path = Path(handle.name)
+                    json.dump(payload, handle, separators=(",", ":"))
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, sidecar)
+            except OSError:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        return preparsed
+
+    def _ensure_full(self) -> dict[str, Any]:
+        if self._full is None:
+            self._full = _load_ccd(self._ccd_path)
+        return self._full
+
+    def __getitem__(self, key: str) -> Any:
+        return self._ensure_full()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._ensure_full())
+
+    def __len__(self) -> int:
+        return len(self._ensure_full())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self._ensure_full().get(key, default)
 
 
 def _load_molecules(mol_dir: str | Path, names: list[str]) -> dict[str, Any]:
@@ -112,9 +270,17 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
         if self._ccd_path is not None:
             self._get_ccd()
 
-    def _get_ccd(self) -> dict[str, Any]:
+    def _get_ccd(self) -> Mapping[str, Any]:
         if self._ccd is None:
-            self._ccd = _load_ccd(self._ccd_path)
+            if (
+                self._ligands_from_mol_dir
+                and self._ccd_path is not None
+                and self._ccd_path.is_file()
+                and self._ccd_path.stat().st_size >= _SIDECAR_MIN_BYTES
+            ):
+                self._ccd = _LazyPolymerCCD(self._ccd_path)
+            else:
+                self._ccd = _load_ccd(self._ccd_path)
         return self._ccd
 
     def _load_ccd_ligands(self, parsed: InputParsed) -> dict[str, Any]:

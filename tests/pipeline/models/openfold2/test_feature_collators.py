@@ -164,6 +164,54 @@ class TestNearestNeighborClusters:
         collator = NearestNeighborClusters(config=config)
         assert collator.is_enabled() is False
 
+    @pytest.mark.parametrize(
+        "device",
+        ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+    )
+    def test_chunked_matches_original_reference(self, mock_config, context, device):
+        from bionemo_ir.models.openfold2.components.common import make_one_hot
+
+        torch.manual_seed(7)
+        n_msa, n_extra, n_res = 24, 73, 40
+        gap_weight = 0.25
+        feats = {
+            "msa": torch.randint(0, 23, (n_msa, n_res), device=device),
+            "msa_mask": (torch.rand(n_msa, n_res, device=device) > 0.1).float(),
+            "extra_msa": torch.randint(0, 23, (n_extra, n_res), device=device),
+            "extra_msa_mask": (torch.rand(n_extra, n_res, device=device) > 0.1).float(),
+        }
+        # Exact original unchunked reference implementation.
+        weights = torch.cat(
+            [
+                torch.ones(21, device=device),
+                gap_weight * torch.ones(1, device=device),
+                torch.zeros(1, device=device),
+            ],
+            0,
+        )
+        sample_one_hot = feats["msa_mask"][:, :, None] * make_one_hot(feats["msa"], 23)
+        extra_one_hot = feats["extra_msa_mask"][:, :, None] * make_one_hot(feats["extra_msa"], 23)
+        agreement = torch.matmul(
+            torch.reshape(extra_one_hot, [n_extra, n_res * 23]),
+            torch.reshape(sample_one_hot * weights, [n_msa, n_res * 23]).transpose(0, 1),
+        )
+        ref_assignment = torch.argmax(agreement, dim=1).to(torch.int64)
+
+        got = NearestNeighborClusters(config=mock_config, gap_agreement_weight=gap_weight, chunk_size=17)(
+            dict(feats), context
+        )
+        assert torch.equal(got["extra_cluster_assignment"], ref_assignment)
+
+        # Empty extra_msa returns an empty int64 assignment tensor on the same device.
+        empty_feats = {
+            **feats,
+            "extra_msa": torch.empty((0, n_res), dtype=torch.int64, device=device),
+            "extra_msa_mask": torch.empty((0, n_res), dtype=torch.float32, device=device),
+        }
+        empty_out = NearestNeighborClusters(config=mock_config, chunk_size=17)(empty_feats, context)
+        assert empty_out["extra_cluster_assignment"].shape == (0,)
+        assert empty_out["extra_cluster_assignment"].dtype == torch.int64
+
 
 class TestSummarizeClusters:
     def test_creates_cluster_profile(self, mock_config, sample_features, context):
@@ -201,6 +249,47 @@ class TestSummarizeClusters:
 
         assert result["cluster_profile"].shape == (n_msa, n_res, 23)
         assert result["cluster_deletion_mean"].shape == (n_msa, n_res)
+
+    @pytest.mark.parametrize(
+        "device",
+        ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+    )
+    def test_chunked_matches_original_reference(self, mock_config, context, device):
+        from bionemo_ir.models.openfold2.components.common import make_one_hot, unsorted_segment_sum
+
+        torch.manual_seed(11)
+        n_msa, n_extra, n_res = 24, 73, 40
+        deletion_matrix = torch.rand(n_msa, n_res, device=device)
+        msa_mask = (torch.rand(n_msa, n_res, device=device) > 0.1).float()
+        feats = {
+            "msa": torch.randint(0, 23, (n_msa, n_res), device=device),
+            "msa_mask": msa_mask,
+            "deletion_matrix": deletion_matrix,
+            "extra_msa": torch.randint(0, 23, (n_extra, n_res), device=device),
+            "extra_msa_mask": (torch.rand(n_extra, n_res, device=device) > 0.1).float(),
+            "extra_deletion_matrix": torch.rand(n_extra, n_res, device=device),
+            "extra_cluster_assignment": torch.randint(0, n_msa, (n_extra,), device=device),
+        }
+        del_before = deletion_matrix.clone()
+        mask_before = msa_mask.clone()
+
+        # Exact original unchunked reference implementation using unsorted_segment_sum.
+        assign = feats["extra_cluster_assignment"]
+        extra_mask = feats["extra_msa_mask"]
+        ref_counts = 1e-6 + msa_mask + unsorted_segment_sum(extra_mask, assign, n_msa)
+        ref_msa_sum = unsorted_segment_sum(
+            extra_mask[:, :, None] * make_one_hot(feats["extra_msa"], 23), assign, n_msa
+        ) + make_one_hot(feats["msa"], 23)
+        ref_profile = ref_msa_sum / ref_counts[:, :, None]
+        ref_del_sum = unsorted_segment_sum(extra_mask * feats["extra_deletion_matrix"], assign, n_msa) + deletion_matrix
+        ref_del_mean = ref_del_sum / ref_counts
+
+        got = SummarizeClusters(config=mock_config, chunk_size=17)(dict(feats), context)
+
+        torch.testing.assert_close(got["cluster_profile"], ref_profile, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(got["cluster_deletion_mean"], ref_del_mean, atol=1e-6, rtol=1e-6)
+        assert torch.equal(deletion_matrix, del_before)
+        assert torch.equal(msa_mask, mask_before)
 
 
 class TestCropExtraMsa:

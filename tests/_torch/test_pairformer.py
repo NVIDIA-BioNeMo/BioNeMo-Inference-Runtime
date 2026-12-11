@@ -14,7 +14,7 @@
 # limitations under the License.
 import os
 from dataclasses import dataclass, fields
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -31,8 +31,10 @@ from bionemo_ir._torch.attention_backend.utils import (
     precompute_pair_masks,
     precompute_single_masks,
 )
-from bionemo_ir._torch.layers.transformers.pairformer import PairformerLayerV1, PairformerNoSeqModule
+from bionemo_ir._torch.layers.transformers import pairformer
+from bionemo_ir._torch.layers.transformers.pairformer import PairformerLayerV1, PairformerModule, PairformerNoSeqModule
 from bionemo_ir._torch.layers.triangle_nodes import TriangleMultiplicationMetadata, precompute_trimul_metadata
+from bionemo_ir.models.protenix import Protenix
 from bionemo_ir.utils import str_dtype_to_torch
 from tests._torch import make_left_aligned_mask
 from tests._torch import skip_if_cutedsl as _skip_if_cutedsl_single
@@ -41,6 +43,48 @@ from tests._torch import skip_if_cutedsl as _skip_if_cutedsl_single
 def _skip_if_cutedsl(triangle_backend: str, pairwise_backend: str) -> None:
     _skip_if_cutedsl_single(triangle_backend, "triangle_attention")
     _skip_if_cutedsl_single(pairwise_backend, "pairwise_attention")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3), reason="SM103 capture policy"
+)
+def test_small_graph_overlaps_single_projection_and_replays_new_inputs() -> None:
+    torch.manual_seed(173)
+    cfg = Protenix.get_pretrained_config("protenix-v2").trunk_config.pairformer_config
+    cfg.num_blocks = 1
+    _skip_if_cutedsl(cfg.triangle_attention_backend, cfg.pairwise_attention_backend)
+    model = PairformerModule(cfg).cuda().eval()
+    with torch.no_grad():
+        for name, weight in model.named_parameters():
+            if "norm" in name and name.endswith("weight"):
+                weight.fill_(1)
+            else:
+                weight.normal_(0, 0.02)
+        for module in model.modules():
+            if hasattr(module, "post_load_weights"):
+                module.post_load_weights()
+    s = torch.randn(1, 48, 384, dtype=torch.bfloat16, device="cuda")
+    z = torch.randn(1, 48, 48, 256, dtype=s.dtype, device="cuda")
+    mask = torch.ones_like(s[..., 0])
+    pair_mask = mask.unsqueeze(-1) * mask.unsqueeze(-2)
+    with torch.inference_mode():
+        model(s, z, mask, pair_mask)
+        serial, overlap = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+        with patch.object(pairformer, "attention_projection_stream", return_value=None), torch.cuda.graph(serial):
+            expected = model(s, z, mask, pair_mask)
+        with patch.object(
+            pairformer, "attention_projection_stream", wraps=pairformer.attention_projection_stream
+        ) as fork:
+            with torch.cuda.graph(overlap):
+                actual = model(s, z, mask, pair_mask)
+        fork.assert_called_once()
+        s.normal_()
+        z.normal_()
+        serial.replay()
+        overlap.replay()
+        for left, right in zip(expected, actual, strict=True):
+            assert torch.isfinite(left).all()
+            assert torch.equal(left.view(torch.uint8), right.view(torch.uint8))
 
 
 @dataclass(kw_only=True, frozen=True)

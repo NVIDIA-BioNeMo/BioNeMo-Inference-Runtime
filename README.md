@@ -153,54 +153,29 @@ what `docker/dev.sh` mounts.
 
 ## Documentation
 
-BioIR documentation lives under [`docs/`](docs/) and is published with Fern:
+BioIR documentation lives under [`docs/`](docs/) and is published with Fern.
+See the [full documentation index](docs/README.md) for every page:
 
-- [Overview](docs/overview.mdx) — what BioIR is and how to start
-- [Installation](docs/install.md) — requirements and release-wheel installation
-- [Quickstart](docs/quickstart.md) — run a serial Boltz-2 prediction
-- [Troubleshooting](docs/troubleshooting.md) — fixes for common install,
-  authentication, OOM, and runtime errors
-- [Ray multi-GPU inference](docs/ray.md) — scale independent requests across
-  visible GPUs
-- [Accelerate a custom model](docs/advanced/accelerate-custom-model.md) — swap
-  BioIR modules into your own PyTorch model
-- [Port a model to BioIR](docs/advanced/port-model.md) — implement an upstream
-  model natively with BioIR components
-- [Design proteins with RFProteína](docs/advanced/design-with-rfproteina.md) —
-  API and usage for the RFProteína numerical engine
-- [Port a data pipeline](docs/advanced/port-data-pipeline.md) — run a new model
-  family through `build_workflow`
-- [Fill MSAs and templates with collectors](docs/advanced/collect-inputs.md) —
-  fetch MSAs, templates, and custom inputs automatically before preprocessing
-- [Validate a ported pipeline](docs/advanced/validate-data-pipeline.md) —
-  feature equivalence and end-to-end accuracy against upstream
-- [Developer guide](docs/dev.md) — build, test, stage weights, contribute
-- [API reference](docs/ref/api.md) — `build_workflow`, model constructors,
-  inputs/outputs
-- [Architecture](docs/ref/architecture.md) — five-stage pipeline and runtime
-  design
-- [Sampling architecture](docs/ref/sampling.md) — EDM, frame-aware reuse, and
-  flow-matching samplers
-- [RFProteína architecture](docs/ref/rfproteina.md) — product-space design
-  model and kernel coverage
-- [Config architecture](docs/ref/config.md) — model `BaseConfig` tree and
-  pipeline stage configs
-- [Support matrix](docs/ref/support-matrix.md) — models, GPUs, and fused kernels
-- [Token padding](docs/ref/token-padding.md) — what BioIR pads to a multiple
-  of 8 tokens, and why it runs faster
-- [Custom structure oracles](docs/ref/oracles.md) — provider contract for
-  user-supplied structure oracles
-- [Benchmarks](docs/ref/benchmark.md) — measured speedup and memory against OSS
-  PyTorch
-- [Model weights](docs/ref/model-weights.md) — checkpoint resolution and staging
-- [Docker images](docs/ref/docker-images.md) — development and runtime images
-- [Coding guidelines](docs/coding.md) — style, naming, and tooling
-- [Changelog](CHANGELOG.md) — release notes for each final version
-- [Folding example](examples/folding/README.md) — runnable `build_workflow`
-  demo
-- [Programs example](examples/programs/README.md) — folding, design, and scoring
-  through the experimental `build_workflow` (`single_pass`, `partial`,
-  `best_of_n`, `beam_search`, `cascade`)
+- **Get started**: [Overview](docs/overview.mdx),
+  [Installation](docs/install.md), [Quickstart](docs/quickstart.md), and
+  [Troubleshooting](docs/troubleshooting.md)
+- **Scale & optimize**: [Ray multi-GPU inference](docs/ray.md),
+  [Optimize Ray workflows](docs/ray.md#optimize-ray-workflows), and
+  [Benchmarks](docs/ref/benchmark.md)
+- **Reference**: [API reference](docs/ref/api.md),
+  [Architecture](docs/ref/architecture.md),
+  [Configuration](docs/ref/config.md),
+  [Support matrix](docs/ref/support-matrix.md), and
+  [Model weights](docs/ref/model-weights.md)
+- **Advanced guides**: [Port a model](docs/advanced/port-model.md),
+  [Port a data pipeline](docs/advanced/port-data-pipeline.md),
+  [Accelerate a custom model](docs/advanced/accelerate-custom-model.md),
+  [Collectors](docs/advanced/collect-inputs.md), and
+  [RFProteína design](docs/advanced/design-with-rfproteina.md)
+- **Examples & development**: [Folding example](examples/folding/README.md),
+  [Programs example](examples/programs/README.md),
+  [Developer guide](docs/dev.md), [Coding guidelines](docs/coding.md), and
+  [Changelog](CHANGELOG.md)
 
 ## Benchmarks
 

@@ -24,6 +24,7 @@ import torch
 import bionemo_ir.models.openfold2.components.msa_pairing as msa_pairing
 import bionemo_ir.models.openfold2.const as rc
 from bionemo_ir.configs.base import BaseConfig
+from bionemo_ir.data.features.msa import a3m_columns
 from bionemo_ir.data.parsers import InputParsed, MSAParsed, generate_deletion_matrix
 from bionemo_ir.data.utils import sequence_to_onehot
 from bionemo_ir.experimental.workflows.components import ContextGeneratorBase
@@ -239,6 +240,12 @@ class MultimerFeaturePairAndMerge:
         return np_example
 
 
+_OF2_HHBLITS_LUT = np.full(256, -1, dtype=np.int32)
+for _aa, _idx in rc.HHBLITS_AA_TO_ID.items():
+    if len(_aa) == 1 and ord(_aa) < 256:
+        _OF2_HHBLITS_LUT[ord(_aa)] = _idx
+
+
 class FeatureContextGenerator(ContextGeneratorBase):
     def __init__(self, config: BaseConfig, **kwargs):
         """
@@ -288,26 +295,46 @@ class FeatureContextGenerator(ContextGeneratorBase):
         Returns:
             A dictionary of features.
         """
-        raw_sequences = []
-        aligned_sequences = []
-        raw_sequences.extend(parsed_msa["raw"])
-        aligned_sequences.extend(parsed_msa["sequences"])
-        int_msa = []
-        deletion_matrix = generate_deletion_matrix(raw_sequences)
-        filtered_deletion_matrix = []
-        seen_sequences = set()
+        raw_sequences = parsed_msa["raw"]
+        aligned_sequences = parsed_msa["sequences"]
+        if avoid_duplicated:
+            seen_sequences: set[str] = set()
+            kept_raw: list[str] = []
+            kept_aligned: list[str] = []
+            for raw_seq, aligned_seq in zip(raw_sequences, aligned_sequences, strict=True):
+                if aligned_seq in seen_sequences:
+                    continue
+                seen_sequences.add(aligned_seq)
+                kept_raw.append(raw_seq)
+                kept_aligned.append(aligned_seq)
+        else:
+            kept_raw = list(raw_sequences)
+            kept_aligned = list(aligned_sequences)
 
-        for sequence_index, sequence in enumerate(aligned_sequences):
-            if avoid_duplicated and sequence in seen_sequences:
-                continue
-            seen_sequences.add(sequence)
-            int_msa.append([rc.HHBLITS_AA_TO_ID[res] for res in sequence])
-            filtered_deletion_matrix.append(deletion_matrix[sequence_index])
-        num_res = len(parsed_msa["sequences"][0])
-        num_alignments = len(int_msa)
+        num_alignments = len(kept_aligned)
+        num_res = len(aligned_sequences[0])
+        codes, deletions, counts = a3m_columns(kept_raw)
+        if (
+            codes.dtype == np.uint8
+            and num_alignments > 0
+            and bool((counts == num_res).all())
+            and len(codes) == num_alignments * num_res
+        ):
+            mapped = _OF2_HHBLITS_LUT[codes]
+            if bool((mapped >= 0).all()):
+                return {
+                    "deletion_matrix_int" + post_fix: deletions.reshape(num_alignments, num_res).astype(
+                        np.int32, copy=False
+                    ),
+                    "msa" + post_fix: mapped.reshape(num_alignments, num_res),
+                    "num_alignments" + post_fix: np.full(num_res, num_alignments, dtype=np.int32),
+                }
+
+        # Exact fallback for non-ASCII, ragged, or unknown residue symbols (raises KeyError identically).
+        int_msa = [[rc.HHBLITS_AA_TO_ID[res] for res in sequence] for sequence in kept_aligned]
+        deletion_matrix = generate_deletion_matrix(kept_raw)
         features = {}
-        filtered_deletion_matrix = np.array(filtered_deletion_matrix)
-        features["deletion_matrix_int" + post_fix] = np.array(filtered_deletion_matrix, dtype=np.int32)
+        features["deletion_matrix_int" + post_fix] = np.array(deletion_matrix, dtype=np.int32)
         features["msa" + post_fix] = np.array(int_msa, dtype=np.int32)
         features["num_alignments" + post_fix] = np.array([num_alignments] * num_res, dtype=np.int32)
         return features

@@ -36,10 +36,14 @@ residue raise :class:`NotImplementedError`.
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import functools
 import itertools
+import os
+import threading
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -1614,11 +1618,62 @@ def _restore_row(
     }
 
 
+_RESTORE_POOL_LOCK = threading.Lock()
+_RESTORE_POOL: tuple[int, ThreadPoolExecutor] | None = None
+
+
+def _shutdown_restore_pool() -> None:
+    global _RESTORE_POOL
+    with _RESTORE_POOL_LOCK:
+        if _RESTORE_POOL is not None:
+            _RESTORE_POOL[1].shutdown(wait=False)
+            _RESTORE_POOL = None
+
+
+atexit.register(_shutdown_restore_pool)
+
+
+def _restore_cpu_pool() -> ThreadPoolExecutor:
+    """Return a process-local lazy thread pool for CPU structure restoration."""
+    global _RESTORE_POOL
+    pid = os.getpid()
+    if _RESTORE_POOL is not None and _RESTORE_POOL[0] == pid:
+        return _RESTORE_POOL[1]
+    with _RESTORE_POOL_LOCK:
+        if _RESTORE_POOL is None or _RESTORE_POOL[0] != pid:
+            workers = min(8, max(2, os.cpu_count() or 2))
+            _RESTORE_POOL = (pid, ThreadPoolExecutor(max_workers=workers, thread_name_prefix="bioir-rfp-restore"))
+        return _RESTORE_POOL[1]
+
+
 class RFProteinaPostProcessor:
     """Decode model tensor state outputs back into :class:`AnnotatedStructure` when requested."""
 
+    restore_row = staticmethod(_restore_row)
+
     def __init__(self, *, condition_on_sequence: bool = True) -> None:
         self.condition_on_sequence = condition_on_sequence
+
+    def decode_atoms(
+        self,
+        model: Any,
+        features: Mapping[str, torch.Tensor],
+        state: Mapping[str, torch.Tensor],
+        extras: Mapping[str, Any],
+    ) -> dict[str, torch.Tensor]:
+        """Run sequence conditioning, model decoding, and atom decoding for a batch of features."""
+        seq_logits = extras.get("sequence_logits")
+        cond_seq = self.condition_on_sequence and seq_logits is not None
+        seen = condition_features_on_sequence(features, seq_logits) if cond_seq else features
+        predictions = model.decode_batch(seen, state)
+        backbone = state["bb_ca"].detach().cpu() if "bb_ca" in state and torch.is_tensor(state["bb_ca"]) else None
+        return decode_to_atoms(
+            predictions,
+            seen,
+            None,
+            condition_on_sequence=False,
+            backbone=backbone,
+        )
 
     def __call__(
         self,
@@ -1632,30 +1687,19 @@ class RFProteinaPostProcessor:
             structure = batch["structure"]
             batch_size = leading_batch_size(state)
             expanded_features = expand_batch_features(features, batch_size)
-            seq_logits = extras.get("sequence_logits")
-            cond_seq = self.condition_on_sequence and seq_logits is not None
-            seen = condition_features_on_sequence(expanded_features, seq_logits) if cond_seq else expanded_features
-            predictions = model.decode_batch(seen, state)
-            backbone = state["bb_ca"].detach().cpu() if "bb_ca" in state and torch.is_tensor(state["bb_ca"]) else None
-            decoded_atoms = decode_to_atoms(
-                predictions,
-                seen,
-                None,
-                condition_on_sequence=False,
-                backbone=backbone,
-            )
+            decoded_atoms = self.decode_atoms(model, expanded_features, state, extras)
             padding = decoded_atoms["padding_mask"][0].detach().cpu().bool()
             if batch_size == 1:
                 return _restore_row(decoded_atoms, features, structure, padding)
-            rows = [
-                _restore_row(
-                    {key: value[row : row + 1] for key, value in decoded_atoms.items()},
-                    features,
-                    structure,
-                    padding,
-                )
-                for row in range(batch_size)
+            row_slices = [
+                {key: value[row : row + 1] for key, value in decoded_atoms.items()} for row in range(batch_size)
             ]
+            if batch_size >= 4:
+                rows = list(
+                    _restore_cpu_pool().map(lambda sl: _restore_row(sl, features, structure, padding), row_slices)
+                )
+            else:
+                rows = [_restore_row(sl, features, structure, padding) for sl in row_slices]
             return {"_batched_rows": rows}
         return model.decode_batch(batch, state)
 

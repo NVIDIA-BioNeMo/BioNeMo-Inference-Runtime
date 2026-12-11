@@ -115,6 +115,15 @@ def _build_template_features(target: str) -> dict[str, torch.Tensor]:
     ctx = {"_row": row}
     sf = StructureFeatureGenerator(config=None, name="s")({}, ctx)
     trt = TemplateFeatureGenerator(config=None, name="t")({"token_index": sf["token_index"]}, ctx)
+    if "template_distogram" not in trt:
+        from bionemo_ir.models.openfold3.components.gpu_template import materialize_of3_template_pair_features
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        mat = materialize_of3_template_pair_features(
+            {**{k: v.to(device) for k, v in trt.items()}, "asym_id": sf["asym_id"].to(device)}
+        )
+        trt["template_distogram"] = mat["template_distogram"].cpu()
+        trt["template_unit_vector"] = mat["template_unit_vector"].cpu()
     trt["_n_tokens"] = torch.tensor(int(sf["token_index"].shape[0]))
     return trt
 
@@ -181,6 +190,12 @@ def test_no_template_placeholder_uses_one_equivalent_slot() -> None:
     assert features["template_restype"].shape == (1, n_tokens, NUM_RESTYPE_CLASSES)
     expected_restype = torch.full((1, n_tokens), GAP_IDX)
     assert torch.equal(features["template_restype"].argmax(dim=-1), expected_restype)
+    if "template_distogram" not in features:
+        from bionemo_ir.models.openfold3.components.gpu_template import materialize_of3_template_pair_features
+
+        features = materialize_of3_template_pair_features(
+            {**features, "asym_id": torch.zeros(n_tokens, dtype=torch.int32)}
+        )
     for name in (
         "template_pseudo_beta_mask",
         "template_backbone_frame_mask",

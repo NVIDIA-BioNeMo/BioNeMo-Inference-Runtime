@@ -13,9 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
 
@@ -26,6 +25,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from bionemo_ir._torch.layers.linear import Linear, WeightMode, WeightsLoadingConfig
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, TRIANGLE_ATTENTION, ChunkPolicy
+from bionemo_ir._torch.utils.common import defer_weight_fold, defer_weight_folds
 from bionemo_ir.dsl_kernels.triton.fused_layer_norm_transpose import layer_norm_transpose
 from bionemo_ir.dsl_kernels.triton.ln_pair_bias import LNPairBias
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
@@ -307,30 +307,8 @@ class TriangleAttentionEndingNode(TriangleAttentionNode):
         super().__init__(*args, **kwargs)
 
 
-_deferred_folds = threading.local()
-
-
-@contextmanager
-def defer_kf_folds() -> Iterator[None]:
-    """Fold each TriMul node's KF weights once, when the outermost scope on this thread exits.
-
-    Model construction folds a node when it sets token padding, on placeholder
-    weights, and again after loading them. Inside this scope those folds wait,
-    so each node folds once, from the weights it holds when the scope exits.
-    A fold the forward pass needs still runs at once. After an exception the
-    nodes stay unfolded, so their first forward folds them.
-    """
-    if getattr(_deferred_folds, "nodes", None) is not None:
-        yield
-        return
-    nodes: dict[int, TriangleMultiplicationNode] = {}
-    _deferred_folds.nodes = nodes
-    try:
-        yield
-    finally:
-        del _deferred_folds.nodes
-    for node in nodes.values():
-        node._prepare_kf_weights()
+# Existing callers can continue to scope TriMul preparation explicitly.
+defer_kf_folds = defer_weight_folds
 
 
 def _refold_after_load_state_dict(node: "TriangleMultiplicationNode", *args: object) -> None:
@@ -564,11 +542,8 @@ class TriangleMultiplicationNode(nn.Module):
             self._kf_folds = None
             return
         if device is None:
-            deferred = getattr(_deferred_folds, "nodes", None)
-            if deferred is not None:
-                # defer_kf_folds folds the node once, from its final weights.
+            if defer_weight_fold(self, self._prepare_kf_weights):
                 self._kf_folds = None
-                deferred[id(self)] = self
                 return
             device = self.p_in.weight.device
 

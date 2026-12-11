@@ -185,6 +185,44 @@ def _nucleotide_rdkit_topology(ccd_code: str) -> tuple[Chem.Mol, np.ndarray]:
 
 # Embedding releases the GIL; gains flatten past 16.
 _CONFORMER_WORKERS = min(16, len(os.sched_getaffinity(0)))
+_STDLIB_THREAD_POOL_EXECUTOR = ThreadPoolExecutor
+_CONFORMER_POOL_LOCK = threading.Lock()
+_CONFORMER_POOL: tuple[int, ThreadPoolExecutor] | None = None
+
+
+def _get_conformer_pool() -> ThreadPoolExecutor:
+    """Return a process-local persistent conformer pool, recreated after fork."""
+    global _CONFORMER_POOL
+    with _CONFORMER_POOL_LOCK:
+        pid = os.getpid()
+        if _CONFORMER_POOL is None or _CONFORMER_POOL[0] != pid:
+            _CONFORMER_POOL = (
+                pid,
+                _STDLIB_THREAD_POOL_EXECUTOR(max_workers=_CONFORMER_WORKERS, thread_name_prefix="bioir-conformer"),
+            )
+        return _CONFORMER_POOL[1]
+
+
+def _reset_conformer_pool() -> None:
+    global _CONFORMER_POOL_LOCK, _CONFORMER_POOL
+    _CONFORMER_POOL_LOCK = threading.Lock()
+    _CONFORMER_POOL = None
+
+
+def _acquire_conformer_pool_lock() -> None:
+    _CONFORMER_POOL_LOCK.acquire()
+
+
+def _release_conformer_pool_lock() -> None:
+    _CONFORMER_POOL_LOCK.release()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_acquire_conformer_pool_lock,
+        after_in_parent=_release_conformer_pool_lock,
+        after_in_child=_reset_conformer_pool,
+    )
 
 
 def _etkdg_params(random_seed: int) -> EmbedParameters:
@@ -354,8 +392,27 @@ def _embed_conformer_inplace(
 
 
 @lru_cache(maxsize=500)
+def _conformer_templates(
+    topology: Callable[[str], tuple[Chem.Mol, np.ndarray]], ccd_code: str
+) -> tuple[Chem.Mol, Chem.Mol, np.ndarray, int]:
+    """Pre-compute hydrogenated and heavy-atom RDKit templates once per (topology, code).
+
+    Avoids calling GIL-holding ``Chem.AddHs`` and ``Chem.RemoveHs`` on every
+    residue during parallel ETKDG embedding while remaining bit-identical in
+    both ``ToBinary`` and ``MolToMolBlock``.
+    """
+    mol, in_crop_mask = topology(ccd_code)
+    mol_h_tmpl = Chem.AddHs(Chem.Mol(mol))
+    heavy_tmpl = Chem.RemoveHs(Chem.Mol(mol_h_tmpl))
+    n_heavy = heavy_tmpl.GetNumAtoms()
+    heavy_tmpl.RemoveAllConformers()
+    heavy_tmpl.AddConformer(Chem.Conformer(n_heavy), assignId=True)
+    return mol_h_tmpl, heavy_tmpl, in_crop_mask, n_heavy
+
+
+@lru_cache(maxsize=500)
 def _hydrogenated_atom_count(topology: Callable[[str], tuple[Chem.Mol, np.ndarray]], ccd_code: str) -> int:
-    return Chem.AddHs(Chem.Mol(topology(ccd_code)[0])).GetNumAtoms()
+    return _conformer_templates(topology, ccd_code)[0].GetNumAtoms()
 
 
 def _embed_topology(
@@ -375,23 +432,28 @@ def _embed_topology(
     conformer is appended there for the caller to store. *fingerprint* is
     the caller's ``_etkdg_fingerprint()`` for this request.
     """
-    mol, in_crop_mask = topology(ccd_code)
-    if random_seed is None and _hydrogenated_atom_count(topology, ccd_code) > 1:
+    mol_h_tmpl, heavy_tmpl, in_crop_mask, n_heavy = _conformer_templates(topology, ccd_code)
+    if random_seed is None and mol_h_tmpl.GetNumAtoms() > 1:
         random_seed = _draw_conformer_seed()
         retry_seed = retry_seed or _draw_conformer_seed
     key = _conformer_key(kind, ccd_code, random_seed, _etkdg_fingerprint() if fingerprint is None else fingerprint)
     cached = None if pending is not None else _CONFORMERS.get(key)
     if cached is not None:
         return cached
-    mol_h = Chem.AddHs(Chem.Mol(mol))
-    _, reproducible = _embed_conformer(mol_h, random_seed, retry_seed=retry_seed)
-    mol_h = Chem.RemoveHs(mol_h)
+    mol_h = Chem.Mol(mol_h_tmpl)
+    conf_id, reproducible = _embed_conformer(mol_h, random_seed, retry_seed=retry_seed)
+    if conf_id != -1 and mol_h.GetNumConformers() > 0:
+        positions = mol_h.GetConformer(conf_id).GetPositions()[:n_heavy]
+        heavy_mol = Chem.Mol(heavy_tmpl)
+        heavy_mol.GetConformer().SetPositions(positions)
+    else:
+        heavy_mol = Chem.RemoveHs(mol_h)
     if reproducible:
         if pending is None:
-            _CONFORMERS.put(key, mol_h, in_crop_mask)
+            _CONFORMERS.put(key, heavy_mol, in_crop_mask)
         else:
-            pending.append((key, mol_h, in_crop_mask))
-    return mol_h, in_crop_mask.copy()
+            pending.append((key, heavy_mol, in_crop_mask))
+    return heavy_mol, in_crop_mask.copy()
 
 
 def _build_nucleotide_rdkit_mol(
@@ -516,10 +578,18 @@ def _build_parallel(
     if misses:
         pending: list = []
         build = partial(builder, pending=pending, fingerprint=fingerprint, **kwargs)
-        with ThreadPoolExecutor(max_workers=_CONFORMER_WORKERS) as executor:
-            built = executor.map(build, [ccd_codes[index] for index in misses], [seeds[index] for index in misses])
+        miss_codes = [ccd_codes[index] for index in misses]
+        miss_seeds = [seeds[index] for index in misses]
+        # Reuse the persistent pool unless a test monkeypatched ThreadPoolExecutor.
+        if ThreadPoolExecutor is _STDLIB_THREAD_POOL_EXECUTOR:
+            built = _get_conformer_pool().map(build, miss_codes, miss_seeds)
             for index, result in zip(misses, built, strict=True):
                 results[index] = result
+        else:
+            with ThreadPoolExecutor(max_workers=_CONFORMER_WORKERS) as executor:
+                built = executor.map(build, miss_codes, miss_seeds)
+                for index, result in zip(misses, built, strict=True):
+                    results[index] = result
         _CONFORMERS.put_many(pending)
     return results
 

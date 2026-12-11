@@ -1100,6 +1100,8 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
         z: torch.Tensor,
         mask: torch.Tensor | None = None,
         attn_metadata: AttentionMetadata | None = None,
+        *,
+        pair_mask: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Project static pairs shaped ``[*, Q, K, C_z]`` once per rollout, in this transformer's dtype.
 
@@ -1109,9 +1111,14 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
                 bias then carries its key mask, and :meth:`forward` takes them with
                 ``mask=None``.
             attn_metadata: Local-window metadata, required with ``mask``.
+            pair_mask: Optional global token-pair validity ``[B, Q, K]``.
         """
         z = z.to(self.dtype)
         biases = self._precompute_all_biases(z) if self._precompute_bias else _prepare_layer_biases(self.layers, z)
+        if pair_mask is not None and biases:
+            # The CuTeDSL projection aligns the key dimension. Padded keys carry the same exclusion.
+            excluded = ~F.pad(pair_mask.bool(), (0, biases[0].shape[-1] - pair_mask.shape[-1])).unsqueeze(-3)
+            biases = [bias.masked_fill(excluded, torch.finfo(bias.dtype).min) for bias in biases]
         if mask is not None:
             # Blocked as forward blocks it for the local path.
             mask = to_blocks(mask.unsqueeze(-1).to(self.dtype), z.shape[-4], z.shape[-3]).squeeze(-1).unsqueeze(1)

@@ -847,6 +847,8 @@ class TemplateFeatureGenerator(FeatureGeneratorBase):
         return True  # Always produces template features (placeholder or real)
 
     def _no_template_feats(self, n_tokens: int) -> dict[str, torch.Tensor]:
+        from .gpu_template import TEMPLATE_BB_COORDS_KEY, TEMPLATE_PB_COORDS_KEY, gpu_template_enabled
+
         n_templ = _NO_TEMPLATE_N_TEMPLATES
         feats: dict[str, torch.Tensor] = {}
         template_restype = torch.zeros(n_templ, n_tokens, NUM_RESTYPE_CLASSES, dtype=torch.int32)
@@ -854,10 +856,14 @@ class TemplateFeatureGenerator(FeatureGeneratorBase):
         feats["template_restype"] = template_restype
         feats["template_pseudo_beta_mask"] = torch.zeros(n_templ, n_tokens, dtype=torch.float32)
         feats["template_backbone_frame_mask"] = torch.zeros(n_templ, n_tokens, dtype=torch.float32)
-        feats["template_distogram"] = torch.zeros(
-            n_templ, n_tokens, n_tokens, TEMPLATE_DISTOGRAM_N_BINS, dtype=torch.float32
-        )
-        feats["template_unit_vector"] = torch.zeros(n_templ, n_tokens, n_tokens, 3, dtype=torch.float32)
+        if gpu_template_enabled():
+            feats[TEMPLATE_PB_COORDS_KEY] = torch.zeros(n_templ, n_tokens, 3, dtype=torch.float32)
+            feats[TEMPLATE_BB_COORDS_KEY] = torch.zeros(n_templ, n_tokens, 3, 3, dtype=torch.float32)
+        else:
+            feats["template_distogram"] = torch.zeros(
+                n_templ, n_tokens, n_tokens, TEMPLATE_DISTOGRAM_N_BINS, dtype=torch.float32
+            )
+            feats["template_unit_vector"] = torch.zeros(n_templ, n_tokens, n_tokens, 3, dtype=torch.float32)
         return feats
 
     def __call__(
@@ -991,6 +997,16 @@ class TemplateFeatureGenerator(FeatureGeneratorBase):
         )
         feats["template_pseudo_beta_mask"] = pb_mask
         feats["template_backbone_frame_mask"] = bb_mask
+
+        from .gpu_template import TEMPLATE_BB_COORDS_KEY, TEMPLATE_PB_COORDS_KEY, gpu_template_enabled
+
+        if gpu_template_enabled():
+            # Keep float64 precision for pseudo-beta coords so GPU distogram bin boundaries match CPU bit-for-bit
+            # (only [T, N, 3] = 128 KB for 4x1339 vs 1,205 MB for dense distogram + unit vectors!).
+            feats[TEMPLATE_PB_COORDS_KEY] = torch.from_numpy(np.nan_to_num(pb_coords, nan=0.0).copy())
+            feats[TEMPLATE_BB_COORDS_KEY] = torch.from_numpy(np.nan_to_num(frame_coords, nan=0.0).astype(np.float32))
+            return feats
+
         active_pb = np.flatnonzero(~np.isnan(pb_coords).all(axis=(1, 2)))
         active_bb = np.flatnonzero(~np.isnan(frame_coords).all(axis=(1, 2, 3)))
         dist_slots = np.arange(n_templ) if n_tokens >= _DISTOGRAM_MIN_TOKENS else active_pb

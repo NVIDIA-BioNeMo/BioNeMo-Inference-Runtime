@@ -99,7 +99,13 @@ class AuxiliaryHeads(nn.Module):
             del aux_out["lddt_logits"]
             if self.config.tm.enabled:
                 aux_out.update(
-                    compact_tm_scores(outputs["pair"], self.tm, outputs.get("asym_id"), self.config.tm.no_bins)
+                    compact_tm_scores(
+                        outputs["pair"],
+                        self.tm,
+                        outputs.get("asym_id"),
+                        self.config.tm.no_bins,
+                        residue_weights=outputs.get("seq_mask"),
+                    )
                 )
                 if "iptm_score" in aux_out:
                     aux_out["weighted_ptm_score"] = (
@@ -120,16 +126,47 @@ class AuxiliaryHeads(nn.Module):
         if self.config.tm.enabled:
             tm_logits = self.tm(outputs["pair"])
             aux_out["tm_logits"] = tm_logits
-            aux_out["ptm_score"] = compute_tm(tm_logits, no_bins=self.config.tm.no_bins)
-            asym_id = outputs.get("asym_id")
-            if asym_id is not None:
-                aux_out["iptm_score"] = compute_tm(
-                    tm_logits, asym_id=asym_id, interface=True, no_bins=self.config.tm.no_bins
-                )
-                aux_out["weighted_ptm_score"] = (
-                    self.config.tm.iptm_weight * aux_out["iptm_score"]
-                    + self.config.tm.ptm_weight * aux_out["ptm_score"]
-                )
+            seq_mask = outputs.get("seq_mask")
+            if tm_logits.ndim == 4:
+                asym_id = outputs.get("asym_id")
+                ptms = []
+                iptms = []
+                for b in range(tm_logits.shape[0]):
+                    w_b = seq_mask[b] if (seq_mask is not None and seq_mask.ndim >= 2) else seq_mask
+                    ptms.append(compute_tm(tm_logits[b], residue_weights=w_b, no_bins=self.config.tm.no_bins))
+                    if asym_id is not None:
+                        a_b = asym_id[b] if asym_id.ndim >= 2 else asym_id
+                        iptms.append(
+                            compute_tm(
+                                tm_logits[b],
+                                residue_weights=w_b,
+                                asym_id=a_b,
+                                interface=True,
+                                no_bins=self.config.tm.no_bins,
+                            )
+                        )
+                aux_out["ptm_score"] = torch.stack(ptms, dim=0)
+                if asym_id is not None:
+                    aux_out["iptm_score"] = torch.stack(iptms, dim=0)
+                    aux_out["weighted_ptm_score"] = (
+                        self.config.tm.iptm_weight * aux_out["iptm_score"]
+                        + self.config.tm.ptm_weight * aux_out["ptm_score"]
+                    )
+            else:
+                aux_out["ptm_score"] = compute_tm(tm_logits, residue_weights=seq_mask, no_bins=self.config.tm.no_bins)
+                asym_id = outputs.get("asym_id")
+                if asym_id is not None:
+                    aux_out["iptm_score"] = compute_tm(
+                        tm_logits,
+                        residue_weights=seq_mask,
+                        asym_id=asym_id,
+                        interface=True,
+                        no_bins=self.config.tm.no_bins,
+                    )
+                    aux_out["weighted_ptm_score"] = (
+                        self.config.tm.iptm_weight * aux_out["iptm_score"]
+                        + self.config.tm.ptm_weight * aux_out["ptm_score"]
+                    )
 
             aux_out.update(compute_predicted_aligned_error(tm_logits, no_bins=self.config.tm.no_bins))
 

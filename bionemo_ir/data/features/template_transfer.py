@@ -60,6 +60,8 @@ def transfer_template_tensor(
     value: torch.Tensor | np.ndarray,
     device: torch.device | str,
     spec: tuple[int, tuple[int, ...], tuple[int, ...]],
+    *,
+    non_blocking: bool = False,
 ) -> torch.Tensor:
     """Create dense +0 slots on the device and copy populated slots verbatim.
 
@@ -67,6 +69,7 @@ def transfer_template_tensor(
         value: Dense CPU feature, with an optional leading batch dimension.
         device: Destination device.
         spec: Template axis, populated slot indices and original logical shape.
+        non_blocking: Enqueue copies on the current stream. The caller retains the source until completion.
     """
     axis, active, shape = spec
     if tuple(value.shape) != tuple(shape) or not 0 <= axis < value.ndim:
@@ -80,9 +83,11 @@ def transfer_template_tensor(
         dtype = value.dtype
     output = torch.zeros(shape, dtype=dtype, device=device)
     for slot in active:
-        if isinstance(value, np.ndarray):
+        if non_blocking and isinstance(value, np.ndarray) and value.flags.writeable:
+            payload = torch.from_numpy(value).select(axis, slot)
+        elif isinstance(value, np.ndarray):
             payload = torch.from_numpy(np.take(value, slot, axis=axis))
         else:
             payload = value.select(axis, slot)
-        output.select(axis, slot).copy_(payload)
+        output.select(axis, slot).copy_(payload, non_blocking=non_blocking and payload.is_pinned())
     return output

@@ -225,6 +225,45 @@ class AttnEpilogue:
         """
         if not self._shapes_supported(mha_o, gate, weight, residual, output, bias, output_gate):
             return None
+        if (
+            residual is not None
+            and gate.shape[0] > 1
+            and output_gate is None
+            and residual.stride(0) != gate.shape[1] * residual.stride(1)
+            and residual.transpose(1, 2).is_contiguous()
+        ):
+            # A transposed pair has no constant stride for the kernel's B*I mode.
+            # Each batch slice does. Check batch alignment before the first
+            # write, including when the caller accumulates into the residual.
+            if (
+                gate.shape[1] * gate.shape[2] <= 1
+                or not mha_o.is_contiguous()
+                or gate.stride(0) * gate.element_size() % 16
+            ):
+                return None
+            if output is None:
+                output = torch.empty_like(residual)
+            elif not (output.is_contiguous() or output.transpose(1, 2).is_contiguous()):
+                return None
+            batch, rows = gate.shape[:2]
+            attention = mha_o.view(batch, rows, *mha_o.shape[-3:])
+            for i in range(batch):
+                item = slice(i, i + 1)
+                if self._run(attention[i], gate[item], weight, residual[item], output[item], bias, None) is None:
+                    return None
+            return output
+        return self._run(mha_o, gate, weight, residual, output, bias, output_gate)
+
+    def _run(
+        self,
+        mha_o: torch.Tensor,
+        gate: torch.Tensor,
+        weight: torch.Tensor,
+        residual: torch.Tensor | None,
+        output: torch.Tensor | None,
+        bias: torch.Tensor | None,
+        output_gate: torch.Tensor | None,
+    ) -> torch.Tensor | None:
         layouts = {
             "o": _attention_layout(mha_o, self._heads, self._head_dim),
             "g": _pair_layout(gate),

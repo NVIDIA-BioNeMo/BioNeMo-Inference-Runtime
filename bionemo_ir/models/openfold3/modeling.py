@@ -317,6 +317,10 @@ class OpenFold3(nn.Module, OptimizedModuleSetterMixin):
         """
 
         pairformer_dtype = self.config.trunk.pairformer.torch_dtype
+        if "template_distogram" not in batch and "template_pseudo_beta_coords" in batch:
+            from bionemo_ir.models.openfold3.components.gpu_template import materialize_of3_template_pair_features
+
+            batch = materialize_of3_template_pair_features(batch)
         s_input, s_init, z_init = self.input_embedder(
             batch=batch,
             attn_metadata=attn_metadata,

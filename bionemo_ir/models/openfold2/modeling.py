@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import importlib
 from typing import Any
 
 import torch
@@ -22,7 +23,8 @@ from bionemo_ir.logger import logger
 
 # isort: off
 import bionemo_ir.models.openfold2.const as residue_constants
-from bionemo_ir._torch.graph_optimization import GraphRegion, eager_graphs
+from bionemo_ir._torch.graph_optimization import GraphRegion
+from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import SharedGraphPool, current_graph_stream_slot
 from bionemo_ir._torch.graph_optimization.graph_policy import _release_unused_graphs
 from bionemo_ir._torch.attention_backend import auto_select_triangle_attention_backend, get_attention_backend
 from bionemo_ir._torch.layers.normalization import replace_with_fused_layernorm
@@ -94,6 +96,142 @@ def _compact_msa_features(feats: dict[str, torch.Tensor], *, template_msa_rows: 
     }
 
 
+_EXTRA_MSA_ROW_KEYS = (
+    "extra_msa",
+    "extra_msa_mask",
+    "extra_has_deletion",
+    "extra_deletion_value",
+    "extra_deletion_matrix",
+)
+
+
+_EXTRA_MSA_BUCKETS = (16, 32, 64, 128, 256, 512, 1024, 1536, 2048, 2560, 3072, 4096, 5120)
+_STRUCTURE_OUTPUT_KEYS = ("frames", "sidechain_frames", "unnormalized_angles", "angles", "positions", "single")
+
+
+def _compact_extra_msa_features(feats: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Trim trailing all-masked extra-MSA rows before entering the trunk graph.
+
+    Keeps the prefix through the last supported extra-MSA row across the batch,
+    snapped to coarse bucket sizes so heterogeneous targets reuse cached CUDA
+    graphs. Internal holes stay in place; if any active residue column has no
+    supported extra-MSA key, retains the full extent so the finite-bias
+    all-masked softmax matches identically.
+    """
+    mask = feats.get("extra_msa_mask")
+    if mask is None:
+        return feats
+    n_rows = mask.shape[-2]
+    if n_rows <= 16:
+        return feats
+    supported = mask.bool()
+    empty_column = (feats["seq_mask"].bool() & ~supported.any(dim=-2)).any()
+    row_support = supported.any(dim=-1).reshape(-1, n_rows).any(dim=0)
+    indices = torch.arange(1, n_rows + 1, device=mask.device)
+    last_row = int(torch.where(empty_column, n_rows, torch.where(row_support, indices, 0).amax()).item())
+    if last_row == 0:
+        return feats
+    n_compact = next((b for b in _EXTRA_MSA_BUCKETS if last_row <= b), n_rows)
+    n_compact = min(n_rows, n_compact)
+    if n_compact == n_rows:
+        return feats
+    compacted = dict(feats)
+    for key in _EXTRA_MSA_ROW_KEYS:
+        tensor = feats.get(key)
+        if tensor is not None and tensor.ndim >= 2 and tensor.shape[-2] == n_rows:
+            compacted[key] = tensor[..., :n_compact, :].contiguous()
+    return compacted
+
+
+def _pad_of2_cycle_tensor(tensor: torch.Tensor, target_shape: tuple[int, ...]) -> torch.Tensor:
+    if tuple(tensor.shape) == target_shape:
+        return tensor
+    pads: list[int] = []
+    for cur, tgt in zip(reversed(tensor.shape), reversed(target_shape), strict=True):
+        pads.extend([0, tgt - cur])
+    return F.pad(tensor, pads, value=0)
+
+
+# Residue-dim axes for unbatched single-cycle OpenFold2 tensors materialized per cycle.
+_OF2_CYCLE_RES_AXES: dict[str, tuple[int, ...]] = {
+    "aatype": (0,),
+    "all_atom_mask": (0,),
+    "all_atom_positions": (0,),
+    "asym_id": (0,),
+    "atom14_alt_gt_exists": (0,),
+    "atom14_alt_gt_positions": (0,),
+    "atom14_atom_exists": (0,),
+    "atom14_atom_is_ambiguous": (0,),
+    "atom14_gt_exists": (0,),
+    "atom14_gt_positions": (0,),
+    "atom37_atom_exists": (0,),
+    "backbone_rigid_mask": (0,),
+    "backbone_rigid_tensor": (0,),
+    "bert_mask": (1,),
+    "between_segment_residues": (0,),
+    "chi_angles_sin_cos": (0,),
+    "chi_mask": (0,),
+    "entity_id": (0,),
+    "extra_deletion_matrix": (1,),
+    "extra_deletion_value": (1,),
+    "extra_has_deletion": (1,),
+    "extra_msa": (1,),
+    "extra_msa_mask": (1,),
+    "msa_feat": (1,),
+    "msa_mask": (1,),
+    "pseudo_beta": (0,),
+    "pseudo_beta_mask": (0,),
+    "residue_index": (0,),
+    "residx_atom14_to_atom37": (0,),
+    "residx_atom37_to_atom14": (0,),
+    "rigidgroups_alt_gt_frames": (0,),
+    "rigidgroups_group_exists": (0,),
+    "rigidgroups_group_is_ambiguous": (0,),
+    "rigidgroups_gt_exists": (0,),
+    "rigidgroups_gt_frames": (0,),
+    "seq_mask": (0,),
+    "sym_id": (0,),
+    "target_feat": (0,),
+    "template_aatype": (1,),
+    "template_all_atom_mask": (1,),
+    "template_all_atom_positions": (1,),
+    "template_alt_torsion_angles_sin_cos": (1,),
+    "template_pseudo_beta": (1,),
+    "template_pseudo_beta_mask": (1,),
+    "template_torsion_angles_mask": (1,),
+    "template_torsion_angles_sin_cos": (1,),
+    "true_msa": (1,),
+}
+
+
+def _stack_of2_cycle_batches(
+    item_batches: list[dict[str, torch.Tensor]],
+    *,
+    target_tokens: int,
+) -> dict[str, torch.Tensor]:
+    """Pad and stack ``B`` unbatched per-cycle OpenFold2 dicts into one ``[B, ...]`` batch."""
+    common_keys = set(item_batches[0].keys())
+    for item in item_batches[1:]:
+        common_keys &= set(item.keys())
+    stacked: dict[str, torch.Tensor] = {}
+    for key in sorted(common_keys):
+        vals = [item[key] for item in item_batches]
+        if not all(isinstance(v, torch.Tensor) for v in vals):
+            continue
+        first = vals[0]
+        if first.ndim == 0:
+            stacked[key] = torch.stack(vals, dim=0)
+            continue
+        target_dims = [max(int(v.shape[d]) for v in vals) for d in range(first.ndim)]
+        for ax in _OF2_CYCLE_RES_AXES.get(key, ()):
+            if ax < len(target_dims):
+                target_dims[ax] = max(target_dims[ax], target_tokens)
+        target_shape = tuple(target_dims)
+        padded = [_pad_of2_cycle_tensor(v, target_shape) for v in vals]
+        stacked[key] = torch.stack(padded, dim=0).contiguous()
+    return stacked
+
+
 def _template_msa_row_count(feats: dict[str, torch.Tensor], *, is_multimer: bool) -> int | None:
     """Resolve a safe template prefix outside capture without trimming pair features."""
     if is_multimer:
@@ -120,7 +258,7 @@ def _template_msa_row_count(feats: dict[str, torch.Tensor], *, is_multimer: bool
 
 
 class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
-    GRAPH_REGIONS = {"trunk": "trunk_graph"}
+    GRAPH_REGIONS = {"trunk": "trunk_graph", "structure": "structure_graph"}
 
     def __init__(self, config: BaseConfig = None, include_load_weights: bool = True, model_name: str | None = None):
         super().__init__()
@@ -158,6 +296,12 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
         self.structure_module = StructureModule(self.config.structure_module)
         self.aux_heads = AuxiliaryHeads(self.config.confidence_module)
         self.trunk_graph = GraphRegion(self, "_recycle_step", self.config.trunk.graph_optimization_config)
+        self.structure_graph = GraphRegion(
+            self, "_structure_step", self.config.structure_module.graph_optimization_config
+        )
+        shared_pool = SharedGraphPool()
+        self.trunk_graph.set_shared_graph_pool(shared_pool)
+        self.structure_graph.set_shared_graph_pool(shared_pool)
 
         if include_load_weights:
             self.load_weights()
@@ -214,8 +358,9 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
             self.config.confidence_module, weights=weights, model_name=self.model_name
         )
         self.aux_heads.load_weights(aux_heads_weights)
-        # The component loaders above do not reach this region; drop graphs over the old weights.
+        # The component loaders above do not reach these regions; drop graphs over the old weights.
         self.trunk_graph.reset()
+        self.structure_graph.reset()
 
     @staticmethod
     def get_pretrained_config(model_name: str = SupMat.OpenFold2_PTM1) -> BaseConfig:
@@ -326,6 +471,8 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
                 templ_dim,
                 skip_template_pair_stack=skip_template_pair_stack,
                 template_mask_any=template_mask_any,
+                cached_template_pair_stack=feats.get("_cached_template_pair_stack"),
+                cached_template_single=feats.get("_cached_template_single"),
             )
         return template_embeds
 
@@ -360,6 +507,11 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
 
         if self.config.recycle_early_stop_tolerance < 0:
             return False
+
+        if prev_pos.ndim == 4:
+            return all(
+                self.tolerance_reached(prev_pos[b], next_pos[b], mask[b], eps=eps) for b in range(prev_pos.shape[0])
+            )
 
         ca_idx = residue_constants.atom_order["CA"]
         sq_diff = (distances(prev_pos[..., ca_idx, :]) - distances(next_pos[..., ca_idx, :])) ** 2
@@ -478,6 +630,17 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
 
         return m, z, s
 
+    def _structure_step(
+        self,
+        s: torch.Tensor,
+        z: torch.Tensor,
+        aatype: torch.Tensor,
+        mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Run the structure module and return its tensor outputs as a tuple for CUDA-graph capture."""
+        out = self.structure_module(s, z, aatype, mask=mask)
+        return tuple(out[k] for k in _STRUCTURE_OUTPUT_KEYS)
+
     def iteration(
         self, feats: dict[str, torch.Tensor], prevs: list[torch.Tensor], extra_msa_present: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -496,6 +659,12 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
         # in the graph key, and replay copies new masks even within one bucket.
         template_msa_rows = _template_msa_row_count(trunk_feats, is_multimer=self.is_multimer)
         trunk_feats = _compact_msa_features(trunk_feats, template_msa_rows=template_msa_rows or 0)
+        if extra_msa_present and getattr(self.config, "enable_extra_msa", False):
+            trunk_feats = _compact_extra_msa_features(trunk_feats)
+        else:
+            # The pair-only extra-MSA path never reads these rows. Leaving them in
+            # the graph input would allocate and refresh a full static copy.
+            trunk_feats = {key: value for key, value in trunk_feats.items() if key not in _EXTRA_MSA_ROW_KEYS}
         m, z, s = self.trunk_graph(
             feats=trunk_feats,
             m_1_prev=m_1_prev.contiguous(),
@@ -508,8 +677,17 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
             extra_msa_present=extra_msa_present,
         )
 
-        structure_output = {}
-        structure_output = self.structure_module(s, z, feats["aatype"], mask=feats["seq_mask"].to(dtype=s.dtype))
+        structure_graph = getattr(self, "structure_graph", None)
+        if structure_graph is not None:
+            struct_tensors = structure_graph(
+                s=s.contiguous(),
+                z=z.contiguous(),
+                aatype=feats["aatype"].contiguous(),
+                mask=feats["seq_mask"].to(dtype=s.dtype).contiguous(),
+            )
+            structure_output = dict(zip(_STRUCTURE_OUTPUT_KEYS, struct_tensors, strict=True))
+        else:
+            structure_output = self.structure_module(s, z, feats["aatype"], mask=feats["seq_mask"].to(dtype=s.dtype))
 
         structure_output["pair"] = z
 
@@ -536,52 +714,160 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
     def forward(self, feed_dict: dict[str, torch.Tensor], recycling_steps: int = None) -> dict[str, torch.Tensor]:
         """Forward pass for the OpenFold2 model"""
         device = next(self.parameters()).device
-        batch_dims = feed_dict["target_feat"].shape[:-3]
-        n_res = feed_dict["target_feat"].shape[-3]
-        feed_dict["msa_feat"].shape[-4]
-        num_iters = feed_dict["aatype"].shape[-1]
+        is_batched_lazy = "of2_batched_items" in feed_dict
+        is_lazy_recycle = (not is_batched_lazy) and ("of2_num_recycles" in feed_dict)
+        if is_batched_lazy:
+            batched_items = feed_dict["of2_batched_items"]
+            batch_dims = (len(batched_items),)
+            n_res = int(
+                feed_dict.get(
+                    "of2_target_tokens",
+                    max(int(item["aatype"].shape[-1]) for item in batched_items),
+                )
+            )
+            num_iters = min(int(item["of2_num_recycles"].item()) for item in batched_items)
+        elif is_lazy_recycle:
+            batch_dims = feed_dict["aatype"].shape[:-1]
+            n_res = feed_dict["aatype"].shape[-1]
+            num_iters = int(feed_dict["of2_num_recycles"].item())
+        else:
+            batch_dims = feed_dict["target_feat"].shape[:-3]
+            n_res = feed_dict["target_feat"].shape[-3]
+            num_iters = feed_dict["aatype"].shape[-1]
         if recycling_steps is not None:
             num_iters = min(num_iters, recycling_steps)
 
-        _release_unused_graphs((self.trunk_graph,), num_tokens=n_res)
+        if current_graph_stream_slot() == 0:
+            regions = [self.trunk_graph]
+            structure_graph = getattr(self, "structure_graph", None)
+            if structure_graph is not None:
+                regions.append(structure_graph)
+            _release_unused_graphs(regions, num_tokens=n_res)
 
+        # Match the trunk output dtype (bf16) from cycle 0 onward so cycle 0 shares the exact
+        # same CUDA graph signature as recycles 1..N (zeros are bit-identical across fp32/bf16).
+        trunk_cfg = getattr(self.config, "trunk", None)
+        evo_cfg = getattr(trunk_cfg, "evoformer_stack", None)
+        recycle_dtype = getattr(evo_cfg, "torch_dtype", self.config.input_embedder.torch_dtype)
+        struct_cfg = getattr(self.config, "structure_module", None)
+        struct_dtype = getattr(struct_cfg, "torch_dtype", self.config.input_embedder.torch_dtype)
         # [*, N_res, C_m]
         m_1_prev = torch.zeros(
             (*batch_dims, n_res, self.config.input_embedder.c_m),
             device=device,
-            dtype=self.config.input_embedder.torch_dtype,
+            dtype=recycle_dtype,
         )
 
         # [*, N_res, N_res, C_z]
         z_prev = torch.zeros(
             (*batch_dims, n_res, n_res, self.config.input_embedder.c_z),
             device=device,
-            dtype=self.config.input_embedder.torch_dtype,
+            dtype=recycle_dtype,
         )
 
         # [*, N_res, 3]
         x_prev = torch.zeros(
             (*batch_dims, n_res, residue_constants.atom_type_num, 3),
             device=device,
-            dtype=self.config.input_embedder.torch_dtype,
+            dtype=struct_dtype,
         )
 
-        # One host read for every cycle: whether any extra-MSA entry is unmasked.
-        extra_msa_present = [True] * num_iters
-        if self.config.enable_extra_msa:
-            extra_msa_mask = feed_dict["extra_msa_mask"]
-            extra_msa_present = extra_msa_mask.reshape(-1, extra_msa_mask.shape[-1]).any(dim=0).tolist()
+        batched_featurizers = None
+        cycle_featurizer = None
+        if is_batched_lazy:
+            ff_mod = importlib.import_module("bionemo_ir.models.openfold2.components.feature_factory")
+            gr_mod = importlib.import_module("bionemo_ir.models.openfold2.components.gpu_recycle")
+            batched_featurizers = [
+                gr_mod.OpenFold2CycleFeaturizer(
+                    self.config,
+                    item_dict,
+                    device=device,
+                    monomer_keys=ff_mod._MONOMER_FEATURE_KEYS,
+                    multimer_keys=ff_mod._MULTIMER_FEATURE_KEYS,
+                )
+                for item_dict in feed_dict["of2_batched_items"]
+            ]
+            extra_msa_present = None
+        elif is_lazy_recycle:
+            ff_mod = importlib.import_module("bionemo_ir.models.openfold2.components.feature_factory")
+            gr_mod = importlib.import_module("bionemo_ir.models.openfold2.components.gpu_recycle")
+            cycle_featurizer = gr_mod.OpenFold2CycleFeaturizer(
+                self.config,
+                feed_dict,
+                device=device,
+                monomer_keys=ff_mod._MONOMER_FEATURE_KEYS,
+                multimer_keys=ff_mod._MULTIMER_FEATURE_KEYS,
+            )
+            extra_msa_present = None
+        else:
+            # One host read for every cycle: whether any extra-MSA entry is unmasked.
+            extra_msa_present = [True] * num_iters
+            if self.config.enable_extra_msa:
+                extra_msa_mask = feed_dict["extra_msa_mask"]
+                extra_msa_present = extra_msa_mask.reshape(-1, extra_msa_mask.shape[-1]).any(dim=0).tolist()
+
+        # Monomer template pair-stack and torsion-angle embeddings are recycle-invariant
+        # (independent of recycled z); precompute them once on cycle 0 and reuse across cycles.
+        cached_template_pair_stack: torch.Tensor | None = None
+        cached_template_single: torch.Tensor | None = None
+        cache_monomer_templates = (
+            not self.is_multimer and self.config.enable_template and num_iters > 1 and not torch.is_grad_enabled()
+        )
 
         prevs = [m_1_prev, z_prev, x_prev]
         num_recycles = 0
         model_prediction = {}
+        batch: dict[str, torch.Tensor] = {}
         for cycle_no in range(num_iters):
-            batch = self.get_current_batch(feed_dict, cycle_no)
-            # Cycle 0 runs a different state dtype, so capture starts at recycle 1.
-            with eager_graphs(cycle_no == 0):
-                structure_output, m_1_prev, z_prev, x_prev, early_stop = self.iteration(
-                    batch, prevs, extra_msa_present=extra_msa_present[cycle_no]
+            if batched_featurizers is not None or cycle_featurizer is not None:
+                batch = (
+                    _stack_of2_cycle_batches([f.next_cycle() for f in batched_featurizers], target_tokens=n_res)
+                    if batched_featurizers is not None
+                    else cycle_featurizer.next_cycle()
                 )
+                cycle_extra_present = (
+                    bool(batch["extra_msa_mask"].any().item())
+                    if (self.config.enable_extra_msa and "extra_msa_mask" in batch)
+                    else True
+                )
+            else:
+                batch = self.get_current_batch(feed_dict, cycle_no)
+                cycle_extra_present = extra_msa_present[cycle_no]
+
+            if cache_monomer_templates and "template_aatype" in batch and "template_mask" in batch:
+                if cycle_no == 0:
+                    t_present = batch.get("is_template_present", True)
+                    if torch.is_tensor(t_present):
+                        t_present = bool(t_present.any().item()) if t_present.numel() else False
+                    else:
+                        t_present = bool(t_present)
+                    skip_tps = self.config.skip_template_pair_stack or (not t_present)
+                    template_feats = {k: v for k, v in batch.items() if k.startswith("template_")}
+                    if self.template_mask_any(batch):
+                        seq_mask = batch["seq_mask"]
+                        pair_mask = (seq_mask[..., None] * seq_mask[..., None, :]).to(
+                            dtype=self.config.input_embedder.torch_dtype
+                        )
+                        templ_dim = len(batch["target_feat"].shape[:-2])
+                        cached_template_pair_stack = self.template_embedder.embed_pair_stack(
+                            template_feats,
+                            pair_mask,
+                            templ_dim,
+                            skip_tps,
+                            target_dtype=self.config.input_embedder.torch_dtype,
+                        )
+                    if self.template_embedder.config.embed_angles:
+                        cached_template_single = self.template_embedder.embed_single(template_feats)
+                if cached_template_pair_stack is not None or cached_template_single is not None:
+                    batch = dict(batch)
+                    if cached_template_pair_stack is not None:
+                        batch["_cached_template_pair_stack"] = cached_template_pair_stack
+                    if cached_template_single is not None:
+                        batch["_cached_template_single"] = cached_template_single
+
+            structure_output, m_1_prev, z_prev, x_prev, early_stop = self.iteration(
+                batch, prevs, extra_msa_present=cycle_extra_present
+            )
             prevs = [m_1_prev, z_prev, x_prev]
             num_recycles += 1
             if early_stop:
@@ -592,6 +878,7 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
         if "asym_id" in batch:
             model_prediction["asym_id"] = batch["asym_id"]
 
-        model_prediction.update(self.aux_heads(model_prediction))
+        aux_inputs = {**model_prediction, "seq_mask": batch["seq_mask"]} if "seq_mask" in batch else model_prediction
+        model_prediction.update(self.aux_heads(aux_inputs))
 
         return model_prediction

@@ -159,15 +159,24 @@ class DesignAdapter(ProcessorAdapter):
         ]
 
     def engine_binding(
-        self, engine: DesignEngineSpec, stages: DesignStagesSpec, execution: ExecutionSpec
+        self,
+        engine: DesignEngineSpec,
+        stages: DesignStagesSpec,
+        execution: ExecutionSpec,
+        *,
+        has_scorers: bool = False,
     ) -> EngineBinding:
         # Leave device=None unresolved on the driver so a CPU-only Ray driver defers selection to the worker.
+        writer_enabled = not (
+            stages.writer is False or (isinstance(stages.writer, DesignWriterStageConfig) and not stages.writer.enabled)
+        )
         engine_args = {
             "model_source": engine.model_source,
             "engine_kwargs": dict(engine.engine_kwargs),
             "runtime_args": dict(engine.runtime_args),
             "device": engine.device,
             "rng_mode": engine.rng_mode,
+            "defer_restore": writer_enabled and execution.batching is not None and not has_scorers,
         }
         return engine_stage_binding(stages.engine, execution, engine_args)
 
@@ -234,6 +243,8 @@ class DesignAdapter(ProcessorAdapter):
             featurizer=featurizer,
             self_conditions=bool(extra.get("self_conditions", True)),
             capabilities=coerce_capabilities(capabilities) if capabilities is not None else None,
+            model_name=str(engine_args.get("model_source") or ""),
+            defer_restore=bool(engine_args.get("defer_restore", False)),
         )
 
     def entry_metrics(self, candidate: Candidate) -> dict[str, float]:

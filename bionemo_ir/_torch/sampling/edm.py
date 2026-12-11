@@ -50,7 +50,7 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
-from bionemo_ir._torch.layers.random_augmentation import centre_random_augmentation
+from bionemo_ir._torch.layers.random_augmentation import RigidFrame, centre_random_augmentation_with_frame
 from bionemo_ir._torch.sampling.contracts import (
     SamplingContext,
     SamplingIntegratorConfig,
@@ -59,7 +59,7 @@ from bionemo_ir._torch.sampling.contracts import (
 )
 from bionemo_ir._torch.sampling.denoise_integrator import DenoiseIntegratorTemplate
 from bionemo_ir._torch.sampling.hooks import DenoiseHookPipeline
-from bionemo_ir.dsl_kernels.triton.edm import churn_update, supports_churn
+from bionemo_ir.dsl_kernels.triton.edm import churn_update, euler_update, supports_churn
 
 EDMFinalMode = Literal["keep", "zero", "append_zero"]
 
@@ -176,6 +176,7 @@ class EDMRolloutPlan(SamplingRolloutPlan[torch.Tensor]):
     atom_mask: torch.Tensor | None = None
     augment_coordinates: bool = True
     integrator_config: InitVar[EDMIntegratorConfig | None] = None
+    item_streams: tuple[tuple[int, torch.Generator], ...] = ()
     churn_levels: _PreparedEDMLevels | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self, integrator_config: EDMIntegratorConfig | None) -> None:
@@ -205,6 +206,40 @@ class EDMRolloutPlan(SamplingRolloutPlan[torch.Tensor]):
                 integrator_config, schedule, gamma, schedule[:-1] * (gamma + 1), schedule_host, gamma_host
             )
             object.__setattr__(self, "churn_levels", levels)
+
+    def noise(self, generator: torch.Generator) -> torch.Tensor:
+        """Draw on each seeded request's native atom axis before padding to the batch."""
+        if not self.item_streams:
+            return torch.randn(self.coords_shape, device=self.device, dtype=self.dtype, generator=generator)
+        _, samples, atoms, _ = self.coords_shape
+        return torch.cat(
+            [
+                F.pad(
+                    torch.randn((1, samples, length, 3), device=self.device, dtype=self.dtype, generator=rng),
+                    (0, 0, 0, atoms - length),
+                )
+                for length, rng in self.item_streams
+            ]
+        )
+
+    def augment(self, state: torch.Tensor, generator: torch.Generator) -> tuple[torch.Tensor, RigidFrame]:
+        """Draw each rigid transform on the stream that supplied the item's noise."""
+        if not self.item_streams:
+            return centre_random_augmentation_with_frame(state, self.atom_mask, generator=generator)
+        frames, coords = [], []
+        for i, (length, rng) in enumerate(self.item_streams):
+            item_mask = None if self.atom_mask is None else self.atom_mask[i : i + 1, ..., :length]
+            item, frame = centre_random_augmentation_with_frame(
+                state[i : i + 1, ..., :length, :].contiguous(), item_mask, generator=rng
+            )
+            coords.append(F.pad(item, (0, 0, 0, state.shape[-2] - length)))
+            frames.append(frame)
+        return torch.cat(coords), RigidFrame(
+            torch.cat([f.centre for f in frames]),
+            torch.cat([f.rotation for f in frames]),
+            torch.cat([f.translation for f in frames]),
+            self.atom_mask,
+        )
 
     @property
     def num_steps(self) -> int:
@@ -300,6 +335,12 @@ def edm_euler_update(
         # Python noise levels fold the whole update into one fused kernel:
         # x + c (x - D) == lerp(x, D, -c) with c = step_scale (s_next - s_hat) / s_hat.
         return torch.lerp(x_noisy, x_denoised, -step_scale * (sigma_next - sigma_hat) / sigma_hat)
+    if (
+        isinstance(sigma_hat, torch.Tensor)
+        and isinstance(sigma_next, torch.Tensor)
+        and supports_churn(x_noisy, x_denoised, sigma_hat, sigma_next)
+    ):
+        return euler_update(x_noisy, x_denoised, sigma_hat, sigma_next, step_scale)
     direction = (x_noisy - x_denoised) / sigma_hat
     return x_noisy + step_scale * (sigma_next - sigma_hat) * direction
 
@@ -322,14 +363,14 @@ class AF3EDMIntegrator(
 
     def initialize(self, plan: EDMRolloutPlan, context: SamplingContext) -> torch.Tensor:
         # Algorithm 2, line 2: x_0 ~ N(0, sigma_0^2 I).
-        noise = torch.randn(plan.coords_shape, device=plan.device, dtype=plan.dtype, generator=context.generator)
+        noise = plan.noise(context.generator)
         return plan.schedule[0] * noise
 
     def augment_state(
         self, step_index: int, state: torch.Tensor, plan: EDMRolloutPlan, context: SamplingContext
     ) -> torch.Tensor:
         """Apply the step's rigid augmentation to the persistent coordinates."""
-        return centre_random_augmentation(state, plan.atom_mask, generator=context.generator)
+        return plan.augment(state, context.generator)[0]
 
     def prepare_denoise_step(
         self,
@@ -349,7 +390,7 @@ class AF3EDMIntegrator(
             gamma = self.config.churn_rates(sigma_next)
             sigma_hat = sigma_last * (gamma + 1)
         # Algorithm 2, lines 4 and 6: sample and inject churn noise.
-        noise = torch.randn(state.shape, device=plan.device, dtype=plan.dtype, generator=context.generator)
+        noise = plan.noise(context.generator)
         x_noisy = edm_churn(state, sigma_last, sigma_hat, noise, self.config.noise_scale)
         return EDMDenoiseStep(
             step_index=step_index,

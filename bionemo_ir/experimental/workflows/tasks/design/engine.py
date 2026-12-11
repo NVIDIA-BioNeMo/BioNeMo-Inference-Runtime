@@ -51,6 +51,7 @@ from bionemo_ir.experimental.workflows.rng import is_null_context
 
 #: ``Plan.data`` key under which an engine keeps what its model needs for a run.
 SCHEDULE = "schedule"
+_BATCH_SEED_KEY = "_batch_seed"
 
 
 def remaining_steps(num_steps: int, fraction: float) -> int:
@@ -172,6 +173,29 @@ class DesignState:
             extras={key: _select(value, index) for key, value in self.extras.items()},
         )
 
+    @classmethod
+    def stack(cls, states: Sequence[DesignState]) -> DesignState:
+        """Concatenate single-row or multi-row ``DesignState`` objects along axis 0."""
+        if not states:
+            raise ValueError("cannot stack an empty sequence of DesignState objects")
+        step = states[0].step
+        if any(s.step != step for s in states[1:]):
+            raise ValueError("all stacked DesignState objects must share the same step")
+        has_clean = all(s.clean_prediction is not None for s in states)
+        common_extras = set(states[0].extras.keys())
+        for s in states[1:]:
+            common_extras &= set(s.extras.keys())
+        return cls(
+            value=_stack_tree([s.value for s in states]),
+            step=step,
+            clean_prediction=_stack_tree([s.clean_prediction for s in states]) if has_clean else None,
+            extras={
+                key: _stack_tree([s.extras[key] for s in states])
+                for key in sorted(common_extras)
+                if all(s.extras[key] is not None for s in states)
+            },
+        )
+
     def serialize(self) -> bytes:
         """Return bytes identifying the state, for resume and for hashing.
 
@@ -240,6 +264,17 @@ def _select(value: Any, rows: Sequence[int]) -> Any:
     return _map_tree(value, on_tensor=lambda t: t[idx].clone(), on_array=lambda a: a[idx].copy())
 
 
+def _stack_tree(values: Sequence[Any]) -> Any:
+    first = values[0]
+    if torch.is_tensor(first):
+        return torch.cat(list(values), dim=0)
+    if isinstance(first, np.ndarray):
+        return np.concatenate(list(values), axis=0)
+    if isinstance(first, Mapping):
+        return {key: _stack_tree([v[key] for v in values]) for key in first}
+    return first
+
+
 def _detach_cpu_owning(tensor: torch.Tensor) -> torch.Tensor:
     detached = tensor.detach()
     return detached.cpu() if detached.device.type != "cpu" else detached.clone()
@@ -298,8 +333,12 @@ class DesignEngine(GenerativeEngine):
         featurizer: Callable[..., Mapping[str, Any]] | None = None,
         self_conditions: bool = True,
         capabilities: Capabilities | None = None,
+        model_name: str | None = None,
+        defer_restore: bool = False,
     ) -> None:
         self.model = model
+        self.model_name = model_name or type(model).__name__.lower()
+        self.defer_restore = bool(defer_restore)
         self.postprocessor = postprocessor
         model_featurize = getattr(model, "featurize", None)
         self.featurizer = featurizer if featurizer is not None else model_featurize
@@ -503,6 +542,104 @@ class DesignEngine(GenerativeEngine):
             Candidate(candidate_id=str(row), payload=dict(payload), provenance={"step": state.step, "what": what})
             for row, payload in enumerate(payloads)
         ]
+
+    @property
+    def batch_adapter(self) -> Any:
+        """Return the model-specific :class:`BatchAdapter` for ``B > 1`` design batching, if registered."""
+        from bionemo_ir.experimental.workflows.tasks.design.batch_adapters import get_design_batch_adapter
+
+        return get_design_batch_adapter(self.model_name)
+
+    @torch.inference_mode()
+    def execute_batch(
+        self,
+        items: Sequence[Any],
+        batch_adapter: Any,
+        *,
+        target_tokens: int,
+        target_atoms: int,
+        target_msa: int | None = None,
+    ) -> list[Any]:
+        """Run one VRAM-admitted ``B >= 1`` batch of design requests and return per-item payloads."""
+        if not items:
+            return []
+
+        collated = batch_adapter.collate_batch(
+            items,
+            target_tokens=target_tokens,
+            target_atoms=target_atoms,
+            target_msa=target_msa,
+        )
+        # Stage collated feature tensors to the model device once for sample_reference, advance, and decode.
+        dev = getattr(self.model, "device", None)
+        if dev is not None and isinstance(collated.get("features"), Mapping):
+            collated_dev = {
+                **collated,
+                "features": {
+                    k: (v.to(dev, non_blocking=True) if torch.is_tensor(v) and v.device != dev else v)
+                    for k, v in collated["features"].items()
+                },
+            }
+        else:
+            collated_dev = collated
+
+        seeds: list[int | None] = collated.get("_seeds", [None] * len(items))
+        lead_seed = int(seeds[0]) if seeds and seeds[0] is not None else None
+        gen = torch.Generator().manual_seed(lead_seed) if lead_seed is not None else None
+        schedule = self.model.schedule()
+        num_steps = self.model.plan_steps()
+
+        state = self.model.sample_reference(collated_dev, gen, rows=len(items))
+        final_state, _, extras = self.model.advance(
+            collated_dev,
+            state,
+            (0, num_steps),
+            schedule,
+            gen,
+            None,
+        )
+
+        decode_fn = getattr(batch_adapter, "decode_and_unbatch", None)
+        if callable(decode_fn):
+            outputs = decode_fn(
+                self.model,
+                collated,
+                final_state,
+                extras,
+                items,
+                self.postprocessor,
+                defer_restore=self.defer_restore,
+            )
+        else:
+            decoded = (
+                self.postprocessor(self.model, collated_dev, final_state, extras)
+                if self.postprocessor is not None
+                else self.model.decode_batch(collated_dev, final_state)
+            )
+            outputs = batch_adapter.unbatch_outputs(collated, decoded, items, self.postprocessor)
+        return [
+            {**payload, _BATCH_SEED_KEY: lead_seed} if isinstance(payload, Mapping) else payload for payload in outputs
+        ]
+
+    def readout_output(
+        self,
+        prepared: Any,
+        output: Any,
+        *,
+        seed: int | None = None,
+        what: str = "final",
+    ) -> list[Candidate]:
+        """Wrap one per-item batched design payload into a workflow :class:`Candidate`."""
+        del prepared
+        payload = dict(output)
+        has_batch_seed = _BATCH_SEED_KEY in payload
+        used_seed = payload.pop(_BATCH_SEED_KEY) if has_batch_seed else seed
+        provenance: dict[str, Any] = {"step": self.model.plan_steps(), "what": what}
+        if used_seed is not None:
+            provenance["seed"] = int(used_seed)
+        elif has_batch_seed:
+            provenance["seed"] = None
+        return [Candidate(candidate_id="0", payload=payload, provenance=provenance)]
 
 
 __all__ = [

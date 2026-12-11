@@ -470,6 +470,11 @@ class DiffusionModule(nn.Module):
             prepared_pair_biases=diffusion_conditioning_kwargs.get("prepared_atom_dec_bias"),
             prepared_atom_to_token=diffusion_conditioning_kwargs.get("prepared_atom_to_token"),
             prepared_transition_conds=diffusion_conditioning_kwargs.get("prepared_atom_dec_transition"),
+            **(
+                {"projection_atoms": diffusion_conditioning_kwargs["projection_atoms"]}
+                if "projection_atoms" in diffusion_conditioning_kwargs
+                else {}
+            ),
         )
 
         return r_update, a
@@ -547,6 +552,7 @@ class BoltzEDMSamplingState:
     atom_coords_denoised: torch.Tensor | None = None
     token_repr: torch.Tensor | None = None
     token_a: torch.Tensor | None = None
+    noise_atoms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -580,9 +586,23 @@ class BoltzEDMDenoiseStep:
 class BoltzRandomRigidAugmentationHook:
     """Apply Boltz's per-step rigid transform before denoising."""
 
-    def __init__(self, batch_size: int, multiplicity: int) -> None:
+    def __init__(self, batch_size: int, multiplicity: int, atom_mask: torch.Tensor | None = None) -> None:
         self.batch_size = batch_size
         self.multiplicity = multiplicity
+        self.atom_mask = atom_mask
+        self.physical_indices = () if atom_mask is None else tuple(row.nonzero().flatten() for row in atom_mask)
+
+    def _center(self, coords: torch.Tensor) -> torch.Tensor:
+        if self.atom_mask is None:
+            return coords - coords.mean(dim=-2, keepdim=True)
+        # Use the same contiguous reduction shape as the corresponding unpadded request.
+        centres = [
+            item.index_select(-2, indices).mean(-2, keepdim=True)
+            if indices.numel()
+            else torch.zeros_like(item[..., :1, :])
+            for item, indices in zip(coords, self.physical_indices, strict=True)
+        ]
+        return coords - torch.stack(centres)
 
     def before_denoise(
         self,
@@ -603,19 +623,33 @@ class BoltzRandomRigidAugmentationHook:
             generator=context.generator,
         )
 
-        state.atom_coords = state.atom_coords - state.atom_coords.mean(dim=-2, keepdims=True)
-        state.atom_coords = torch.einsum("bmnd,bmds->bmns", state.atom_coords, random_rotation) + random_translation
+        state.atom_coords = self._center(state.atom_coords)
+        state.atom_coords = (state.atom_coords.unsqueeze(-1) * random_rotation.unsqueeze(-3)).sum(
+            -2
+        ) + random_translation
 
         if state.atom_coords_denoised is not None:
-            state.atom_coords_denoised = state.atom_coords_denoised - state.atom_coords_denoised.mean(
-                dim=-2, keepdims=True
-            )
-            state.atom_coords_denoised = (
-                torch.einsum("bmnd,bmds->bmns", state.atom_coords_denoised, random_rotation) + random_translation
-            )
+            state.atom_coords_denoised = self._center(state.atom_coords_denoised)
+            state.atom_coords_denoised = (state.atom_coords_denoised.unsqueeze(-1) * random_rotation.unsqueeze(-3)).sum(
+                -2
+            ) + random_translation
 
         step.random_rotation = random_rotation
         return step
+
+
+def _boltz_atom_noise(
+    shape: tuple[int, ...],
+    device: torch.device,
+    dtype: torch.dtype,
+    generator: torch.Generator,
+    noise_atoms: int | None,
+) -> torch.Tensor:
+    """Extra batch padding must not advance the RNG or change samples' valid noise."""
+    if noise_atoms is None:
+        return torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    noise = torch.randn((*shape[:-2], noise_atoms, 3), device=device, dtype=dtype, generator=generator)
+    return torch.nn.functional.pad(noise, (0, 0, 0, shape[-2] - noise_atoms))
 
 
 class BoltzEDMChurnHook:
@@ -630,11 +664,9 @@ class BoltzEDMChurnHook:
         context: SamplingContext,
     ) -> BoltzEDMDenoiseStep:
         step.noise_variance = self.noise_scale**2 * (step.sigma_hat**2 - step.sigma_last**2)
-        step.noise = sqrt(step.noise_variance) * torch.randn(
-            step.state.atom_coords.shape,
-            device=step.state.atom_coords.device,
-            dtype=step.state.atom_coords.dtype,
-            generator=context.generator,
+        coords = step.state.atom_coords
+        step.noise = sqrt(step.noise_variance) * _boltz_atom_noise(
+            coords.shape, coords.device, coords.dtype, context.generator, step.state.noise_atoms
         )
         step.noisy_atom_coords = step.state.atom_coords + step.noise
         return step
@@ -990,6 +1022,7 @@ class BoltzEDMIntegrator(
     ) -> None:
         super().__init__(hook_pipeline)
         self.config = config
+        self.noise_atoms: int | None = None
 
     def num_steps(self, plan: edm_sampling.EDMRolloutPlan) -> int:
         return plan.num_steps
@@ -1001,13 +1034,10 @@ class BoltzEDMIntegrator(
     ) -> BoltzEDMSamplingState:
         if plan.atom_mask is None:
             raise ValueError("Boltz EDM rollout requires atom_mask")
-        noise = torch.randn(
-            plan.coords_shape,
-            device=plan.device,
-            dtype=plan.dtype,
-            generator=context.generator,
+        noise = _boltz_atom_noise(plan.coords_shape, plan.device, plan.dtype, context.generator, self.noise_atoms)
+        return BoltzEDMSamplingState(
+            atom_coords=plan.schedule[0] * noise, atom_mask=plan.atom_mask, noise_atoms=self.noise_atoms
         )
-        return BoltzEDMSamplingState(atom_coords=plan.schedule[0] * noise, atom_mask=plan.atom_mask)
 
     def prepare_denoise_step(
         self,
@@ -1149,7 +1179,8 @@ class BoltzDiffusionSampler(nn.Module):
         self.step_scale = atom_diffusion_config.step_scale
         score_model_config = config.score_model
         self.diffusion_module = diffusion_module
-        self.graph = GraphRegion(self, "diffusion_module", score_model_config.graph_optimization_config)
+        self.atoms_per_window_queries = getattr(score_model_config, "atoms_per_window_queries", None)
+        self.graph = GraphRegion(self, "_denoise_step", score_model_config.graph_optimization_config)
         self.runner = GenerativeRunner()
         self.edm_integrator_config = edm_sampling.EDMIntegratorConfig(
             gamma0=self.gamma0,
@@ -1243,27 +1274,41 @@ class BoltzDiffusionSampler(nn.Module):
             # single conditioning and token conditioning project once and broadcast.
             sigma = torch.full((batch, 1), sigma, device=device)
 
-        padded_sigma = rearrange(sigma, "b m -> b m 1 1")
-        r_noisy = self.c_in(padded_sigma) * noised_atom_coords
-
-        # [B, mult, N_atoms, 3]
-        r_update, token_a = self.graph(
+        return self.graph(
             s_trunk=s_trunk,
             s_inputs=s_inputs,
-            r_noisy=r_noisy,
-            times=self.c_noise(sigma),
+            r_noisy=noised_atom_coords,
+            times=sigma,
             atom_to_token=feature_dict["atom_to_token"],
             atom_pad_mask=feature_dict["atom_pad_mask"],
             token_pad_mask=feature_dict["token_pad_mask"],
             diffusion_conditioning_kwargs=network_condition_kwargs,
             attn_metadata=attn_metadata,
         )
+
+    def _denoise_step(
+        self,
+        r_noisy: torch.Tensor,
+        times: torch.Tensor,
+        **conditioning: torch.Tensor | dict[str, torch.Tensor] | AttentionMetadata | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Capture EDM preconditioning together with the score network.
+
+        Keep the coordinate and time input names used by the score-model routing policy.
+        Each replay receives unscaled coordinates and a noise level.
+        """
+        padded_sigma = rearrange(times, "b m -> b m 1 1")
+        r_update, token_a = self.diffusion_module(
+            r_noisy=self.c_in(padded_sigma) * r_noisy,
+            times=self.c_noise(times),
+            **conditioning,
+        )
         # token_a: [B, mult, N_tokens, dim]
         if self.version == "v2":
             # Boltz2 does not use token_a
             token_a = None
 
-        denoised_coords = self.c_skip(padded_sigma) * noised_atom_coords + self.c_out(padded_sigma) * r_update
+        denoised_coords = self.c_skip(padded_sigma) * r_noisy + self.c_out(padded_sigma) * r_update
         return denoised_coords, token_a
 
     def sample_schedule(self, num_sampling_steps=None):
@@ -1302,7 +1347,10 @@ class BoltzDiffusionSampler(nn.Module):
             BoltzEDMChurnHook(self.edm_integrator_config.noise_scale),
         ]
         if self.coordinate_augmentation:
-            before_denoise_hooks.insert(0, BoltzRandomRigidAugmentationHook(atom_mask.shape[0], resolved_multiplicity))
+            mask = atom_mask.bool() if self.version == "v2" and not bool(atom_mask.all()) else None
+            before_denoise_hooks.insert(
+                0, BoltzRandomRigidAugmentationHook(atom_mask.shape[0], resolved_multiplicity, mask)
+            )
         after_denoise_hooks = [potential_guidance]
         if self.out_token_feat_update is not None:
             after_denoise_hooks.append(BoltzTokenRepresentationHook(self.out_token_feat_update, self.c_noise))
@@ -1409,6 +1457,11 @@ class BoltzDiffusionSampler(nn.Module):
 
         sigmas = self.sample_schedule(num_sampling_steps)
         integrator = self.build_edm_integrator(hook_pipeline)
+        window = self.atoms_per_window_queries
+        if self.version == "v2" and window and not bool(atom_mask[:, 0, -window:].any()):
+            occupied = atom_mask[:, 0].any(0).nonzero().flatten()
+            if occupied.numel():
+                integrator.noise_atoms = (int(occupied[-1]) // window + 1) * window
         plan = edm_sampling.EDMRolloutPlan(
             schedule=sigmas,
             coords_shape=coords_shape,
@@ -1448,6 +1501,8 @@ class BoltzDiffusionSampler(nn.Module):
         if isinstance(atom_encoder, AtomAttentionEncoder) and isinstance(atom_decoder, AtomAttentionDecoder):
             network_condition_kwargs = dict(network_condition_kwargs)
             atom_pad_mask = feature_dict["atom_pad_mask"]
+            if integrator.noise_atoms is not None:
+                network_condition_kwargs["projection_atoms"] = integrator.noise_atoms
             # The prepared bias replaces the raw one, which leaves the dict so that no step graph clones it.
             for name, attention in (("atom_enc_bias", atom_encoder), ("atom_dec_bias", atom_decoder)):
                 network_condition_kwargs[f"prepared_{name}"] = attention.prepare_pair_biases(
@@ -1465,23 +1520,28 @@ class BoltzDiffusionSampler(nn.Module):
             if prepared_atom_to_token is not None:
                 network_condition_kwargs["prepared_atom_to_token"] = prepared_atom_to_token
 
+        def denoise_chunk(coords: torch.Tensor, sigma_hat: float) -> tuple[torch.Tensor, torch.Tensor | None]:
+            return self.denoise(
+                s_trunk=s_trunk,
+                s_inputs=s_inputs,
+                noised_atom_coords=coords,
+                sigma=sigma_hat,
+                feature_dict=feature_dict,
+                network_condition_kwargs=network_condition_kwargs,
+                multiplicity=coords.shape[1],
+                attn_metadata=attn_metadata,
+            )
+
         def predict(atom_coords_noisy: torch.Tensor, sigma_hat: float) -> BoltzDenoisePrediction:
+            if max_parallel_samples >= multiplicity:
+                coords, token_a = denoise_chunk(atom_coords_noisy, sigma_hat)
+                return BoltzDenoisePrediction(coords.to(atom_coords_noisy.dtype), token_a)
             atom_coords_denoised = torch.zeros_like(atom_coords_noisy)
             token_a = None
             sample_ids = torch.arange(multiplicity, device=atom_coords_noisy.device)
-            # This fixes chunking for diffusion samples in the original code.
             n_chunks = (multiplicity + max_parallel_samples - 1) // max_parallel_samples
             for sample_ids_chunk in sample_ids.chunk(n_chunks):
-                denoised_chunk, token_a_chunk = self.denoise(
-                    s_trunk=s_trunk,
-                    s_inputs=s_inputs,
-                    noised_atom_coords=atom_coords_noisy[:, sample_ids_chunk],
-                    sigma=sigma_hat,
-                    feature_dict=feature_dict,
-                    network_condition_kwargs=network_condition_kwargs,
-                    multiplicity=sample_ids_chunk.numel(),
-                    attn_metadata=attn_metadata,
-                )
+                denoised_chunk, token_a_chunk = denoise_chunk(atom_coords_noisy[:, sample_ids_chunk], sigma_hat)
                 atom_coords_denoised[:, sample_ids_chunk] = denoised_chunk
                 if token_a_chunk is not None:
                     if token_a is None:

@@ -56,6 +56,13 @@ class ProcessorConfig(BaseModel):
         ge=1,
         description="Rows per batch handed to each stage.",
     )
+    prefetch_workers: int = Field(
+        default=1, ge=1, description="CPU preparation workers. Multiple workers run in separate processes."
+    )
+    max_prefetch_host_bytes: int | None = Field(
+        default=None, ge=1, description="Maximum queued prepared array bytes. A larger request queues alone."
+    )
+    pin_memory: bool = Field(default=False, description="Stage prepared IPC buffers in pinned host memory for CUDA.")
     accelerator_type: str | None = Field(
         default=None,
         description="The accelerator type used by the engine stage in a processor.",
@@ -90,7 +97,9 @@ class ProcessorConfig(BaseModel):
         description="Execution backend. None = in-process serial; 'ray' = distributed Ray Data.",
     )
 
-    @field_validator("batch_size", "max_concurrent_batches", mode="before")
+    @field_validator(
+        "batch_size", "max_concurrent_batches", "prefetch_workers", "max_prefetch_host_bytes", mode="before"
+    )
     @classmethod
     def _reject_bool_int(cls, value: Any) -> Any:
         if isinstance(value, bool):
@@ -222,6 +231,10 @@ class SerialProcessor(_ProcessorBase):
     def get_stage_udf(self, name: str) -> StatefulStageUDF:
         """Create or return a serial stage's live execution object."""
         return self._get_or_create_udf(name, self.get_stage_by_name(name))
+
+    def get_existing_stage_udf(self, name: str) -> StatefulStageUDF | None:
+        """Return an already-instantiated serial stage UDF without creating it."""
+        return self._udf_instances.get(name)
 
     def close(self) -> None:
         """Close all instantiated stage UDFs and clear cached instances."""

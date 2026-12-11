@@ -173,6 +173,10 @@ class BeamSearch(Program):
     Draws, per task in order: replica ``r``'s ``init_state`` from context ``(task_id, "init", r)``;
     at checkpoint ``k``, for each kept state ``b`` in rank order and branch ``j``, ``advance`` from
     ``(task_id, k, b, j)`` and then any lookahead rollout from ``(task_id, k, b, j, "lookahead")``.
+    When batched expansion runs (``len(beam) * branch_count > 1``, ``engine.capabilities.batched``,
+    stackable states, and ``rng.mode != "compat"``), the batched ``engine.advance`` draws all
+    children from the shared ``rng.context(task.task_id, k, "batch_advance")`` context, and any
+    batched lookahead rollout draws from ``rng.context(task.task_id, k, "batch_lookahead")``.
     The selector receives ``(task_id, k, "select")``; the top-k rule draws nothing from it. If the
     last checkpoint precedes the plan's end, each final survivor's completion draws from
     ``(task_id, "final", r)``.
@@ -416,18 +420,9 @@ class BeamSearch(Program):
             cp = self.checkpoints[end]
             branch_count = cp.n_branch if cp.n_branch is not None else self.n_branch
             kept = []
-            children: list[_Beam] = []
-            scored: list[Candidate] = []
-            for b, parent in enumerate(beam):
-                for j in range(branch_count):
-                    ctx = rng.context(task.task_id, k, b, j)
-                    child = _Beam(
-                        engine.advance(prepared, parent.state, Segment(start, end), ctx),
-                        f"{parent.label}_{k}_{j}",
-                    )
-                    children.append(child)
-                    scored.append(self._score_one(task, engine, prepared, child, end, num_steps, rng, (k, b, j), cp))
-
+            children, scored = self._expand_checkpoint(
+                task, engine, prepared, beam, k, start, end, num_steps, branch_count, rng, cp
+            )
             beam = []
             if end == num_steps:
                 children = []
@@ -538,6 +533,100 @@ class BeamSearch(Program):
         ]
         updated = [c.with_metrics({SEARCH_REWARD_KEY: r}) for c, r in zip(candidates, rewards, strict=True)]
         return updated, rewards
+
+    def _expand_checkpoint(
+        self,
+        task: Task,
+        engine: Engine,
+        prepared: object,
+        beam: Sequence[_Beam],
+        k: int,
+        start: int,
+        end: int,
+        num_steps: int,
+        branch_count: int,
+        rng: RngPlan,
+        cp: BeamCheckpoint,
+    ) -> tuple[list[_Beam], list[Candidate]]:
+        total_children = len(beam) * branch_count
+        stack_fn = getattr(type(beam[0].state), "stack", None) if beam else None
+        if (
+            total_children > 1
+            and engine.capabilities.batched
+            and callable(stack_fn)
+            and getattr(rng, "mode", None) != "compat"
+        ):
+            return self._expand_batched(
+                task, engine, prepared, beam, stack_fn, k, start, end, num_steps, branch_count, rng, cp
+            )
+        children: list[_Beam] = []
+        scored: list[Candidate] = []
+        for b, parent in enumerate(beam):
+            for j in range(branch_count):
+                ctx = rng.context(task.task_id, k, b, j)
+                child = _Beam(
+                    engine.advance(prepared, parent.state, Segment(start, end), ctx),
+                    f"{parent.label}_{k}_{j}",
+                )
+                children.append(child)
+                scored.append(self._score_one(task, engine, prepared, child, end, num_steps, rng, (k, b, j), cp))
+        return children, scored
+
+    def _expand_batched(
+        self,
+        task: Task,
+        engine: Engine,
+        prepared: object,
+        beam: Sequence[_Beam],
+        stack_fn: Callable[[Sequence[State]], State],
+        k: int,
+        start: int,
+        end: int,
+        num_steps: int,
+        branch_count: int,
+        rng: RngPlan,
+        cp: BeamCheckpoint,
+    ) -> tuple[list[_Beam], list[Candidate]]:
+        child_meta = [(b, j, f"{parent.label}_{k}_{j}") for b, parent in enumerate(beam) for j in range(branch_count)]
+        stacked = stack_fn([parent.state for parent in beam for _ in range(branch_count)])
+        batched_children = engine.advance(
+            prepared, stacked, Segment(start, end), rng.context(task.task_id, k, "batch_advance")
+        )
+        children = (
+            [_Beam(batched_children.select([idx]), label) for idx, (_, _, label) in enumerate(child_meta)]
+            if end < num_steps
+            else []
+        )
+        if end == num_steps:
+            readouts = engine.readout(prepared, batched_children)
+        elif cp.lookahead:
+            rollouts = engine.advance(
+                prepared,
+                batched_children,
+                Segment(end, num_steps),
+                rng.context(task.task_id, k, "batch_lookahead"),
+            )
+            readouts = engine.readout(prepared, rollouts)
+        else:
+            readouts = engine.readout(prepared, batched_children, what="clean")
+        if len(readouts) != len(child_meta):
+            raise ValueError(f"BeamSearch batched readout expected {len(child_meta)} candidates, got {len(readouts)}")
+        scored = [
+            lineage(
+                task,
+                label,
+                [cand],
+                {
+                    "checkpoint": k,
+                    "step": end,
+                    "parent_rank": b,
+                    "branch": j,
+                    "is_clean_prediction": end < num_steps and not cp.lookahead,
+                },
+            )[0]
+            for (b, j, label), cand in zip(child_meta, readouts, strict=True)
+        ]
+        return children, scored
 
     def _score_one(
         self,

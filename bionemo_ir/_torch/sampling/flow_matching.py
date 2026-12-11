@@ -69,14 +69,19 @@ class FlowMatchingSchedule:
     def __post_init__(self) -> None:
         if self.times.ndim != 1 or self.times.numel() < 2:
             raise ValueError("times must be one-dimensional with at least two points")
-        if not bool(torch.isfinite(self.times).all()):
+        # Validate these short grids on the host. A CUDA predicate consumed by Python
+        # would synchronize for every check, then VF-TSR would copy the times again mid-step.
+        times = self.times.detach().cpu()
+        if not bool(torch.isfinite(times).all()):
             raise ValueError("times must contain only finite values")
 
-        intervals = self.times[1:] - self.times[:-1]
+        intervals = times[1:] - times[:-1]
         is_increasing = bool((intervals > 0).all())
         is_decreasing = bool((intervals < 0).all())
         if not (is_increasing or is_decreasing):
             raise ValueError("flow-matching times must be strictly monotonic")
+        if self.times.is_cuda:
+            object.__setattr__(self, "_host_times", tuple(times.to(torch.float64).tolist()))
 
         if self.noise_rate is None:
             return
@@ -84,19 +89,18 @@ class FlowMatchingSchedule:
             raise ValueError("noise_rate must contain one value per interval")
         if self.noise_rate.device != self.times.device:
             raise ValueError("times and noise_rate devices must match")
-        if not bool(torch.isfinite(self.noise_rate).all()):
+        rate = self.noise_rate.detach().cpu()
+        if not bool(torch.isfinite(rate).all()):
             raise ValueError("noise_rate must contain only finite values")
-        if not bool((self.noise_rate >= 0).all()):
+        if not bool((rate >= 0).all()):
             raise ValueError("noise_rate must be nonnegative")
 
     @property
     def host_times(self) -> tuple[float, ...]:
         """The grid as host floats, read back once and reused.
 
-        A step rule that branches on time -- VF-TSR's ODE window, for one --
-        would otherwise read a device scalar back on every step. Validation
-        above already pays one transfer, so this adds no synchronization that
-        constructing the schedule did not.
+        CUDA schedule validation saves the host values so a rule such as
+        VF-TSR can choose its ODE window without waiting for the preceding prediction.
         """
         cached = getattr(self, "_host_times", None)
         if cached is None:

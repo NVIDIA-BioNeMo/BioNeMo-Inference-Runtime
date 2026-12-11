@@ -72,7 +72,12 @@ from bionemo_ir.logger import logger
 from bionemo_ir.utils import is_device_fatal
 
 if TYPE_CHECKING:
+    from bionemo_ir._torch.graph_optimization.coordinator import GraphCacheCoordinator
     from bionemo_ir.experimental.workflows.adapter import ProcessorAdapter
+    from bionemo_ir.experimental.workflows.batching.config import OfflineBatchConfig
+    from bionemo_ir.experimental.workflows.batching.contracts import BatchAdapter, BatchExecutionMetrics
+    from bionemo_ir.experimental.workflows.batching.executor import SafeBatchExecutor
+    from bionemo_ir.experimental.workflows.batching.planner import BatchPlanner
     from bionemo_ir.experimental.workflows.collectors.registry import CollectorSpecBase
     from bionemo_ir.experimental.workflows.programs.specs import ProgramSpec
 
@@ -636,6 +641,7 @@ class ProgramStageUDF(StatefulStageUDF):
         *,
         engines: Mapping[str, tuple[ProcessorAdapter, Mapping[str, Any]]] | None = None,
         scorers: Mapping[str, Any] | None = None,
+        batching: OfflineBatchConfig | None = None,
     ) -> None:
         if not compute_by_rows:
             raise ValueError("ProgramStage requires compute_by_rows=True")
@@ -650,6 +656,7 @@ class ProgramStageUDF(StatefulStageUDF):
         self.adapter = adapter
         self.program = program.build()
         self.should_continue_on_error = should_continue_on_error
+        self.batching_config = batching
         self._closers: list[Callable[[], None]] = []
         self._finalizer = weakref.finalize(self, _close_owned, self._closers)
 
@@ -663,6 +670,12 @@ class ProgramStageUDF(StatefulStageUDF):
         self.engine_args: Mapping[str, Any] = next(
             (args for slot_adapter, args in engine_specs.values() if slot_adapter.name == adapter.name), {}
         )
+
+        self.graph_coordinator: GraphCacheCoordinator | None = None
+        self.batch_planner: BatchPlanner | None = None
+        self.batch_executor: SafeBatchExecutor | None = None
+        self.batch_metrics: BatchExecutionMetrics | None = None
+        self._batch_adapter: BatchAdapter | None = None
 
         try:
             self.engines: dict[str, Engine] = {
@@ -678,9 +691,94 @@ class ProgramStageUDF(StatefulStageUDF):
                 if closer is not None:
                     self._closers.append(closer)
                 self.scorers[name] = scorer
+            if self.scorers:
+                for engine_obj in self.engines.values():
+                    if getattr(engine_obj, "defer_restore", False):
+                        engine_obj.defer_restore = False
+            if self.batching_config is not None:
+                self._init_batching()
         except BaseException:
             self.close()
             raise
+
+    def _init_batching(self) -> None:
+        from bionemo_ir._torch.graph_optimization.coordinator import GraphCacheCoordinator
+        from bionemo_ir._torch.memory.budget import MemoryEstimator, VRAMBudget
+        from bionemo_ir.experimental.workflows.batching import (
+            BatchExecutionMetrics,
+            BatchPlanner,
+            SafeBatchExecutor,
+        )
+
+        cfg = self.batching_config
+        model = getattr(self.engine, "model", None)
+        model_name = str(getattr(self.engine, "model_name", None) or self.engine_args.get("model") or "default")
+        device = None
+        if model is not None:
+            first_param = next(model.parameters(), None)
+            if first_param is not None and first_param.is_cuda:
+                device = first_param.device
+
+        weights_bytes: int | None = None
+        if torch.cuda.is_available() and device is not None:
+            weights_bytes = int(torch.cuda.memory_allocated(device)) or None
+
+        vram_budget = VRAMBudget(
+            budget_fraction=cfg.vram_budget_fraction,
+            budget_gb=cfg.vram_budget_gb,
+            reserve_gb=cfg.reserve_vram_gb,
+            device=device,
+        )
+        estimator = MemoryEstimator(
+            model_name,
+            weights_bytes=weights_bytes,
+            safety_margin=cfg.safety_margin,
+        )
+        if model is not None:
+            graph_budget = cfg.resolved_graph_cache_budget_bytes(vram_budget.effective_budget_bytes)
+            self.graph_coordinator = GraphCacheCoordinator(model, budget_bytes=graph_budget)
+
+        self._batch_adapter = getattr(self.engine, "batch_adapter", None)
+        self.batch_metrics = BatchExecutionMetrics()
+        self.batch_planner = BatchPlanner(cfg, estimator, vram_budget, adapter=self._batch_adapter)
+        self.batch_executor = SafeBatchExecutor(
+            cfg,
+            estimator,
+            vram_budget,
+            graph_coordinator=self.graph_coordinator,
+            metrics=self.batch_metrics,
+        )
+
+    def _can_use_multi_input_batching(self) -> bool:
+        from bionemo_ir.experimental.workflows.batching.contracts import BatchableEngine
+        from bionemo_ir.experimental.workflows.programs import SinglePass
+
+        return (
+            self.batching_config is not None
+            and self.batch_planner is not None
+            and self.batch_executor is not None
+            and isinstance(self.engine, BatchableEngine)
+            and self._batch_adapter is not None
+            and isinstance(self.program, SinglePass)
+            and not self.scorers
+            and len(self.engines) == 1
+        )
+
+    def batch_telemetry(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return ``(batch_metrics, graph_stats)`` snapshots for campaign reporting."""
+        batch_metrics = self.batch_metrics.to_dict() if self.batch_metrics is not None else {}
+        graph_stats: dict[str, Any] = {}
+        if self.graph_coordinator is not None:
+            snap = self.graph_coordinator.snapshot()
+            graph_stats = {
+                "region_count": snap.region_count,
+                "cached_graphs": snap.cached_graphs,
+                "estimated_pool_gb": round(snap.estimated_pool_bytes / (1 << 30), 3),
+                "counters": snap.counters,
+                "coordinator_evictions": self.graph_coordinator.coordinator_evictions,
+                "allocator_reclaims": self.graph_coordinator.allocator_reclaims,
+            }
+        return batch_metrics, graph_stats
 
     def close(self) -> None:
         """Close all scorers and providers owned by this stage UDF."""
@@ -691,9 +789,118 @@ class ProgramStageUDF(StatefulStageUDF):
             _close_owned(self._closers)
 
     async def udf_for_rows(self, rows: list[dict[str, Any]]) -> AsyncIterator[dict[str, Any]]:
-        """Run the program on each row in turn and yield the rows the next stage reads."""
-        for row in rows:
-            yield self._run(row)
+        """Run the program on ``rows``, packing compatible batches when offline batching is enabled."""
+        if not self._can_use_multi_input_batching():
+            for row in rows:
+                yield self._run(row)
+            return
+
+        for output_row in self._run_batched_rows(rows):
+            yield output_row
+
+    def _run_batched_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from bionemo_ir.data.columns import SAMPLING_SEED_COLUMN
+        from bionemo_ir.experimental.workflows.overrides import row_runtime_args
+        from bionemo_ir.experimental.workflows.programs.common import assign_task
+
+        cfg = self.batching_config
+        engine = self.engine
+        assert engine is not None
+        engine_runtime_args = dict(getattr(engine, "runtime_args", None) or self.engine_args.get("runtime_args") or {})
+
+        # Describe each row and plan compatible VRAM-admitted batches in windows.
+        all_specs = []
+        output_by_idx: dict[int, dict[str, Any]] = {}
+        for idx, row in enumerate(rows):
+            record_id = str(row.get(self.RECORD_ID_IN_BATCH_COLUMN) or idx)
+            try:
+                merged_args = {**engine_runtime_args, **row_runtime_args(row)}
+                spec = self._batch_adapter.describe_item(idx, record_id, row, merged_args)
+            except Exception as error:
+                trace = traceback.format_exc()
+                logger.error("batch item description failed:\n%s", trace)
+                record_ids = [row.get(self.RECORD_ID_IN_BATCH_COLUMN)]
+                if is_device_fatal(error) or not self.should_continue_on_error:
+                    raise ProgramStageError(record_ids, error) from error
+                output_by_idx[idx] = {
+                    INFERENCE_ERROR_COLUMN: _error_payload(error, tb=trace),
+                    self.IDX_IN_BATCH_COLUMN: row[self.IDX_IN_BATCH_COLUMN],
+                }
+                if self.batch_metrics is not None:
+                    self.batch_metrics.requests_failed += 1
+                continue
+            all_specs.append(spec)
+        window = cfg.window_size
+        for start in range(0, len(all_specs), window):
+            chunk_specs = all_specs[start : start + window]
+            graph_pool = self.graph_coordinator.estimated_resident_bytes() if self.graph_coordinator is not None else 0
+            plans = self.batch_planner.plan_window(chunk_specs, graph_pool_bytes=graph_pool)
+
+            def _run_batch(batch_items, active_plan):
+                return engine.execute_batch(
+                    batch_items,
+                    self._batch_adapter,
+                    target_tokens=active_plan.target_tokens,
+                    target_atoms=active_plan.target_atoms,
+                    **({"target_msa": active_plan.target_msa} if active_plan.target_msa is not None else {}),
+                )
+
+            all_plan_outcomes = self.batch_executor.execute_plans(
+                plans,
+                _run_batch,
+                should_continue_on_error=self.should_continue_on_error,
+            )
+            for outcomes in all_plan_outcomes:
+                for outcome in outcomes:
+                    row = dict(outcome.item.row)
+                    idx_in_batch = row[self.IDX_IN_BATCH_COLUMN]
+                    if outcome.error is not None:
+                        output_by_idx[outcome.item.index] = {
+                            INFERENCE_ERROR_COLUMN: {"error_msg": outcome.error, "traceback": outcome.traceback},
+                            self.IDX_IN_BATCH_COLUMN: idx_in_batch,
+                        }
+                        continue
+                    try:
+                        plan_rng = self.adapter.rng_plan(row, self.program, self.engine_args)
+                        task = replace(self.adapter.to_task(row), provenance=self.adapter.run_provenance(row, plan_rng))
+                        raw_seed = row.get(SAMPLING_SEED_COLUMN)
+                        seed = int(raw_seed) if raw_seed is not None else None
+                        candidates = engine.readout_output(row, outcome.output, seed=seed, what="final")
+                        assigned = assign_task(candidates, task)
+                        ranked = self.program._ranked(task, assigned, plan_rng)
+                        result_set = replace(
+                            ranked,
+                            info={
+                                **ranked.info,
+                                "batch_size": outcome.batch_size,
+                                "padding_overhead": outcome.padding_overhead,
+                                "oom_retries": outcome.oom_retries,
+                                "used_eager_fallback": outcome.used_eager_fallback,
+                                "chunk_tier_used": outcome.chunk_tier_used,
+                            },
+                        )
+                        packed = self.adapter.to_row(row, result_set, outcome.elapsed_s)
+                    except Exception as error:
+                        trace = traceback.format_exc()
+                        logger.error("post-inference row packing failed:\n%s", trace)
+                        record_ids = [row.get(self.RECORD_ID_IN_BATCH_COLUMN)]
+                        if is_device_fatal(error) or not self.should_continue_on_error:
+                            raise ProgramStageError(record_ids, error) from error
+                        output_by_idx[outcome.item.index] = {
+                            INFERENCE_ERROR_COLUMN: {
+                                "error_msg": f"{type(error).__name__}: {error}",
+                                "traceback": trace,
+                            },
+                            self.IDX_IN_BATCH_COLUMN: idx_in_batch,
+                        }
+                        continue
+                    output_by_idx[outcome.item.index] = {
+                        **packed,
+                        INFERENCE_ERROR_COLUMN: {"error_msg": None, "traceback": None},
+                        self.IDX_IN_BATCH_COLUMN: idx_in_batch,
+                    }
+
+        return [output_by_idx[i] for i in range(len(rows))]
 
     def _run(self, row: dict[str, Any]) -> dict[str, Any]:
         start = time.perf_counter()
@@ -761,6 +968,8 @@ class ProgramStage(StatefulStage):
         map_batches_kwargs: Mapping[str, Any] | None = None,
         compute_by_rows: bool = True,
         drop_keys: list[str] | None = None,
+        batching: OfflineBatchConfig | None = None,
+        batch_size: int | None = None,
     ) -> ProgramStage:
         """Return a program stage running ``program`` with the configured engines and scorers."""
         if not compute_by_rows:
@@ -778,9 +987,12 @@ class ProgramStage(StatefulStage):
             ctor_kwargs["engine_args"] = dict(engine_args)
         if scorers:
             ctor_kwargs["scorers"] = dict(scorers)
+        if batching is not None:
+            ctor_kwargs["batching"] = batching
         return cls(
             fn_constructor_kwargs=ctor_kwargs,
             map_batches_kwargs=dict(map_batches_kwargs or {}),
+            batch_size=batch_size,
             compute_by_rows=compute_by_rows,
             drop_keys=drop_keys,
         )

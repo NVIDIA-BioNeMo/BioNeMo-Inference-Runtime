@@ -79,12 +79,14 @@ def test_quaternion_graph_stream() -> None:
     torch.testing.assert_close(output, reference(q), atol=0, rtol=0)
 
 
-def test_quaternion_launcher_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    kernel = _quaternion_rotation_kernel(torch.cuda.current_device()).kernel
+@pytest.mark.parametrize("normalize", [False, True])
+def test_quaternion_launcher_fallback(monkeypatch: pytest.MonkeyPatch, normalize: bool) -> None:
+    kernel = _quaternion_rotation_kernel(torch.cuda.current_device(), normalize).kernel
     monkeypatch.setattr(kernel, "_driver", None)
     for rows in (1, 16, 127, 128, 129, 2049):
         q = torch.randn(rows, 4, device="cuda")
-        torch.testing.assert_close(quaternion_to_matrix(q), reference(q), atol=0, rtol=0)
+        expected = reference(augmentation._normalize_random_quaternions(q) if normalize else q)
+        torch.testing.assert_close(augmentation.quaternion_matrix(q, normalize=normalize), expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA devices")
@@ -121,9 +123,26 @@ def test_augmentation_rng(monkeypatch: pytest.MonkeyPatch, normalize: bool) -> N
     )
     after = generator.get_state()
     generator.set_state(state)
-    monkeypatch.setattr(augmentation, "quaternion_to_matrix", reference)
+
+    def matrix(q: torch.Tensor, *, normalize: bool = False) -> torch.Tensor:
+        return reference(augmentation._normalize_random_quaternions(q) if normalize else q)
+
+    monkeypatch.setattr(augmentation, "quaternion_matrix", matrix)
     expected = augmentation.centre_random_augmentation(
         x, mask, generator=generator, normalize_quaternions_first=normalize
     )
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert torch.equal(generator.get_state(), after)
+
+
+@pytest.mark.parametrize("n", [0, 1, 5, 129, 2048])
+def test_random_rotations_preserve_normalization_and_rng(n: int) -> None:
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    state = generator.get_state()
+    actual = augmentation.random_rotations(n, device="cuda", generator=generator)
+    next_draw = torch.randn(7, device="cuda", generator=generator)
+    generator.set_state(state)
+    quaternions = augmentation.random_quaternions(n, device="cuda", generator=generator)
+    expected = augmentation.quaternion_to_matrix(quaternions)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    assert torch.equal(next_draw, torch.randn(7, device="cuda", generator=generator))

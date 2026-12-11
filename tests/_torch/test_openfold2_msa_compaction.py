@@ -84,8 +84,9 @@ def test_graph_key_reuses_bucket_and_separates_depths() -> None:
 
 
 @pytest.mark.parametrize("template_rows", [0, 1, 4])
+@pytest.mark.parametrize("extra_enabled,extra_present", [(True, False), (False, True), (True, True)])
 def test_iteration_restores_cluster_rows_without_template_leakage(
-    monkeypatch: pytest.MonkeyPatch, template_rows: int
+    monkeypatch: pytest.MonkeyPatch, template_rows: int, extra_enabled: bool, extra_present: bool
 ) -> None:
     feats = _features(17)
     feats["aatype"] = torch.zeros(7, dtype=torch.long)
@@ -95,7 +96,7 @@ def test_iteration_restores_cluster_rows_without_template_leakage(
     model = OpenFold2.__new__(OpenFold2)
     nn.Module.__init__(model)
     model.is_multimer = False
-    model.config = SimpleNamespace(enable_template=True)
+    model.config = SimpleNamespace(enable_template=True, enable_extra_msa=extra_enabled)
     feats["template_mask"] = torch.ones(4)
     seen = []
 
@@ -111,7 +112,13 @@ def test_iteration_restores_cluster_rows_without_template_leakage(
     model.structure_module = Mock(return_value={"positions": [torch.zeros(7, 14, 3)], "frames": [torch.zeros(7, 4, 4)]})
     monkeypatch.setattr("bionemo_ir.models.openfold2.modeling.atom14_to_atom37", lambda pos, _: pos)
     prevs = [torch.zeros(7, 8), torch.zeros(7, 7, 4), torch.zeros(7, 37, 3)]
-    out, m_prev, _, _, _ = model.iteration(feats, prevs)
+    feats["extra_msa_mask"] = torch.zeros(64, 7)
+    feats["extra_msa"] = torch.ones(64, 7)
+    feats["extra_msa_mask"][0] = float(extra_present)
+    out, m_prev, _, _, _ = model.iteration(feats, prevs, extra_msa_present=extra_present)
+    for key in ("extra_msa_mask", "extra_msa"):
+        assert (key in seen[0]) == (extra_enabled and extra_present)
+        assert key in feats
     assert seen[0]["msa_feat"].shape[-3] == 32
     assert out["msa"].shape == feats["msa_feat"].shape
     torch.testing.assert_close(out["msa"][:32], feats["msa_feat"][:32])

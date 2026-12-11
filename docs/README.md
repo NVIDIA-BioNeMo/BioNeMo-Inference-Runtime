@@ -14,7 +14,7 @@ at [docs.nvidia.com/bionemo/inference-runtime][site].
 - [`quickstart.md`](quickstart.md) — serial Boltz-2 prediction
 - [`troubleshooting.md`](troubleshooting.md) — fixes for common install,
   authentication, OOM, and runtime errors
-- [`ray.md`](ray.md) — multi-GPU Boltz-2 prediction
+- [`ray.md`](ray.md) — multi-GPU Ray inference, offline batching, and tuning
 - [`advanced/`](advanced/) — accelerate a custom model, port a model or data
   pipeline, validate a ported pipeline, fill MSAs and templates with
   collectors, and use the RFProteína numerical engine

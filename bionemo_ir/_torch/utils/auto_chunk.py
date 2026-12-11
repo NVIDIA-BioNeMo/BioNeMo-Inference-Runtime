@@ -34,10 +34,20 @@ from __future__ import annotations
 
 import functools
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 
 import torch
+
+_SCOPED_CHUNK_OVERRIDES: ContextVar[Mapping[str, ChunkPolicy] | None] = ContextVar(
+    "bioir_scoped_chunk_overrides",
+    default=None,
+)
+
+# Descending chunk-size ladder for dynamic VRAM budgeting and OOM recovery.
+CHUNK_TIER_LADDER: tuple[int, ...] = (512, 256, 128, 64)
 
 DEFAULT_PAIR_CHUNK_ROWS = 512
 
@@ -165,7 +175,10 @@ class ChunkRegistry:
         return policy
 
     def get(self, name: str, default: ChunkPolicy | None = None) -> ChunkPolicy | None:
-        """Return the policy for ``name``, or ``default`` if unregistered."""
+        """Return the active policy for ``name``, honoring any active :func:`chunk_scope`."""
+        scoped = _SCOPED_CHUNK_OVERRIDES.get()
+        if scoped is not None and name in scoped:
+            return scoped[name]
         return self._policies.get(name, default)
 
     def set(self, name: str, **overrides) -> ChunkPolicy:
@@ -227,6 +240,139 @@ CHUNK_REGISTRY.register(TRIANGLE_ATTENTION, ChunkPolicy(chunk_size=DEFAULT_PAIR_
 CHUNK_REGISTRY.register(CONTACT_PROB, ChunkPolicy(chunk_size=DEFAULT_PAIR_CHUNK_ROWS, dim=1, min_rank=4))
 
 DEFAULT_PAIR_TRANSITION_POLICY = CHUNK_REGISTRY.get(PAIR_TRANSITION)
+
+# Pair-axis chunkable ops scaled together by dynamic chunk selection.
+PAIR_CHUNK_OPS: tuple[str, ...] = (
+    PAIR_TRANSITION,
+    DIFFUSION_PAIR_TRANSITION,
+    DIFFUSION_CONDITIONING_PROJECTION,
+    INPUT_EMBEDDER_PAIR_BUILD,
+    CONFIDENCE_PAIR_EMBEDDING,
+    CONFIDENCE_PAIR_PROJECTION,
+    CONFIDENCE_TRIANGLE_ATTENTION,
+    PAIR_WEIGHTED_AVERAGING,
+    OUTER_PRODUCT_MEAN,
+    TRIANGLE_ATTENTION,
+    CONTACT_PROB,
+)
+
+
+def build_pair_chunk_overrides(
+    chunk_size: int,
+    *,
+    min_size: int = 0,
+    op_names: tuple[str, ...] = PAIR_CHUNK_OPS,
+) -> dict[str, ChunkPolicy]:
+    """Build per-op :class:`ChunkPolicy` overrides targeting ``chunk_size`` rows.
+
+    Outer-product mean keeps one quarter of ``chunk_size`` (floored at 32) because its
+    intermediate carries an extra ``c_hidden**2`` factor.
+
+    Args:
+        chunk_size: Target pair-row chunk size (positive integer).
+        min_size: Minimum extent at which chunking engages (``0`` forces chunking).
+        op_names: Registered op keys to override.
+
+    Returns:
+        Mapping from op name to replacement :class:`ChunkPolicy`.
+    """
+    if isinstance(chunk_size, bool) or chunk_size < 1:
+        raise ValueError(f"chunk_size must be a positive integer, got {chunk_size!r}")
+    if isinstance(min_size, bool) or min_size < 0:
+        raise ValueError(f"min_size must be a non-negative integer, got {min_size!r}")
+    overrides: dict[str, ChunkPolicy] = {}
+    for name in op_names:
+        base = CHUNK_REGISTRY.get(name)
+        if base is None:
+            continue
+        op_chunk = max(32, chunk_size // 4) if name == OUTER_PRODUCT_MEAN else chunk_size
+        overrides[name] = base.replace(chunk_size=op_chunk, min_size=min_size, enabled=True)
+    return overrides
+
+
+def select_chunk_overrides(
+    *,
+    predicted_bytes: int,
+    budget_bytes: int,
+    num_tokens: int,
+    batch_size: int = 1,
+    tier_index: int | None = None,
+) -> dict[str, ChunkPolicy] | None:
+    """Select dynamic pair-chunking overrides when memory pressure warrants chunking.
+
+    Args:
+        predicted_bytes: Estimated peak GPU memory bytes for the upcoming execution.
+        budget_bytes: Effective VRAM budget in bytes.
+        num_tokens: Token length of the upcoming batch.
+        batch_size: Batch size ``B`` of the upcoming execution.
+        tier_index: Optional explicit index into :data:`CHUNK_TIER_LADDER` (used by OOM recovery).
+
+    Returns:
+        Policy overrides for :func:`chunk_scope`, or ``None`` when default policies suffice.
+    """
+    if tier_index is not None:
+        if tier_index < 0 or tier_index >= len(CHUNK_TIER_LADDER):
+            return None
+        return build_pair_chunk_overrides(CHUNK_TIER_LADDER[tier_index], min_size=0)
+
+    if budget_bytes <= 0 or num_tokens < 256:
+        return None
+    pressure = predicted_bytes / budget_bytes
+    if pressure < 0.72:
+        return None
+    if pressure >= 0.95:
+        chunk_size = 64
+    elif pressure >= 0.88:
+        chunk_size = 128
+    elif pressure >= 0.80:
+        chunk_size = 256
+    else:
+        chunk_size = 512
+    # Keep chunk size strictly smaller than num_tokens so slicing actually bounds intermediates.
+    chunk_size = min(chunk_size, max(64, num_tokens // 2))
+    min_size = 0 if batch_size > 1 or pressure >= 0.80 else min(num_tokens - 1, 1024)
+    return build_pair_chunk_overrides(chunk_size, min_size=max(0, min_size))
+
+
+def active_chunk_scope_key() -> tuple[tuple[str, ChunkPolicy], ...] | None:
+    """Return a hashable key for the active :func:`chunk_scope`, or ``None`` when no scope is active."""
+    scoped = _SCOPED_CHUNK_OVERRIDES.get()
+    if not scoped:
+        return None
+    return tuple(sorted(scoped.items()))
+
+
+@contextmanager
+def chunk_scope(
+    overrides: Mapping[str, ChunkPolicy] | None = None,
+    *,
+    chunk_size: int | None = None,
+    min_size: int = 0,
+) -> Iterator[None]:
+    """Temporarily override :data:`CHUNK_REGISTRY` policies in the current execution context.
+
+    Nested scopes merge on top of outer overrides and restore the prior context on exit.
+
+    Args:
+        overrides: Explicit mapping of op name to :class:`ChunkPolicy`.
+        chunk_size: Shorthand to override all :data:`PAIR_CHUNK_OPS` with one row chunk size.
+        min_size: Minimum extent when ``chunk_size`` shorthand is used.
+    """
+    resolved: dict[str, ChunkPolicy] = {}
+    if chunk_size is not None:
+        resolved.update(build_pair_chunk_overrides(chunk_size, min_size=min_size))
+    if overrides:
+        resolved.update(overrides)
+    if not resolved:
+        yield
+        return
+    prior = _SCOPED_CHUNK_OVERRIDES.get()
+    merged = {**(prior or {}), **resolved}
+    token = _SCOPED_CHUNK_OVERRIDES.set(merged)
+    try:
+        yield
+    finally:
+        _SCOPED_CHUNK_OVERRIDES.reset(token)
 
 
 def chunk_apply[T](

@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+import os
 from collections.abc import Mapping
 from typing import NamedTuple
 
@@ -29,6 +30,7 @@ from bionemo_ir._torch.attention_backend.utils import (
 )
 from bionemo_ir._torch.custom_ops.fused_ln_proj_moveaxis_pad import LNProjMoveaxisPad
 from bionemo_ir._torch.graph_optimization.region import GraphRegion
+from bionemo_ir._torch.layers.attention import attention_projection_stream
 from bionemo_ir._torch.layers.token_padding import (
     pad_single_token_dim,
     pad_trunk_tokens,
@@ -180,6 +182,11 @@ class LocalLatentsTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.dtype = config.torch_dtype
+        self._fork_attention = (
+            os.environ.get("BIOIR_RFD4_FORK_ATTN", "1") != "0"
+            and (config.token_dim, config.pair_dim, config.num_heads) == (768, 384, 12)
+            and config.pairwise_attention_backend in ("CuTeDSL", "SDPA")
+        )
         self.token_dim = config.token_dim
         self.heads = None if heads is None else heads.to(dtype=self.dtype)
 
@@ -467,6 +474,26 @@ class LocalLatentsTransformer(nn.Module):
         weight = (self.z_cycle_proj.weight * self.z_cycle_norm.weight).to(pair.dtype)
         return rms_linear_add(pair_init, pair, weight, pair_sumsq, eps=self.z_cycle_norm.eps, out=out, active=active)
 
+    def _attention_streams(
+        self, single: torch.Tensor, metadata: AttentionMetadata | None
+    ) -> tuple[torch.cuda.Stream | None, torch.cuda.Stream | None]:
+        """Streams for an SM103 capture where overlapping an odd layer with the pair update saves time."""
+        # On GB300 the head of the next layer overlaps a pair update at small single-design
+        # shapes. Capture the fork once; eager calls would pay its host scheduling cost on every layer.
+        if (
+            self._fork_attention
+            and single.is_cuda
+            and single.dtype == torch.bfloat16
+            and metadata is None
+            and single.shape[0] == 1
+            and 120 <= single.shape[1] <= 280
+            and torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_device_capability(single.device) == (10, 3)
+        ):
+            main = torch.cuda.current_stream(single.device)
+            return main, attention_projection_stream(main)
+        return None, None
+
     def trunk_step(
         self,
         *,
@@ -483,6 +510,8 @@ class LocalLatentsTransformer(nn.Module):
         buffers: PreallocatedBuffers | None,
         recycles: torch.Tensor | None = None,
         return_pair: bool = False,
+        prepare_condition: bool = False,
+        inplace_single: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run one pass of the layer stack between the recycles of its single and its pair.
 
@@ -495,12 +524,16 @@ class LocalLatentsTransformer(nn.Module):
         which nothing reads after the first pair update, so a captured step hands that static
         buffer back without a copy. A first pass given ``pair_init`` itself, which every pass reads
         again, writes a new tensor instead. ``recycles`` is a device flag that is zero for a step's last pass,
-        whose recycle no pass would read.
+        whose recycle no pass would read. With ``inplace_single``, overwrite and return the single input as well.
+        With ``prepare_condition``, run both condition transitions before applying the layer stack.
 
         Returns:
             ``(single, pair)``: the pass's single representation and the next pass's pair, or the
             pass's own pair without recycling.
         """
+        single_state = single
+        if prepare_condition:
+            condition = self.transition_c_2(self.transition_c_1(condition, padding_mask), padding_mask)
         if self.recycle_enabled:
             single = single_init + self.s_cycle_proj(self.s_cycle_norm(single))
         carried = pair
@@ -509,6 +542,8 @@ class LocalLatentsTransformer(nn.Module):
         sums_layer = self._shared_pair_bias_groups[-1][0] if self._recycles_pair_from_sums() else None
         pair_sumsq = None
         pair_biases: dict[int, torch.Tensor] = {}
+        main, aux = self._attention_streams(single, metadata)
+        forked = False
         for i, layer in enumerate(self.transformer_layers):
             if i in shared_bias_weights:
                 pair_biases, pair_sumsq = self._project_shared_pair_biases(
@@ -527,13 +562,18 @@ class LocalLatentsTransformer(nn.Module):
                     metadata=metadata,
                     buffers=buffers,
                     precomputed_single_masks=precomputed_single_masks,
+                    projection_stream=aux if forked else None,
                 )
             finally:
+                forked = False
                 if pair_bias is not None:
                     layer.mha.bias_proj = True
             if i < len(self.pair_update_layers):
                 pair_update = self.pair_update_layers[i]
                 if pair_update is not None:
+                    if aux is not None and i % 2 == 0:
+                        aux.wait_stream(main)
+                        forked = True
                     pair = pair_update(
                         single,
                         pair,
@@ -545,6 +585,8 @@ class LocalLatentsTransformer(nn.Module):
         if self.recycle_enabled and not return_pair:
             initial = carried.untyped_storage().data_ptr() == pair_init.untyped_storage().data_ptr()
             pair = self._recycle_pair(pair, pair_init, pair_sumsq, out=None if initial else carried, active=recycles)
+        if inplace_single:
+            single = single_state.copy_(single)
         return single, pair
 
     def forward_features(
@@ -622,14 +664,11 @@ class LocalLatentsTransformer(nn.Module):
         elif condition.ndim != 3:
             raise ValueError(f"condition must be [B, N, C] or [recycle_depth, B, N, C], got {tuple(condition.shape)}")
 
-        def prepare_condition(raw: torch.Tensor) -> torch.Tensor:
-            prepared = self.transition_c_1(raw, padding_mask)
-            return self.transition_c_2(prepared, padding_mask)
-
-        if condition.ndim == 4:
-            conditions = [prepare_condition(condition[cycle]) for cycle in range(depth)]
-        else:
-            conditions = [prepare_condition(condition)]
+        # Keep each GEMM's row count unchanged. Per-pass conditions run inside the trunk graph;
+        # a condition shared by several passes still needs its transitions only once.
+        prepare_condition = condition.ndim == 4
+        if not prepare_condition:
+            condition = self.transition_c_2(self.transition_c_1(condition, padding_mask), padding_mask)
         single_init = single * padding_mask.unsqueeze(-1).to(single.dtype)
         del single
 
@@ -647,6 +686,7 @@ class LocalLatentsTransformer(nn.Module):
         # as the rest and one captured step serves every recycle depth. The pair recycles at the end
         # of each pass, so the first pass reads the initial pair: ``pair_init`` itself, or the
         # second initial-pair buffer, which holds the same values.
+        inplace_single = self.recycle_enabled and pair_buffers is not None
         single = torch.zeros_like(single_init) if self.recycle_enabled else single_init
         pair = first_pair
         passes = depth if self.recycle_enabled else 1
@@ -657,13 +697,18 @@ class LocalLatentsTransformer(nn.Module):
             single, pair = self.trunk_graph(
                 single=single,
                 pair=pair,
-                condition=conditions[cycle if condition.ndim == 4 else 0],
+                condition=condition[cycle] if condition.ndim == 4 else condition,
+                prepare_condition=prepare_condition,
+                inplace_single=inplace_single,
                 recycles=recycles,
                 return_pair=return_pair and cycle + 1 == passes,
                 **step,
             )
 
-        single, padding_mask = unpad_trunk_tokens(single, padding_mask, n_true=n_true, kinds=("single", "single_last"))
+        (single,) = unpad_trunk_tokens(single, n_true=n_true, kinds=("single",))
+        if inplace_single:
+            # Replays hand back their static state. Only the final pass escapes to the caller.
+            single = single.clone()
         if not return_pair:
             return single, None
         (pair,) = unpad_trunk_tokens(pair, n_true=n_true, kinds=("pair",))

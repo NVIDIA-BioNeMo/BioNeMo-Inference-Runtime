@@ -29,7 +29,7 @@ from typing import Annotated, Literal
 import torch
 from pydantic import AfterValidator
 
-from bionemo_ir._torch.layers.random_augmentation import RigidFrame, centre_random_augmentation_with_frame
+from bionemo_ir._torch.layers.random_augmentation import RigidFrame
 from bionemo_ir._torch.sampling.contracts import SamplingContext
 from bionemo_ir._torch.sampling.edm import AF3EDMIntegrator, EDMIntegratorConfig, EDMRolloutPlan
 
@@ -255,7 +255,7 @@ class FrameReuseEDMIntegrator(AF3EDMIntegrator):
         if step_index != self.current_step + 1:
             raise RuntimeError("Frame reuse needs the steps of one rollout in order")
         self.current_step = step_index
-        state, self._frame = centre_random_augmentation_with_frame(state, plan.atom_mask, generator=context.generator)
+        state, self._frame = plan.augment(state, context.generator)
         return state
 
     def predict(self, x_noisy: torch.Tensor, fresh: Callable[[], torch.Tensor]) -> torch.Tensor:

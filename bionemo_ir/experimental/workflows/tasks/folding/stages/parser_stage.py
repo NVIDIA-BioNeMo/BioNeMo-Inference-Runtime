@@ -144,6 +144,9 @@ class FileContentCache:
         }
 
 
+_MSA_STRIP_TABLES: dict[PolymerType, dict[int, None]] = {}
+
+
 class ParserUDF(StatefulStageUDF):
     """Parser UDF that converts InputRequest to InputParsed.
 
@@ -239,9 +242,23 @@ class ParserUDF(StatefulStageUDF):
         if polymer_type is None:
             return
         polymer_type = PolymerType(polymer_type)
+        allowed = Polymer.msa_row_alphabet(polymer_type)
+        if allowed is None:
+            return
+        strip_table = _MSA_STRIP_TABLES.get(polymer_type)
+        if strip_table is None:
+            strip_table = str.maketrans("", "", "".join(allowed))
+            _MSA_STRIP_TABLES[polymer_type] = strip_table
         chain_id = polymer.get("chain_id")
         for msa in msas_parsed:
-            for row, sequence in enumerate(msa.get("raw") or [], start=1):
+            raw_rows = msa.get("raw") or []
+            if not raw_rows:
+                continue
+            # Single C-speed pass rejects only when an out-of-alphabet character exists;
+            # on mismatch, fall back to per-row validation for exact row/column diagnostics.
+            if all(isinstance(s, str) for s in raw_rows) and not "".join(raw_rows).translate(strip_table):
+                continue
+            for row, sequence in enumerate(raw_rows, start=1):
                 Polymer.validate_msa_row(polymer_type, chain_id, row, sequence)
 
     def _parse_polymer(self, polymer_data, cache: FileContentCache) -> PolymerParsed:

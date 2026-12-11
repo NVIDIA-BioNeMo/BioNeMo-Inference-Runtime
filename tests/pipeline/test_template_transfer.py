@@ -148,9 +148,12 @@ def test_ineligible_template_metadata_is_omitted(case: str) -> None:
 
 
 @pytest.mark.parametrize("model", ["openfold3", "protenix"])
-def test_absent_template_producer_survives_collation_and_serialization(model: str) -> None:
+def test_absent_template_producer_survives_collation_and_serialization(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     n_tokens = 256
     if model == "openfold3":
+        monkeypatch.setenv("BIOIR_OF3_GPU_TEMPLATE", "0")
         context = {"_row": {"templates_per_chain": {}}}
         features = OpenFold3Templates()({"token_index": torch.arange(n_tokens)}, context)
         output = OpenFold3FinalFeatureCollator()(features, context)
@@ -194,9 +197,9 @@ def test_engine_removes_template_metadata_and_preserves_legacy_batches(
 ) -> None:
     calls = []
 
-    def spy(*args: object) -> torch.Tensor:
+    def spy(*args: object, non_blocking: bool) -> torch.Tensor:
         calls.append(args[2])
-        return transfer_template_tensor(*args)
+        return transfer_template_tensor(*args, non_blocking=non_blocking)
 
     monkeypatch.setattr(engine_module, "transfer_template_tensor", spy)
     engine = object.__new__(FoldingEngine)
@@ -267,7 +270,8 @@ def _openfold3_template_output(target: str) -> tuple[dict[str, object], dict[str
 # 7tpu: 616 tokens, the native distogram path; 7qsj: 375 tokens, padded slots. Both populate one of four slots.
 @pytest.mark.parametrize("target", ["7tpu", "7qsj"])
 @pytest.mark.parametrize("device", _DEVICES)
-def test_openfold3_template_hits_transfer_byte_exact(target: str, device: str) -> None:
+def test_openfold3_template_hits_transfer_byte_exact(target: str, device: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BIOIR_OF3_GPU_TEMPLATE", "0")
     _, output = _openfold3_template_output(target)
     specs = output[TEMPLATE_TRANSFER_COLUMN]
     assert {"template_distogram", "template_unit_vector"} <= set(specs)
@@ -298,7 +302,8 @@ def test_protenix_template_geometry_keeps_absent_slots_zero(device: str) -> None
         _assert_bytes_equal(transfer_template_tensor(tensor, device, (0, active, tuple(tensor.shape))), tensor)
 
 
-def test_openfold3_native_distogram_keeps_absent_slots_byte_exact() -> None:
+def test_openfold3_native_distogram_keeps_absent_slots_byte_exact(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BIOIR_OF3_GPU_TEMPLATE", "0")
     n_tokens = 512
     context = {
         "_row": {
@@ -318,3 +323,23 @@ def test_openfold3_native_distogram_keeps_absent_slots_byte_exact() -> None:
     assert output["template_distogram"].shape[1] == 4
     actual = transfer_template_tensor(output["template_distogram"], "cpu", spec)
     _assert_bytes_equal(actual, output["template_distogram"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_pinned_engine_transfer_finishes_before_reusing_numpy_storage() -> None:
+    engine = object.__new__(FoldingEngine)
+    engine.device_config = DeviceConfig(device="cuda")
+    engine._non_blocking_h2d = True
+    expected = _features((1, 3))
+    value = expected.pin_memory().numpy()
+    indices = torch.arange(4096, pin_memory=True)
+    batch = {
+        "template_distogram": value,
+        TEMPLATE_TRANSFER_COLUMN: {"template_distogram": (0, (1, 3), value.shape)},
+        "indices": indices,
+    }
+    result = engine.transfer_batch_to_device(batch)
+    value.fill(42)
+    indices.zero_()
+    _assert_bytes_equal(result["template_distogram"], expected)
+    assert torch.equal(result["indices"].cpu(), torch.arange(4096))

@@ -137,6 +137,7 @@ class ExtraMSABlock(EvoformerBlock):
         trimul_metadata: TriangleMultiplicationMetadata,
         attn_metadata: AttentionMetadata | None = None,
         precomputed_masks: PrecomputedPairMasks | None = None,
+        skip_msa_side: bool = False,
     ) -> tuple[torch.Tensor | None, torch.Tensor]:
         """
         Args:
@@ -152,15 +153,19 @@ class ExtraMSABlock(EvoformerBlock):
                 [*, N_res, N_res] pair mask
             precomputed_masks:
                 Optional precomputed mask biases for triangle attention.
+            skip_msa_side:
+                When True (last multimer block with ``opm_first=True``), skip the
+                dead MSA attention and transition ops whose output ``m`` is discarded.
         """
         if m is None:
             z = z + self.outer_product_mean.all_masked_output(z)
         else:
             if self.opm_first:
                 m, z = self._compute_opm(m, z, msa_mask)
-            m = self.msa_att_row(m, z, mask=msa_mask, attn_metadata=attn_metadata, residual=True)
-            m = m + self.msa_att_col(m, mask=msa_mask)
-            m = self.msa_transition(m, mask=msa_mask, residual=True)
+            if not (skip_msa_side and self.opm_first):
+                m = self.msa_att_row(m, z, mask=msa_mask, attn_metadata=attn_metadata, residual=True)
+                m = m + self.msa_att_col(m, mask=msa_mask)
+                m = self.msa_transition(m, mask=msa_mask, residual=True)
 
             if not self.opm_first:
                 m, z = self._compute_opm(m, z, msa_mask)
@@ -278,7 +283,8 @@ class ExtraMSAStack(nn.Module):
             enabled=self.pair_mask_left_aligned,
         )
 
-        for block in self.blocks:
+        last_idx = len(self.blocks) - 1
+        for idx, block in enumerate(self.blocks):
             m, z = block(
                 m,
                 z,
@@ -287,6 +293,7 @@ class ExtraMSAStack(nn.Module):
                 trimul_metadata,
                 attn_metadata,
                 precomputed_masks=precomputed,
+                skip_msa_side=(idx == last_idx and block.opm_first),
             )
         if n_dims == 3:
             z = z.squeeze(0)

@@ -35,6 +35,7 @@ from bionemo_ir._torch.layers.normalization import replace_with_fused_layernorm,
 from bionemo_ir._torch.layers.transformers.local_latents_decoder import LEGACY_RESIDUE_TYPES, RFProteinaLatentDecoder
 from bionemo_ir._torch.layers.transformers.local_latents_encoder import RFProteinaLatentEncoder
 from bionemo_ir._torch.layers.transformers.local_latents_transformer import LocalLatentsTransformer, TrunkMasks
+from bionemo_ir._torch.layers.triangle_nodes import defer_kf_folds
 from bionemo_ir._torch.modules.rfproteina.atom_utils import finite_atom_mask
 from bionemo_ir._torch.modules.rfproteina.contracts import (
     RFProteinaCleanStateEncoding,
@@ -333,6 +334,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     GRAPH_REGIONS = {"velocity_model": "velocity_model.trunk_graph"}
 
     @classmethod
+    @defer_kf_folds()
     def from_reference_state_dicts(
         cls,
         flow_state: Mapping[str, torch.Tensor],
@@ -912,10 +914,14 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             ``insertion.logits`` ``[B, N, N]`` when the trunk has an insertion
             head.
         """
+        condition = representations.condition
+        if condition.ndim == 3 and recycle_depth <= 1 and self.config.representation.recycle_feature is not None:
+            # A lone pass uses the same captured condition transitions as longer runs of this checkpoint.
+            condition = condition.unsqueeze(0)
         return self.velocity_model(
             representations.single,
             representations.pair,
-            representations.condition,
+            condition,
             padding_mask,
             metadata=metadata,
             buffers=buffers,

@@ -56,6 +56,7 @@ from .feature_generators import (
     MultimerCreateTargetFeatures,
     MultimerMakeMsaProfile,
 )
+from .gpu_recycle import gpu_recycle_enabled, pack_compact_of2_features
 
 _MONOMER_FEATURE_KEYS = [
     "aatype",
@@ -183,6 +184,14 @@ class SampleRepeater(FeatureCollatorBase):
                 self.feature_collators.append(v.functor(config=config, **v.kwargs))
 
     def __call__(self, batch: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
+        if gpu_recycle_enabled():
+            return pack_compact_of2_features(
+                batch,
+                n_iter=self.n_iter,
+                ensemble_seed=int(context.get("ensemble_seed", 0)),
+                random_seed=int(context.get("random_seed", 0)),
+                max_msa_clusters=getattr(self.config, "max_msa_clusters", None),
+            )
         ensemble_batch = []
         for _ in range(self.n_iter):
             batch_i = batch.copy()

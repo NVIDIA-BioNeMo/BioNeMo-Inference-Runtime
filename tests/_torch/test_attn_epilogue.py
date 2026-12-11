@@ -501,14 +501,8 @@ def test_residual_free_epilogue_declines_what_it_cannot_take() -> None:
         assert accumulating(mha_o, gate, weight, None) is None
 
 
-@pytest.mark.parametrize(
-    ("node_type", "fused"),
-    [(TriangleAttentionNodeType.STARTING, True), (TriangleAttentionNodeType.ENDING, False)],
-    ids=["starting", "ending"],
-)
-def test_fused_epilogue_folds_batch_only_where_strides_allow(node_type: TriangleAttentionNodeType, fused: bool) -> None:
-    # The ending node's transposed pair keeps ``B`` apart from ``I``, so a
-    # batch of two cannot fold into the kernel's ``B*I`` mode.
+@pytest.mark.parametrize("node_type", NODE_TYPES, ids=lambda t: t.name.lower())
+def test_fused_epilogue_handles_batched_pair_nodes(node_type: TriangleAttentionNodeType) -> None:
     node = _fused_node(node_type)
     calls = _count_o_proj_calls(node)
     x, mask = _inputs(2, 40, torch.bfloat16)
@@ -517,7 +511,7 @@ def test_fused_epilogue_folds_batch_only_where_strides_allow(node_type: Triangle
         calls.clear()
         actual = node(x, mask, residual=True)
 
-    assert bool(calls) is not fused
+    assert not calls
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1.6e-2)
 
 

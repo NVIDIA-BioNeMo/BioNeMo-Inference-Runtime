@@ -708,7 +708,9 @@ def gather_token_features_to_atoms(
 IndexedReduction = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
-def prepare_indexed_reduction(owners: torch.Tensor, num_tokens: int) -> IndexedReduction | None:
+def prepare_indexed_reduction(
+    owners: torch.Tensor, num_tokens: int, atom_mask: torch.Tensor | None = None
+) -> IndexedReduction | None:
     """Prepare short, ordered atom segments outside graph capture.
 
     Args:
@@ -717,7 +719,7 @@ def prepare_indexed_reduction(owners: torch.Tensor, num_tokens: int) -> IndexedR
 
     Returns:
         Packed indices, slot masks, and clamped mean denominators, or ``None``
-        for layouts requiring scatter. Every atom contributes to its token.
+        for layouts requiring scatter. Only physical atoms enter the mean.
     """
     if (
         owners.ndim != 2
@@ -726,12 +728,18 @@ def prepare_indexed_reduction(owners: torch.Tensor, num_tokens: int) -> IndexedR
         or (owners.is_cuda and torch.cuda.is_current_stream_capturing())
     ):
         return None
-    if not bool(((owners >= 0) & (owners < num_tokens)).all() & (owners[:, 1:] >= owners[:, :-1]).all()):
+    # A sentinel past the last token keeps suffix padding ordered regardless of its dummy owner.
+    physical = torch.ones_like(owners, dtype=torch.bool) if atom_mask is None else atom_mask.bool()
+    ordered = torch.where(physical, owners, num_tokens)
+    if not bool(
+        (((owners >= 0) & (owners < num_tokens)) | ~physical).all() & (ordered[:, 1:] >= ordered[:, :-1]).all()
+    ):
         return None
-    counts = torch.zeros(owners.shape[0], num_tokens, device=owners.device, dtype=torch.int64)
-    counts.scatter_add_(1, owners.long(), torch.ones_like(owners, dtype=torch.int64))
+    counts = torch.zeros(owners.shape[0], num_tokens + 1, device=owners.device, dtype=torch.int64)
+    counts.scatter_add_(1, ordered.long(), torch.ones_like(owners, dtype=torch.int64))
+    counts = counts[:, :num_tokens]
     slots = int(counts.max().item())
-    if slots > MAX_ORDERED_ATOMS:
+    if slots == 0 or slots > MAX_ORDERED_ATOMS:
         return None
     starts = counts.cumsum(-1) - counts
     offsets = torch.arange(slots, device=owners.device)
@@ -807,7 +815,6 @@ def aggregate_indexed_atom_features(
         *((1,) * extra_batch_dims),
         atom_to_token_index.shape[-1],
     ).expand(*feature_batch_shape, atom_to_token_index.shape[-1])
-    index = expanded_index.unsqueeze(-1).expand_as(atom_features).long()
     source = atom_features
     if atom_mask is not None:
         atom_mask = _expand_atom_metadata(
@@ -816,8 +823,17 @@ def aggregate_indexed_atom_features(
             feature_batch_shape,
             "atom_mask",
         )
-        source = source * atom_mask.unsqueeze(-1).to(source.dtype)
+        weight = atom_mask.unsqueeze(-1)
+        source = torch.where(weight.bool(), source * weight.to(source.dtype), 0)
 
+    if count_mask is not None:
+        count_mask = _expand_atom_metadata(count_mask, atom_to_token_index, feature_batch_shape, "count_mask")
+    if atom_mask is not None:
+        if aggregate_fn == "sum":
+            expanded_index = expanded_index.masked_fill(~atom_mask.bool(), 0)
+        elif count_mask is not None:
+            expanded_index = expanded_index.masked_fill(~atom_mask.bool() & ~count_mask.bool(), 0)
+    index = expanded_index.unsqueeze(-1).expand_as(atom_features).long()
     output = atom_features.new_zeros(*feature_batch_shape, num_tokens, atom_features.shape[-1])
     context = _deterministic_algorithms() if deterministic else contextlib.nullcontext()
     with context:
@@ -829,12 +845,6 @@ def aggregate_indexed_atom_features(
     if count_mask is None:
         count_source = atom_features.new_ones(*atom_features.shape[:-1], 1)
     else:
-        count_mask = _expand_atom_metadata(
-            count_mask,
-            atom_to_token_index,
-            feature_batch_shape,
-            "count_mask",
-        )
         count_source = count_mask.unsqueeze(-1).to(atom_features.dtype)
     counts.scatter_add_(-2, expanded_index.unsqueeze(-1).long(), count_source)
     return output / counts.clamp(min=1)

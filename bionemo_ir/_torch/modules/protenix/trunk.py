@@ -66,11 +66,21 @@ class ProtenixMSAModule(nn.Module):
         )
         self.msa_stack = MSAModuleStack(config)
 
+    @staticmethod
+    def _valid_rows(features: dict[str, Any]) -> list[torch.Tensor] | None:
+        mask = features.get("msa_mask")
+        if mask is None:
+            return None
+        return [item.any(dim=-1).nonzero().flatten() for item in mask.bool()]
+
     def _sample_rows(
         self,
         input_feature_dict: dict[str, Any],
         generator: torch.Generator | None,
         row_generator: torch.Generator | None = None,
+        *,
+        valid_rows: list[torch.Tensor] | None = None,
+        item_generators: list[tuple[torch.Generator | None, torch.Generator | None]] | None = None,
     ) -> dict[str, Any]:
         """Keep the first ``k ~ U[1, N_msa]`` rows of a random permutation, capped at ``sample_cutoff``.
 
@@ -79,22 +89,46 @@ class ProtenixMSAModule(nn.Module):
         ``min(N_msa, sample_cutoff)`` rows and masks those past ``k`` in
         ``msa_row_mask``, so the depth stays fixed and a captured recycle replays.
         """
-        n = input_feature_dict["msa"].shape[-2]
-        count = int(torch.randint(min(1, n), n + 1, (1,), generator=generator))
-        depth = min(n, self.config.sample_cutoff)
-        device = input_feature_dict["msa"].device
-        if device.type == "cpu" and row_generator is None:
-            row_generator = generator
-        rows = torch.randperm(n, device=device, generator=row_generator)[:depth]
-        row_mask = torch.arange(depth, device=device) < count
-        sampled = {name: input_feature_dict[name].index_select(-2, rows) for name in self.input_feature}
+        msa = input_feature_dict["msa"]
+        if valid_rows is None:
+            valid_rows = self._valid_rows(input_feature_dict)
+
+        def sample(n: int, counts_rng: torch.Generator | None, rows_rng: torch.Generator | None):
+            if msa.device.type == "cpu" and rows_rng is None:
+                rows_rng = counts_rng
+            count = int(torch.randint(min(1, n), n + 1, (1,), generator=counts_rng))
+            rows = torch.randperm(n, device=msa.device, generator=rows_rng)[: self.config.sample_cutoff]
+            return rows, torch.arange(rows.numel(), device=msa.device) < count
+
+        names = list(self.input_feature)
         if "msa_mask" in input_feature_dict:
-            sampled["msa_mask"] = input_feature_dict["msa_mask"].index_select(-2, rows)
-        return {
-            **input_feature_dict,
-            **sampled,
-            "msa_row_mask": row_mask,
+            names.append("msa_mask")
+        if valid_rows is None:
+            rows, mask = sample(msa.shape[-2], generator, row_generator)
+            sampled = {name: input_feature_dict[name].index_select(-2, rows) for name in names}
+            return {**input_feature_dict, **sampled, "msa_row_mask": mask}
+
+        depth = min(msa.shape[1], max(1, min(max(v.numel() for v in valid_rows), self.config.sample_cutoff)))
+        selections, masks = [], []
+        for i, valid in enumerate(valid_rows):
+            rngs = (generator, row_generator) if item_generators is None else item_generators[i]
+            perm, keep = sample(valid.numel(), *rngs)
+            # For rectangular batches, repeat a real row in filler slots and mask it out.
+            rows = valid[perm]
+            if rows.numel() < depth:
+                filler = rows[:1] if rows.numel() else rows.new_zeros(1)
+                rows = torch.cat((rows, filler.expand(depth - rows.numel())))
+            selections.append(rows)
+            masks.append(F.pad(keep, (0, depth - perm.numel())))
+        rows = torch.stack(selections)
+        sampled = {
+            name: input_feature_dict[name].gather(1, rows[..., None].expand(-1, -1, msa.shape[-1])) for name in names
         }
+        for i, valid in enumerate(valid_rows):
+            if not valid.numel():
+                for value in sampled.values():
+                    value[i].zero_()
+        return {**input_feature_dict, **sampled, "msa_row_mask": masks[0] if len(masks) == 1 else torch.stack(masks)}
 
     def _embed_msa(self, input_feature_dict: dict[str, Any], s_inputs: torch.Tensor) -> torch.Tensor:
         """Build the MSA embedding ``m`` ``[B, N_msa, N_token, c_m]``."""
@@ -157,10 +191,12 @@ class ProtenixMSAModule(nn.Module):
             if msa_mask is not None:
                 input_feature_dict = {**input_feature_dict, "msa_mask": msa_mask}
             input_feature_dict = self._sample_rows(input_feature_dict, generator, row_generator)
-            msa_mask = input_feature_dict.get("msa_mask", msa_mask)
+        msa_mask = input_feature_dict.get("msa_mask", msa_mask)
         m = self._embed_msa(input_feature_dict, s_inputs)
         if msa_mask is None:
             msa_mask = m.new_ones(m.shape[:-1])
+        else:
+            msa_mask = msa_mask.to(m.dtype)
         row_mask = input_feature_dict.get("msa_row_mask")
         if row_mask is not None:
             # OPM excludes unsampled rows.
@@ -284,15 +320,28 @@ class ProtenixTrunk(nn.Module):
         cycle_features = {
             name: value
             for name, value in input_feature_dict.items()
-            if name in ("msa", "has_deletion", "deletion_value", "asym_id") or name.startswith("template_")
+            if name in ("msa", "msa_mask", "has_deletion", "deletion_value", "asym_id") or name.startswith("template_")
         }
 
         n_cycle = self.n_cycle if num_cycles is None else num_cycles
+        valid_rows = self.msa_module._valid_rows(cycle_features)
+        item_generators = None
+        if valid_rows is not None and len(valid_rows) > 1:
+            # Each request follows its standalone RNG stream across recycle cycles.
+            item_generators = [
+                (
+                    generator.clone_state() if generator is not None else None,
+                    row_generator.clone_state() if row_generator is not None else None,
+                )
+                for _ in valid_rows
+            ]
         for _ in range(n_cycle):
             sampled_features = cycle_features
             if self.msa_module.n_blocks > 0 and self.msa_module.config.sample_rows and "msa" in cycle_features:
                 # CPU sampling must stay outside graph capture.
-                sampled_features = self.msa_module._sample_rows(cycle_features, generator, row_generator)
+                sampled_features = self.msa_module._sample_rows(
+                    cycle_features, generator, row_generator, valid_rows=valid_rows, item_generators=item_generators
+                )
             s, z = self.graph(
                 s=s,
                 z=z,

@@ -28,16 +28,21 @@ nn = torch.nn
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _load_constructor(path: Path, name: str, namespace: dict[str, object]) -> type:
+def _load_constructor(path: Path, name: str, namespace: dict[str, object], *, helpers: tuple[str, ...] = ()) -> type:
     tree = ast.parse(path.read_text())
     definition = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
-    # Run the actual constructor, keeping unrelated GPU-only forward paths out
-    # of this launcher-free contract test.
+    # Keep checkpoint hooks; omit GPU forward paths.
     definition.body = [
-        node for node in definition.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"
+        node
+        for node in definition.body
+        if isinstance(node, ast.FunctionDef) and node.name in {"__init__", "post_load_weights"}
     ]
     module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), definition],
+        body=[
+            ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0),
+            *(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers),
+            definition,
+        ],
         type_ignores=[],
     )
     exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
@@ -76,7 +81,12 @@ def _block_type() -> type:
         "AdaLN": lambda *args, **kwargs: nn.Identity(),
         "ConditionedTransitionBlock": lambda **kwargs: nn.Identity(),
     }
-    _load_constructor(ROOT / "bionemo_ir/_torch/layers/attention.py", "AttentionPairBias", namespace)
+    _load_constructor(
+        ROOT / "bionemo_ir/_torch/layers/attention.py",
+        "AttentionPairBias",
+        namespace,
+        helpers=("_pad_after_load_state_dict",),
+    )
     return _load_constructor(
         ROOT / "bionemo_ir/_torch/layers/transformers/blocks.py", "ConditionedTransformerBlock", namespace
     )
@@ -97,7 +107,9 @@ def test_conditioned_constructor_preserves_fused_gate_bias(norm_type: str, pair_
     ]
     block.mha.in_proj.load_weights(segments)
     restored = block_type(*args, norm_type=norm_type, use_pair_bias=pair_bias)
+    restored.mha._kv_bias_state = (1, 2)
     restored.load_state_dict(block.state_dict(), strict=True)
+    assert restored.mha._kv_bias_state is None
     query, gate, key, value = restored.mha.in_proj(torch.zeros(1, 16)).split((16, 16, 16, 16), dim=-1)
     torch.testing.assert_close(query, torch.zeros(1, 16))
     torch.testing.assert_close(gate, gate_bias.unsqueeze(0))

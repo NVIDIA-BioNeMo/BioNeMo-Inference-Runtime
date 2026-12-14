@@ -1,0 +1,53 @@
+{
+  "executables": {
+    "481b5279dc60df8cbcbc8409cae8b8af2461dc73f66ea16fe4f81f2d59bc05f3": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "c6d9cbb75a57c069de2610da7cef1261c4d5d9f4c843b5b60c6dc241be491843",
+      "image_size": 218448,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_107a",
+      "target_sm": 107
+    },
+    "4c291327702eedb2bdb73cd0a4314796d9447381d2c249065ae781059c541ac5": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 0,
+      "image_sha256": "512c69f1d5bc8badc958e762b4ec846a143944a60c87abf5e87a64fa9c86e61c",
+      "image_size": 18360,
+      "kernel_sm": 120,
+      "kernel_symbol": "bafcdd07a767fec4c6ffa68702c2fec17e9f20b9860ce0bd5c17776c952fa81d",
+      "launch_abi": "conditioned_transition_mlp_sm120_stage0_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "4c5a1ca3405387a1f45dc794455eaa93d8dd272162c4f03345f7a9fc8e2326dc": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 66560,
+      "image_sha256": "2295558fbaa1da8f1ef291be525c78a805ad3eaec8e9d11e548baac7499acedc",
+      "image_size": 39400,
+      "kernel_sm": 120,
+      "kernel_symbol": "b5bebe2288bf7056a1bbfd40854bcec1fb88abe2c5af8f39a2646eb9fc643eb1",
+      "launch_abi": "conditioned_transition_mlp_sm120_v1",
+      "target_arch": "sm_120a",
+      "target_sm": 120
+    },
+    "4f8cec235486341a52329266336afa4d611b6c7839c4d4c402fe1260fae4e500": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "88654eafb698297a5c38368bc49d709bc2552750924766bbb3f046ead58c08c7",
+      "image_size": 211328,
+      "kernel_sm": 100,
+      "kernel_symbol": "8d45277b8d8efed798b22037c19cdfe6af745627fb3c00d7c630e50d87c93f6b",
+      "launch_abi": "conditioned_transition_mlp_sm100_v1",
+      "non_portable_cluster_size_allowed": true,
+      "target_arch": "sm_100a",
+      "target_sm": 100
+    }
+  },
+  "kernel_symbols": {},
+  "sm90_launches": {},
+  "variants": []
+}

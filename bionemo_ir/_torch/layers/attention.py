@@ -607,16 +607,21 @@ class AttentionPairBias(nn.Module):
         )
         self.attn_backend = attn_backend
         self._bias_pad_multiple = 8 if attn_backend == "CuTeDSL" else -1
-        # CuTeDSL pads D up to a multiple of 16 around every call. Layers with another D project into and out of padded
-        # copies of in_proj and proj_o instead, built by post_load_weights so that forward never touches the weights.
+        # CuTeDSL pads D up to a multiple of 16 around every call, except SM120
+        # which runs native D=24 directly. Layers with another D project into and
+        # out of padded copies of in_proj and proj_o instead, built by
+        # post_load_weights so that forward never touches the weights.
         # QK norm needs whole vectors and keeps the pads.
         self._padded_head_dim = None
-        if attn_backend == "CuTeDSL" and self.head_dim % 16 and not use_qk_norm:
+        sm120_native_d = (
+            self.head_dim == 24 and torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)
+        )
+        if attn_backend == "CuTeDSL" and self.head_dim % 16 and not use_qk_norm and not sm120_native_d:
             self._padded_head_dim = (self.head_dim + 15) // 16 * 16
             self.register_buffer("_padded_in_weight", None, persistent=False)
             self.register_buffer("_padded_in_bias", None, persistent=False)
             self.register_buffer("_padded_out_weight", None, persistent=False)
-            self.register_load_state_dict_post_hook(_pad_after_load_state_dict)
+        self.register_load_state_dict_post_hook(_pad_after_load_state_dict)
         self._ln_proj_moveaxis_pad = (
             LNProjMoveaxisPad(
                 D=c_z,
@@ -632,6 +637,8 @@ class AttentionPairBias(nn.Module):
         # dtype and device; None keeps every call on the attention backend.
         self._window_shape: tuple[int, int] | None = None
         self.window_attention: Callable[..., torch.Tensor] | None = None
+        self._kv_bias_state: tuple[int, int] | None = None
+        self._kv_bias_is_zero: bool = False
 
     def enable_window_attention(self, n_queries: int, n_keys: int) -> None:
         """Run sequence-local calls whose pair bias carries the key mask on a windowed attention backend.
@@ -793,7 +800,10 @@ class AttentionPairBias(nn.Module):
             RuntimeError: A padded layer's weights were filled without
                 :meth:`post_load_weights`.
         """
-        if kv_in is s and not local_keys:
+        can_fuse_in_proj = kv_in is s and (
+            not local_keys or self.kv_bias or (self._padded_head_dim is None and self._in_proj_kv_bias_zero())
+        )
+        if can_fuse_in_proj:
             if self._padded_head_dim is None:
                 q, g, k, v = self.in_proj(s).split(self._in_proj_sizes, dim=-1)
             else:
@@ -811,6 +821,21 @@ class AttentionPairBias(nn.Module):
         if self.use_qk_norm:
             q, k = self._norm_qk(q, k)
         return q, k, v, g
+
+    def _in_proj_kv_bias_zero(self) -> bool:
+        """Whether ``in_proj.bias[2*q_size:]`` is all zero (cached by storage pointer and version)."""
+        bias = self.in_proj.bias
+        if bias is None:
+            return True
+        if bias.is_inference():
+            return False
+        state = (bias.data_ptr(), bias._version)
+        if state != self._kv_bias_state:
+            if bias.is_cuda and torch.cuda.is_current_stream_capturing():
+                return False
+            self._kv_bias_is_zero = bool((bias[2 * self.q_size :] == 0).all())
+            self._kv_bias_state = state
+        return self._kv_bias_is_zero
 
     def _norm_qk(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``q_norm(q)`` and ``k_norm(k)``: one launch when both are the same fused norm, read in place."""
@@ -1155,6 +1180,7 @@ class AttentionPairBias(nn.Module):
         only reads them. ``recursive_calling_load_weights`` calls this after loading, and ``load_state_dict`` does
         through a hook; code that fills the weights any other way calls it afterwards.
         """
+        self._kv_bias_state = None
         if self._padded_head_dim is None:
             return
         heads, dim, padded_dim = self.num_heads, self.head_dim, self._padded_head_dim

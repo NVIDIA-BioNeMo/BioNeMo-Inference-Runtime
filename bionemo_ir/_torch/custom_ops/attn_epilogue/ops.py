@@ -461,10 +461,12 @@ def get_attn_epilogue_op(
     channels, and need a tuning for the exact shape and device. An output gate
     needs ``H*D`` of 128 or 256. Layers whose ``H*D`` and channels are both 256
     or both 768, such as Protenix's triangle attention and the diffusion token
-    transformers, take any head split, output gate included: on SM90 the
-    streamed kernel or the channel-tiled SM80 one, on SM120 the native TMA
-    warp-MMA kernel, and on SM80, SM86 and SM89 the channel-tiled one. Each
-    call takes the tuning whose ``R=<rows>`` anchor is nearest its folded rows.
+    transformers, take any head split, output gate included. Each call takes
+    the tuning whose ``R=<rows>`` anchor is nearest its folded rows. SM90
+    uses the streamed kernel and SM120 uses the native TMA warp-MMA kernel,
+    except at small anchors that select the channel-tiled SM80 kernel. On
+    SM120 only the 768-channel ``R=160`` anchor does so. SM80, SM86 and SM89
+    use the channel-tiled kernel throughout.
 
     SM100, SM103 and SM107 run their own kernels, at any head split: a 2-SM kernel
     for the residual epilogues whose ``H*D`` equals ``C`` of 128 or 256, with

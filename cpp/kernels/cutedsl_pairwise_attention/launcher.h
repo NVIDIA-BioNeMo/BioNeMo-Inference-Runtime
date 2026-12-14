@@ -447,7 +447,7 @@ constexpr KernelSpecSM120 make_sm120_spec(
  * configuration in configs/pairwise_attention. Dtype and packed output select
  * distinct CUBINs but do not change launch geometry.
  */
-inline std::array<KernelSpec, 71> const kKernelSpecs = {
+inline std::array<KernelSpec, 75> const kKernelSpecs = {
   /* SM80 */
   make_sm80_spec(80, 32, 0, 128, 128, 128),
   make_sm80_spec(80, 32, 512, 128, 128, 128),
@@ -524,15 +524,19 @@ inline std::array<KernelSpec, 71> const kKernelSpecs = {
   make_sm100_spec(107, 64, 368),
 
   /* Native SM120 entries use host-encoded TMA descriptors and mult_m_inner grids. */
-  make_sm120_spec(24, 256, 32, 128, 64),
+  make_sm120_spec(24, 256, 32, 64, 64),
   make_sm120_spec(24, 512, 64, 64, 128),
-  make_sm120_spec(24, 1024, 128, 64, 128),
+  make_sm120_spec(24, 768, 128, 64, 128),
+  make_sm120_spec(24, 1024, 128, 128, 128),
   make_sm120_spec(32, 256, 32, 128, 64),
   make_sm120_spec(32, 512, 64, 64, 128),
   make_sm120_spec(32, 768, 128, 128, 128),
   make_sm120_spec(32, 1024, 128, 64, 128),
-  make_sm120_spec(48, 0, 128, 64, 128),
-  make_sm120_spec(64, 256, 32, 128, 64),
+  make_sm120_spec(48, 256, 32, 64, 64),
+  make_sm120_spec(48, 512, 64, 64, 128),
+  make_sm120_spec(48, 768, 128, 64, 128),
+  make_sm120_spec(48, 1024, 128, 64, 128),
+  make_sm120_spec(64, 256, 32, 64, 64),
   make_sm120_spec(64, 512, 64, 64, 128),
   make_sm120_spec(64, 1024, 128, 64, 128),
 };

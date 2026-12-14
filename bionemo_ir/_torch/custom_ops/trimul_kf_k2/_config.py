@@ -27,9 +27,10 @@ One ``configs/D{D}_sm{sm}.json`` bundle per hidden width ``D`` declares the ``ke
 instead of a static round-robin, which keeps the sibling tiles of a plane in flight together. A call over
 ``N`` tokens takes the anchor nearest ``N``, ties going to the smaller. An anchor names one tile for
 both contraction directions or one per direction as ``{"out": tile, "in": tile}``, and may list tiles
-of distinct widths, of which a call runs the one that pads ``N`` least (:func:`least_padding`). The
-contraction itself does not depend on ``D``, which only sets the batch count ``B * D``, so bundles of
-different widths share their machine code.
+of distinct widths. A call normally runs the one that pads ``N`` least (:func:`least_padding`).
+On SM120, the D32 anchor at 384 also accounts for padding along K. The contraction itself does not
+depend on ``D``, which only sets the batch count ``B * D``, so bundles of different widths share their
+machine code.
 
 A ``K2_1`` tile of 192 needs an even number of column tiles to fill its clusters; a call with an
 odd number runs :func:`fallback` instead, which every shipped bundle therefore also ships.
@@ -463,7 +464,18 @@ def select(sm: int, D: int, n: int, outgoing: bool = True) -> tuple[int, K2Tile]
     if not entries:
         return None
     bucket = nearest_bucket(list(entries), n)
-    return bucket, runtime_tile(least_padding(entries[bucket], n), n)
+    tiles = entries[bucket]
+    if D == 32 and bucket == 384 and len(tiles) == 2:
+        # On the RTX PRO 6000, 64 columns won warm replay only when K=32 eliminated
+        # the K=64 tail (N=416). At N=392 and 440, 128 columns won in both directions.
+        wide, narrow = tiles
+        if (
+            isinstance(wide, TrimulKFK2Sm120Tile)
+            and isinstance(narrow, TrimulKFK2Sm120Tile)
+            and (n % narrow.tile_k != 0 or n % wide.tile_k == 0)
+        ):
+            return bucket, wide
+    return bucket, runtime_tile(least_padding(tiles, n), n)
 
 
 def shipped_widths(sm: int) -> frozenset[int]:

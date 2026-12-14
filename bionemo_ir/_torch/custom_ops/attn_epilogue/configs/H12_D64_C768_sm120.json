@@ -1,6 +1,15 @@
 {
   "kernel_abi": "sm120",
   "configs": {
+    "R=160": {
+      "kernel_abi": "sm80",
+      "kernel_variant": "tiled",
+      "tile_m": 32,
+      "tile_n": 64,
+      "tile_k": 64,
+      "num_stages": 3,
+      "atom_layout_mnk": [2, 1, 2]
+    },
     "R=512": {
       "tile_m": 32,
       "tile_n": 64,
@@ -49,7 +58,7 @@
       "dedicated_epi": false,
       "persistent": false,
       "epi_n": 64,
-      "evict_first": false
+      "evict_first": true
     }
   }
 }

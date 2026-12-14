@@ -4,37 +4,37 @@
     "S=128|b=0": {
       "cta_tiler": [
         128,
-        64,
-        32
+        128,
+        64
       ],
       "atom_layout_mnk": [
-        2,
+        4,
         2,
         1
       ],
       "num_stages": 2,
       "epi_n": 64,
-      "epi_stages": 1,
+      "epi_stages": 2,
       "alias_sc": false,
-      "group_m": 8,
+      "group_m": 4,
       "persistent": true
     },
     "S=128|b=1": {
       "cta_tiler": [
         128,
-        64,
-        32
+        128,
+        64
       ],
       "atom_layout_mnk": [
-        2,
+        4,
         2,
         1
       ],
       "num_stages": 2,
       "epi_n": 64,
-      "epi_stages": 1,
+      "epi_stages": 2,
       "alias_sc": false,
-      "group_m": 8,
+      "group_m": 4,
       "persistent": true
     },
     "S=256|b=0": {
@@ -76,37 +76,37 @@
     "S=384|b=0": {
       "cta_tiler": [
         128,
-        64,
-        32
+        128,
+        64
       ],
       "atom_layout_mnk": [
-        2,
+        4,
         2,
         1
       ],
       "num_stages": 2,
       "epi_n": 64,
-      "epi_stages": 1,
+      "epi_stages": 2,
       "alias_sc": false,
-      "group_m": 8,
+      "group_m": 4,
       "persistent": true
     },
     "S=384|b=1": {
       "cta_tiler": [
         128,
-        64,
-        32
+        128,
+        64
       ],
       "atom_layout_mnk": [
-        2,
+        4,
         2,
         1
       ],
       "num_stages": 2,
       "epi_n": 64,
-      "epi_stages": 1,
+      "epi_stages": 2,
       "alias_sc": false,
-      "group_m": 8,
+      "group_m": 4,
       "persistent": true
     },
     "S=512|b=0": {

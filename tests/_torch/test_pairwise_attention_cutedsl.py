@@ -749,12 +749,16 @@ def test_cubin_launch_rejects_wrong_static_head_dim(operand):
     [
         (24, 256, 1, 4, 195, 203, torch.bfloat16, False),
         (24, 512, 2, 4, 384, 391, torch.float16, False),
+        (24, 768, 5, 8, 512, 515, torch.bfloat16, False),
         (24, 1024, 4, 8, 512, 512, torch.bfloat16, True),
         (32, 256, 1, 4, 195, 195, torch.bfloat16, True),
         (32, 512, 2, 4, 384, 389, torch.float16, False),
         (32, 768, 5, 8, 512, 515, torch.bfloat16, False),
         (32, 1024, 4, 8, 520, 520, torch.bfloat16, True),
-        (48, 0, 5, 4, 259, 271, torch.bfloat16, False),
+        (48, 256, 1, 4, 195, 203, torch.bfloat16, False),
+        (48, 512, 2, 4, 384, 389, torch.float16, False),
+        (48, 768, 2, 4, 259, 271, torch.bfloat16, False),
+        (48, 1024, 4, 8, 512, 512, torch.bfloat16, True),
         (64, 256, 1, 4, 195, 201, torch.float16, False),
         (64, 512, 2, 4, 384, 384, torch.bfloat16, True),
         (64, 1024, 5, 8, 512, 517, torch.bfloat16, False),
@@ -762,12 +766,16 @@ def test_cubin_launch_rejects_wrong_static_head_dim(operand):
     ids=[
         "D24-S256",
         "D24-S512",
+        "D24-S768",
         "D24-S1024",
         "D32-S256",
         "D32-S512",
         "D32-S768",
         "D32-S1024",
-        "D48-S0",
+        "D48-S256",
+        "D48-S512",
+        "D48-S768",
+        "D48-S1024",
         "D64-S256",
         "D64-S512",
         "D64-S1024",
@@ -787,11 +795,22 @@ def test_sm120_all_anchors_match_source_bitwise_and_capture_graph(
     """Every SM120 anchor matches source mode bitwise (including LSE and unaligned Sk) and replays under CUDA Graph."""
     _require_blackwell_cubins()
     num_sms = int(torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count)
-    ctas_per_batch = mult * num_heads * ((seqlen_q + 127) // 128)
-    if expected_bucket in (0, 256):
+    ctas_per_head = mult * ((seqlen_q + 127) // 128)
+    if expected_bucket in (256, 512) or (head_dim, expected_bucket) == (48, 768):
+        # Fit one batch below the S=256/512 ceiling, or within the one-wave D48-S768 interval.
+        limit = num_sms // 3 if expected_bucket == 256 else num_sms
+        num_heads = min(num_heads, limit // ctas_per_head)
+        if num_heads == 0:
+            pytest.skip("Too few SMs to target this bucket with one head")
+    ctas_per_batch = ctas_per_head * num_heads
+    if expected_bucket == 256:
         batch = 1
     elif expected_bucket == 512:
         batch = max(1, (num_sms // 3) // ctas_per_batch + 1)
+    elif head_dim == 48 and expected_bucket == 768:
+        batch = (2 * num_sms) // ctas_per_batch + 1
+    elif (head_dim, expected_bucket) in ((32, 768), (48, 1024)):
+        batch = (3 * num_sms) // ctas_per_batch + 1
     else:
         batch = num_sms // ctas_per_batch + 1
     assert pw_config.get_sm120_bucket(head_dim, batch * mult, num_heads, seqlen_q, mult, num_sms) == expected_bucket
@@ -901,9 +920,11 @@ def test_unaligned_contiguous_output_falls_back_cleanly(mode: str, monkeypatch: 
 
 def test_sm120_bucket_selection_policy() -> None:
     """SM120 wave-aware dispatch routes Sq<=32 to S=256 and scales grid thresholds with SM count."""
-    # D=48 always uses its single S=0 anchor.
-    assert pw_config.get_sm120_bucket(48, 16, 16, 32, 1, num_sms=188) == 0
-    assert pw_config.get_sm120_bucket(48, 16, 16, 2048, 16, num_sms=188) == 0
+    # D=48 uses its single-ring S=768 anchor for grids above two and up to three CTAs per SM.
+    assert pw_config.get_sm120_bucket(48, 16, 16, 32, 1, num_sms=188) == 256
+    assert pw_config.get_sm120_bucket(48, 1, 16, 256, 1, num_sms=82) == 512  # g128=32 in (27, 82]
+    assert pw_config.get_sm120_bucket(48, 5, 16, 768, 5, num_sms=188) == 768  # g128=480
+    assert pw_config.get_sm120_bucket(48, 16, 16, 2048, 16, num_sms=188) == 1024
 
     # Atom windows (Sq <= 32) always use BM=32 (S=256), even at large batch/grid.
     assert pw_config.get_sm120_bucket(32, 1024, 4, 32, 1, num_sms=188) == 256
@@ -916,7 +937,10 @@ def test_sm120_bucket_selection_policy() -> None:
     assert pw_config.get_sm120_bucket(64, 1, 12, 2048, 1, num_sms=188) == 1024  # g128=192 > 188
     assert pw_config.get_sm120_bucket(64, 1, 12, 1024, 1, num_sms=84) == 1024  # g128=96 > 84
 
-    # High-multiplicity D=32 above full-wave grid uses S=768 (128x128).
+    # High-multiplicity D=32 grids use 64 columns when a third CTA per SM completes the grid.
     assert pw_config.get_sm120_bucket(32, 5, 16, 256, 5, num_sms=188) == 512  # g128=160 <= 188
-    assert pw_config.get_sm120_bucket(32, 5, 16, 1024, 5, num_sms=188) == 768  # g128=640 > 188
+    assert pw_config.get_sm120_bucket(32, 5, 16, 512, 5, num_sms=188) == 768  # g128=320
+    assert pw_config.get_sm120_bucket(32, 5, 16, 768, 5, num_sms=188) == 1024  # g128=480 in (376, 564]
+    assert pw_config.get_sm120_bucket(32, 5, 16, 768, 5, num_sms=82) == 768  # g128=480 > 246
+    assert pw_config.get_sm120_bucket(32, 5, 16, 1024, 5, num_sms=188) == 768  # g128=640 > 564
     assert pw_config.get_sm120_bucket(32, 1, 16, 3072, 1, num_sms=188) == 1024  # mult=1, g128=384 > 188

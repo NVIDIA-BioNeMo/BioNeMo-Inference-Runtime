@@ -30,6 +30,10 @@ from bionemo_ir._torch.layers.transition import ConditionedTransitionBlock
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.dsl_kernels.triton.fused_layer_norm_transpose import layer_norm_transpose
+from bionemo_ir.dsl_kernels.triton.fused_token_cond import (
+    build_transition_cond,
+    prepare_transition_cond_builder,
+)
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
 
@@ -365,26 +369,34 @@ class _TokenConditioningLayers:
     def conditioning_weights(self) -> tuple[torch.Tensor, ...] | None:
         """The layers' AdaLN and output-gate weights, concatenated for one GEMM per kind, or ``None``.
 
-        Returns ``(w_adaln [c, 2L * 2d], b_adaln [2L * 2d], w_gate [c, L * d], b_gate [L * d])``. AdaLN block ``2i``
-        is layer ``i``'s attention, ``2i + 1`` its transition, and each block's rows carry that AdaLN's LayerNorm
-        scale, ``gamma[:, None] * W.T`` rounded once from fp32. Read from the live parameters: the rollout cache
-        takes them once per rollout.
+        Returns ``(w_adaln [c, 2L * 2d], b_adaln [2L * 2d], w_gate [c, 2L * d], b_gate [2L * d])``. AdaLN block
+        ``2i`` is layer ``i``'s attention, ``2i + 1`` its transition, and each block's rows carry that AdaLN's
+        LayerNorm scale, ``gamma[:, None] * W.T`` rounded once from fp32. Gate columns ``0..L-1`` are attention
+        output gates and ``L..2L-1`` are transition output gates. Both weight matrices are transposed views of
+        row-major ``[N, K]`` buffers so ``torch.addmm`` dispatches TN GEMMs. Read from the live parameters: the
+        rollout cache takes them once per rollout.
         """
         if not self.layers or not self._conditioning_supported():
             return None
         with torch.no_grad():
             adalns = [adaln for layer in self.layers for adaln in (layer.adaln, layer.transition.adaln)]
-            gates = [layer.pair_bias_attn.output_projection for layer in self.layers]
+            attn_gates = [layer.pair_bias_attn.output_projection for layer in self.layers]
+            trans_gates = [layer.transition.output_projection for layer in self.layers]
             weight = torch.stack([adaln.fused_s_scale_s_bias.weight for adaln in adalns])  # [2L, 2d, c]
             gamma = torch.stack([adaln.s_norm.weight for adaln in adalns])  # [2L, c]
             # In place on the stacked copy. A bf16 or fp16 multiply computes in fp32, where the product is exact,
-            # and rounds once.
+            # and rounds once. Keep row-major [N, K] and transpose so addmm uses the fast TN GEMM path.
             folded = weight.mul_(gamma[:, None, :])
+            w_adaln = folded.reshape(-1, folded.shape[-1]).t()
+            w_gate = torch.cat([g.weight for g in attn_gates] + [g.weight for g in trans_gates], dim=0).t()
+            dim = attn_gates[0].weight.shape[0]
+            if w_adaln.is_cuda:
+                prepare_transition_cond_builder(w_adaln.dtype, dim, w_adaln.device)
             return (
-                folded.permute(2, 0, 1).reshape(folded.shape[-1], -1),
+                w_adaln,
                 torch.cat([adaln.fused_s_scale_s_bias.bias for adaln in adalns]),
-                torch.cat([gate.weight.t() for gate in gates], dim=1),
-                torch.cat([gate.bias for gate in gates]),
+                w_gate,
+                torch.cat([g.bias for g in attn_gates] + [g.bias for g in trans_gates]),
             )
 
     def prepare_token_conditioning(
@@ -426,19 +438,27 @@ class _TokenConditioningLayers:
         )
         # The bias epilogue adds each bias to the fp32 accumulation before the output's single rounding. One plain
         # GEMM per kind keeps the outputs in bf16: a batched GEMM per layer would stage them in fp32.
-        adaln = torch.addmm(b_adaln, x_hat, w_adaln).view(*lead, -1)
-        gates = torch.addmm(b_gate, rows, w_gate).view(*lead, -1)
-        dim = w_gate.shape[-1] // len(self.layers)
+        adaln_2d = torch.addmm(b_adaln, x_hat, w_adaln)
+        gates_2d = torch.addmm(b_gate, rows, w_gate)
+        adaln = adaln_2d.view(*lead, -1)
+        gates = gates_2d.view(*lead, -1)
+        n_layers = len(self.layers)
+        dim = w_gate.shape[-1] // (2 * n_layers)
+        # Build all layers' [N, 3*D] transition conditioning tables in one Triton pass when batch == 1.
+        use_fused_trans = s.shape[0] == 1 and all(layer.transition._conditioned_op is not None for layer in self.layers)
+        cond_all = build_transition_cond(adaln_2d, gates_2d, n_layers, dim) if use_fused_trans else None
         conditioning = []
         for i, layer in enumerate(self.layers):
             # Layer i's attention AdaLN, then its transition AdaLN, each a scale half and a shift half.
             attn_scale, attn_shift, transition_scale, transition_shift = adaln[
                 ..., 4 * i * dim : 4 * (i + 1) * dim
             ].split(dim, dim=-1)
-            # The fused table broadcasts over samples of one batch item, as row r % atoms.
-            transition_cond = (
-                layer.transition.fused_condition(s, transition_scale, transition_shift) if s.shape[0] == 1 else None
-            )
+            if cond_all is not None:
+                transition_cond = cond_all[i]
+            elif s.shape[0] == 1:
+                transition_cond = layer.transition.fused_condition(s, transition_scale, transition_shift)
+            else:
+                transition_cond = None
             conditioning.append(
                 TokenLayerConditioning(
                     attn_scale,

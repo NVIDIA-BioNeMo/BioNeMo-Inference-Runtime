@@ -27,7 +27,7 @@ from tests._torch import init_module_weights
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 HEADS = 4
-HEAD_DIM = 24  # padded to 32 for the kernel
+HEAD_DIM = 20  # padded to 32 for the kernel (SM120 runs D=24 natively)
 PADDED_DIM = 32
 C_S = HEADS * HEAD_DIM
 
@@ -105,3 +105,86 @@ def test_layers_without_padded_heads_keep_no_copies(backend: str, c_s: int) -> N
     layer = _layer(backend, c_s)
     layer.post_load_weights()
     assert not list(layer.buffers())
+
+
+def test_in_proj_kv_bias_zero_cache_and_invalidation() -> None:
+    """``_in_proj_kv_bias_zero`` caches by storage version and invalidates on mutation or weight reload."""
+    layer = _layer("SDPA", HEADS * 32)
+    q_size = layer.q_size
+    with torch.no_grad():
+        layer.in_proj.bias[2 * q_size :].zero_()
+    assert layer._in_proj_kv_bias_zero() is True
+
+    # Mutating K/V bias in-place bumps _version and invalidates the cache.
+    with torch.no_grad():
+        layer.in_proj.bias[2 * q_size] = 0.25
+    assert layer._in_proj_kv_bias_zero() is False
+
+    # Restoring zero flips it back.
+    with torch.no_grad():
+        layer.in_proj.bias[2 * q_size :].zero_()
+    assert layer._in_proj_kv_bias_zero() is True
+
+    # Reloading through Linear.load_weights (FUSED_SEGMENTS_LINEAR) also invalidates the cache.
+    zero_w = torch.zeros(q_size, layer.c_s)
+    nonzero_b = torch.full((q_size,), 0.5)
+    layer.in_proj.load_weights(
+        [
+            {"weight": zero_w, "bias": nonzero_b},
+            {"weight": zero_w, "bias": nonzero_b},
+            {"weight": zero_w, "bias": nonzero_b},
+            {"weight": zero_w, "bias": nonzero_b},
+        ]
+    )
+    assert layer._in_proj_kv_bias_zero() is False
+
+    # Reloading without K/V bias zeros those segments and re-enables fusion.
+    layer.in_proj.load_weights(
+        [
+            {"weight": zero_w, "bias": nonzero_b},
+            {"weight": zero_w, "bias": nonzero_b},
+            {"weight": zero_w},
+            {"weight": zero_w},
+        ]
+    )
+    assert layer._in_proj_kv_bias_zero() is True
+
+    # Direct .data mutation followed by post_load_weights() invalidates the cache even on unpadded layers.
+    layer.in_proj.bias.data[2 * q_size] = 1.0
+    layer.post_load_weights()
+    assert layer._in_proj_kv_bias_zero() is False
+
+
+def test_in_proj_kv_bias_zero_handles_inference_mode_parameters() -> None:
+    """``_in_proj_kv_bias_zero`` falls back cleanly when ``in_proj.bias`` is an inference tensor."""
+    with torch.inference_mode():
+        layer = AttentionPairBias(
+            layer_idx=0, c_s=HEADS * 32, c_z=16, num_heads=HEADS, dtype=torch.float32, attn_backend="SDPA"
+        ).cuda()
+        layer.kv_bias = False
+        layer.in_proj.weight.normal_(std=0.1)
+        layer.in_proj.bias.zero_()
+        assert layer.in_proj.bias.is_inference()
+        assert layer._in_proj_kv_bias_zero() is False
+        s = torch.randn(2, 8, HEADS * 32, device="cuda")
+        q, k, v, g = layer._prep_qkvg(s, s, local_keys=True)
+        assert q.shape == k.shape == v.shape == g.shape == (2, 8, HEADS * 32)
+
+
+def test_local_keys_fused_zero_kv_bias_matches_unfused() -> None:
+    """Fused ``in_proj`` with zero K/V bias matches separate Q/G and K/V projections."""
+    torch.manual_seed(0)
+    layer = _layer("SDPA", HEADS * 32)
+    layer.kv_bias = False
+    with torch.no_grad():
+        layer.in_proj.bias[2 * layer.q_size :].zero_()
+    assert layer._in_proj_kv_bias_zero() is True
+
+    s = torch.randn(2, 8, HEADS * 32, device="cuda")
+    with torch.inference_mode():
+        q_fused, k_fused, v_fused, g_fused = layer._prep_qkvg(s, s, local_keys=True)
+        # Passing a distinct kv_in tensor with identical values forces the unfused path.
+        q_ref, k_ref, v_ref, g_ref = layer._prep_qkvg(s, s.clone(), local_keys=True)
+
+    for actual, expected in ((q_fused, q_ref), (k_fused, k_ref), (v_fused, v_ref), (g_fused, g_ref)):
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

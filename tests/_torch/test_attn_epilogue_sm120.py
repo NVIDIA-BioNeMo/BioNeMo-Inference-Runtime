@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""SM120 native attention epilogue correctness, OOB canary, and source/CUBIN parity tests."""
+"""SM120 attention epilogue correctness, OOB canary, and source/CUBIN parity tests."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from bionemo_ir._torch.custom_ops.attn_epilogue import cutedsl as epilogue_cutedsl
-from bionemo_ir._torch.custom_ops.attn_epilogue._config import tuned_configs
+from bionemo_ir._torch.custom_ops.attn_epilogue._config import nearest_anchor, tuned_configs
 from bionemo_ir._torch.custom_ops.attn_epilogue.ops import get_attn_epilogue_op
 from bionemo_ir._torch.utils.kernel import _cutedsl_kernel_library as library_runtime
 from tests._torch import cutedsl_test_modes, require_cubin_family, run_cutedsl_test_mode
@@ -74,6 +74,9 @@ def _reference(
         (4, 64, 128, 64, 65),
         (4, 128, 128, 128, 129),
         (4, 64, 256, 200, 193),
+        # The midpoint belongs to R=160 (SM80 tiled); the next row selects R=512 (native SM120).
+        (12, 64, 768, 1, 336),
+        (12, 64, 768, 1, 337),
         (12, 64, 768, 1, 1025),
         (12, 64, 768, 1, 4097),
         (12, 64, 768, 1, 65537),
@@ -118,6 +121,23 @@ def test_sm120_attn_epilogue_matches_reference(
     )
     assert op is not None
 
+    expected_anchor = {336: 160, 337: 512}.get(rows_i * cols_j) if channels == 768 else None
+    selected: list[int | None] = []
+    if expected_anchor is not None:
+        assert 160 in op._anchors and 160 in op._backends
+        # Start recording after construction, which resolves every available anchor.
+        executable = epilogue_cutedsl.AttnEpilogueCuTe.executable
+
+        def record_anchor(backend: epilogue_cutedsl.AttnEpilogueCuTe, device_index: int) -> object:
+            kernel = executable(backend, device_index)
+            selected.append(backend._anchor)
+            if mode == "cubin":
+                # The launcher can substitute the nearest image if the requested anchor is absent.
+                assert kernel._config.spec.bucket == expected_anchor
+            return kernel
+
+        monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "executable", record_anchor)
+
     torch.manual_seed(1234)
     scale = width**-0.5
     o = (torch.randn((1, rows_i, cols_j, heads, head_dim), device="cuda") * scale).bfloat16()
@@ -137,7 +157,11 @@ def test_sm120_attn_epilogue_matches_reference(
 
     def _run() -> torch.Tensor:
         dest.fill_(float("nan"))
-        return op(o, g, w, z, output=dest, bias=b, output_gate=y)
+        result = op(o, g, w, z, output=dest, bias=b, output_gate=y)
+        if expected_anchor is not None:
+            assert selected == [expected_anchor]
+            selected.clear()
+        return result
 
     out = run_cutedsl_test_mode(mode, monkeypatch, epilogue_cutedsl.AttnEpilogueCuTe, epilogue_cutedsl, _run)
     assert out is dest
@@ -193,7 +217,13 @@ def test_sm120_attn_epilogue_ending_and_inplace(
 
 
 def test_sm120_configs_cover_all_five_shapes() -> None:
+    """Only the smallest 768-channel anchor uses the tiled SM80 ABI."""
     for heads, head_dim, channels in [(4, 32, 128), (4, 64, 128), (4, 128, 128), (4, 64, 256), (12, 64, 768)]:
         configs = tuned_configs(120, heads, head_dim, channels)
-        assert configs
+        if channels == 768:
+            anchors = [cfg.rows for cfg in configs]
+            assert nearest_anchor(anchors, 336) == 160
+            assert nearest_anchor(anchors, 337) == 512
+            small, *configs = configs
+            assert (small.rows, small.kernel_abi, small.kernel_variant) == (160, "sm80", "tiled")
         assert {cfg.kernel_abi for cfg in configs} == {"sm120"}

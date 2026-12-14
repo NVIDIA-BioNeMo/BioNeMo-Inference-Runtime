@@ -384,8 +384,14 @@ class AtomAttentionEncoder(nn.Module):
         q = q.to(self.dtype)
         with torch.autocast("cuda", enabled=False):
             # [B, multiplicity, N_atoms, 2 * token_s]
-            q_to_a = self.atom_to_token_trans(q.float())
+            fuse_relu = (
+                prepared_atom_to_token is not None
+                and isinstance(self.atom_to_token_trans, nn.Sequential)
+                and len(self.atom_to_token_trans) == 2
+                and isinstance(self.atom_to_token_trans[1], nn.ReLU)
+            )
             if prepared_atom_to_token is not None:
+                q_to_a = self.atom_to_token_trans[0](q.float()) if fuse_relu else self.atom_to_token_trans(q.float())
                 a = reduce_atom_slots(
                     q_to_a,
                     prepared_atom_to_token["gather_index"],
@@ -393,8 +399,10 @@ class AtomAttentionEncoder(nn.Module):
                     prepared_atom_to_token["gather_counts"],
                     atom_to_token.shape[-1],
                     1e-6,
+                    relu=fuse_relu,
                 )  # [B, multiplicity, N_res, D]
             else:
+                q_to_a = self.atom_to_token_trans(q.float())
                 atom_to_token_mean = atom_to_token.float() / (atom_to_token.sum(dim=1, keepdim=True) + 1e-6)
                 atom_to_token_mean = atom_to_token_mean.unsqueeze(1)
                 atom_to_token_mean = atom_to_token_mean.repeat_interleave(

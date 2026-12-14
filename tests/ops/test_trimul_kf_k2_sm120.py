@@ -86,6 +86,24 @@ def test_sm120_k2_configs_and_selection() -> None:
             assert seen == {"K2_S0", "K2_S1"}
 
 
+@pytest.mark.parametrize(("width", "anchor"), [(64, 384), (128, 256), (256, 256), (256, 384)])
+def test_sm120_k2_uses_the_narrower_tile_only_when_it_saves_padding(width: int, anchor: int) -> None:
+    """Both directions use 128 columns on a tie and 64 for the short tail in the same bucket."""
+    for outgoing in (True, False):
+        for n, tile_n in ((anchor - 8, 128), (anchor, 128), (anchor + 32, 64)):
+            bucket, tile = k2_config.select(120, width, n, outgoing)
+            assert (bucket, tile.tile_n) == (anchor, tile_n)
+
+
+@pytest.mark.parametrize(("width", "anchor", "tile_at_plus_32"), [(32, 256, 128), (32, 384, 64), (128, 384, 128)])
+def test_sm120_k2_wide_anchors_and_tails(width: int, anchor: int, tile_at_plus_32: int) -> None:
+    """All three anchors use 128 columns. Only D32 at N=416 switches to 64."""
+    for outgoing in (True, False):
+        for offset in (-8, 0, 8, 32, 56, 64):
+            bucket, tile = k2_config.select(120, width, anchor + offset, outgoing)
+            assert (bucket, tile.tile_n) == (anchor, tile_at_plus_32 if offset == 32 else 128)
+
+
 def test_sm120_k2_parse_rejects_invalid_tile() -> None:
     """Invalid SM120 tile fields, thread counts, SMEM budgets, or variants fail at config parse time."""
     valid = {
@@ -176,9 +194,13 @@ _CASES = [
     (1, 128, 128, "tail"),
     (2, 136, 32, "random"),
     (1, 256, 64, "random"),
+    (1, 256, 256, "full"),
+    (1, 320, 128, "tail"),
     (1, 376, 128, "tail"),
     (4, 384, 64, "full"),
     (1, 384, 256, "tail"),
+    (1, 416, 32, "full"),
+    (1, 416, 64, "random"),
     (1, 512, 128, "random"),
     (2, 648, 32, "random"),
     (1, 768, 128, "tail"),

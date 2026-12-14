@@ -237,9 +237,11 @@ higher native anchors measured on Rubin: 43,808 rows for 128/128, 17,288 for
 256/256, and 1,616 for 768/768 (switching above 1,120 rows at the token width).
 Other layers on these SMs take PyTorch.
 
-On SM120, the attention epilogue runs a native TMA warp-MMA kernel across all
-five layer shapes (`C` of 128, 256, and 768) with optional bias, output gate,
-and residual-free projections when the wheel includes its `sm_120a` images.
+On SM120, the `sm_120a` images cover all five attention epilogue shapes (`C`
+of 128, 256, and 768), including optional bias, output gate, and residual-free
+projections. At 768 channels, calls with up to 336 folded rows select `R=160`
+and use the channel-tiled SM80 kernel compiled for SM120. All other calls use
+the native TMA warp-MMA kernel.
 
 The diffusion atom encoders and decoders of Boltz-1, Boltz-2, OpenFold3, and
 Protenix run windowed atom attention on the pair biases they prepare once per

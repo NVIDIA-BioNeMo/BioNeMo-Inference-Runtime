@@ -126,6 +126,7 @@ def test_each_config_matches_the_reference(
         (128, 256, 3072, 1024),
         (128, 256, 5249, 5249),
         (128, 256, 6016, 6016),
+        (128, 256, 6017, 6017),
         (128, 256, 12033, 12033),
         (768, 1536, 37, 37),
         (768, 1536, 512, 512),
@@ -200,25 +201,26 @@ def test_config_choice_among_the_tiles_an_activation_ships(atoms: int, config: s
     ("num_sms", "activation", "rows", "expected_tile"),
     [
         (82, "silu_gate", 1, "tiny_direct"),
-        (82, "silu_gate", 28 * 82, "tiny_direct"),
-        (82, "silu_gate", 28 * 82 + 1, "small_direct"),
+        (82, "silu_gate", 32 * 82, "tiny_direct"),
+        (82, "silu_gate", 32 * 82 + 1, "small_direct"),
         (82, "silu_gate", 40 * 82, "small_direct"),
         (82, "silu_gate", 40 * 82 + 1, "base"),
         (82, "silu_gate_3way", 1, "tiny_direct"),
-        (82, "silu_gate_3way", 24 * 82, "tiny_direct"),
-        (82, "silu_gate_3way", 24 * 82 + 1, "small_direct"),
+        (82, "silu_gate_3way", 32 * 82, "tiny_direct"),
+        (82, "silu_gate_3way", 32 * 82 + 1, "small_direct"),
         (82, "silu_gate_3way", 64 * 82, "small_direct"),
         (82, "silu_gate_3way", 64 * 82 + 1, "base"),
-        (188, "silu_gate", 5120, "tiny_direct"),
-        (188, "silu_gate", 6016, "small_direct"),
+        (188, "silu_gate", 32 * 188, "tiny_direct"),
+        (188, "silu_gate", 32 * 188 + 1, "small_direct"),
         (188, "silu_gate", 8192, "base"),
-        (188, "silu_gate_3way", 4096, "tiny_direct"),
+        (188, "silu_gate_3way", 32 * 188, "tiny_direct"),
+        (188, "silu_gate_3way", 32 * 188 + 1, "small_direct"),
         (188, "silu_gate_3way", 12032, "small_direct"),
         (188, "silu_gate_3way", 12033, "base"),
     ],
 )
 def test_sm120_single_dispatch_cutoffs(num_sms: int, activation: str, rows: int, expected_tile: str) -> None:
-    """SM120 ``(128, 256)`` scales direct/persistent cutoffs proportionally with ``num_sms``."""
+    """SM120 keeps the 32-row tiny tile through one CTA per SM, then switches to the 64-row tile."""
     chosen = _config.choose_sm120_single(120, 128, 256, activation, rows, num_sms=num_sms)
     assert chosen is not None and chosen[0] == expected_tile
 

@@ -26,24 +26,24 @@
       "cache_mode_B": "GLOBAL"
     },
     "S=128|t=1": {
+      "kernel_variant": "sm120_tma",
       "cta_tiler": [
         128,
-        128,
+        64,
         32
       ],
-      "num_stages": 3,
       "atom_layout_mnk": [
-        4,
+        2,
         2,
         1
       ],
-      "raster_factor": 2,
-      "swizzle_AB": "auto",
-      "swizzle_C": "auto",
-      "load_bias_before_gemm": true,
-      "bias_direct_gmem": true,
-      "cache_mode_A": "GLOBAL",
-      "cache_mode_B": "GLOBAL"
+      "num_stages": 3,
+      "epi_stages": 1,
+      "epi_n": 64,
+      "group_m": 4,
+      "persistent": false,
+      "alias_sc": true,
+      "gate_impl": "tanh"
     },
     "S=256|t=0": {
       "cta_tiler": [
@@ -66,24 +66,24 @@
       "cache_mode_B": "GLOBAL"
     },
     "S=256|t=1": {
+      "kernel_variant": "sm120_tma",
       "cta_tiler": [
         128,
         64,
         32
       ],
-      "num_stages": 3,
       "atom_layout_mnk": [
         2,
         2,
         1
       ],
-      "raster_factor": 1,
-      "swizzle_AB": "auto",
-      "swizzle_C": "auto",
-      "load_bias_before_gemm": true,
-      "bias_direct_gmem": true,
-      "cache_mode_A": "GLOBAL",
-      "cache_mode_B": "GLOBAL"
+      "num_stages": 3,
+      "epi_stages": 1,
+      "epi_n": 64,
+      "group_m": 4,
+      "persistent": false,
+      "alias_sc": true,
+      "gate_impl": "tanh"
     },
     "S=384|t=0": {
       "cta_tiler": [

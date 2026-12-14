@@ -88,20 +88,20 @@
       "kernel_variant": "sm120_tma",
       "cta_tiler": [
         128,
-        128,
+        64,
         32
       ],
       "atom_layout_mnk": [
-        4,
+        2,
         2,
         1
       ],
-      "num_stages": 2,
-      "epi_stages": 2,
+      "num_stages": 3,
+      "epi_stages": 1,
       "epi_n": 64,
       "group_m": 4,
-      "persistent": true,
-      "alias_sc": false,
+      "persistent": false,
+      "alias_sc": true,
       "gate_impl": "tanh"
     },
     "S=384|t=1": {
@@ -128,20 +128,20 @@
       "kernel_variant": "sm120_tma",
       "cta_tiler": [
         128,
-        128,
+        64,
         32
       ],
       "atom_layout_mnk": [
-        4,
+        2,
         2,
         1
       ],
-      "num_stages": 2,
-      "epi_stages": 2,
+      "num_stages": 3,
+      "epi_stages": 1,
       "epi_n": 64,
       "group_m": 4,
-      "persistent": true,
-      "alias_sc": false,
+      "persistent": false,
+      "alias_sc": true,
       "gate_impl": "tanh"
     },
     "S=512|t=1": {
@@ -208,20 +208,20 @@
       "kernel_variant": "sm120_tma",
       "cta_tiler": [
         128,
-        128,
+        64,
         32
       ],
       "atom_layout_mnk": [
-        4,
+        2,
         2,
         1
       ],
-      "num_stages": 2,
-      "epi_stages": 2,
+      "num_stages": 3,
+      "epi_stages": 1,
       "epi_n": 64,
       "group_m": 4,
-      "persistent": true,
-      "alias_sc": false,
+      "persistent": false,
+      "alias_sc": true,
       "gate_impl": "tanh"
     },
     "S=1024|t=1": {

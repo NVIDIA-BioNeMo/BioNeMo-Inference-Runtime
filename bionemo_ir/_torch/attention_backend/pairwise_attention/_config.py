@@ -283,9 +283,7 @@ def get_sm120_bucket(
     ``S=<anchor>`` entry in ``D{head_dim}_sm120.json``, so source and CUBIN
     routes always dispatch the exact same kernel image.
     """
-    if head_dim == 48:
-        target_s = 0
-    elif seqlen_q <= 32:
+    if seqlen_q <= 32:
         # BM=32 (S=256) matches short query tiles (e.g. Atom Transformer Sq=32)
         # without masking 75% of rows inside a BM=128 CTA.
         target_s = 256
@@ -297,7 +295,11 @@ def get_sm120_bucket(
             target_s = 256
         elif grid_128 <= num_sms:
             target_s = 512
-        elif head_dim == 32 and mult >= 5:
+        elif head_dim in (32, 48) and 2 * num_sms < grid_128 <= 3 * num_sms:
+            # Fit three CTAs per SM. At D=32 the 128-column tile fits only two, so use
+            # the 64-column tile even at high multiplicity. D=48 has its own three-CTA tile.
+            target_s = 1024 if head_dim == 32 else 768
+        elif head_dim in (24, 32) and mult >= 5:
             target_s = 768
         else:
             target_s = 1024

@@ -11,7 +11,7 @@
           "bh": 128,
           "bk": 64,
           "bn_o": 64,
-          "w_stages": 2,
+          "w_stages": 3,
           "warp_m": 2,
           "warp_n": 4,
           "blocks_per_sm": 2,
@@ -52,7 +52,7 @@
         }
       },
       "dispatch": [
-        {"max_rows_per_sm": 28, "tile": "tiny_direct"},
+        {"max_rows_per_sm": 32, "tile": "tiny_direct"},
         {"max_rows_per_sm": 40, "tile": "small_direct"},
         {"max_rows_per_sm": null, "tile": "base"}
       ]
@@ -66,7 +66,7 @@
           "bh": 128,
           "bk": 64,
           "bn_o": 64,
-          "w_stages": 2,
+          "w_stages": 3,
           "warp_m": 2,
           "warp_n": 4,
           "blocks_per_sm": 2,
@@ -107,7 +107,7 @@
         }
       },
       "dispatch": [
-        {"max_rows_per_sm": 24, "tile": "tiny_direct"},
+        {"max_rows_per_sm": 32, "tile": "tiny_direct"},
         {"max_rows_per_sm": 64, "tile": "small_direct"},
         {"max_rows_per_sm": null, "tile": "base"}
       ]

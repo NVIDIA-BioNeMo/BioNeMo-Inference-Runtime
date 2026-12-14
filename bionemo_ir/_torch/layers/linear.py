@@ -109,8 +109,20 @@ class Linear(nn.Module):
         self._weights_created = True
 
     def apply_linear(self, input, weight, bias):
-        output = F.linear(input, weight, bias)
-        return output
+        # Flatten contiguous 3D+/4D ``narrow()`` views whose outer stride still
+        # reflects the unchunked tensor (e.g. ``stride(0) * shape[0] != numel()``)
+        # when ``bias is None``: PyTorch's ``matmul`` otherwise falls back to a
+        # strided-batched WMMA kernel instead of a single 2D GEMM.
+        if (
+            bias is None
+            and input.dim() > 2
+            and input.numel() > 0
+            and input.stride(0) * input.shape[0] != input.numel()
+            and input.is_contiguous()
+        ):
+            output = F.linear(input.reshape(-1, input.shape[-1]), weight, bias)
+            return output.view(*input.shape[:-1], output.shape[-1])
+        return F.linear(input, weight, bias)
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         return self.apply_linear(input, self.weight, self.bias)
@@ -118,11 +130,12 @@ class Linear(nn.Module):
     def load_weights(self, weights: list[dict]):
         assert self._weights_created
 
-        def copy(dst: Parameter, src: torch.Tensor):
+        def copy(dst: torch.Tensor, src: torch.Tensor):
             if dst.dtype != src.dtype:
                 src = src.to(dst.dtype)
             assert dst.dtype == src.dtype, f"Incompatible dtype. dst: {dst.dtype}, src: {src.dtype}"
-            dst.data.copy_(src)
+            with torch.no_grad():
+                dst.copy_(src)
 
         weight_mode = self.weights_loading_config.weight_mode
         # load weights onto GPU to speed up the fusion operations below
@@ -184,9 +197,10 @@ class Linear(nn.Module):
         elif weight_mode == WeightMode.FUSED_SEGMENTS_LINEAR:
             segment_sizes = self.weights_loading_config.segment_sizes
             assert len(weights) == len(segment_sizes) and sum(segment_sizes) == self.out_features
-            self.weight.data.zero_()
-            if self.bias is not None:
-                self.bias.data.zero_()
+            with torch.no_grad():
+                self.weight.zero_()
+                if self.bias is not None:
+                    self.bias.zero_()
             start = 0
             for size, segment in zip(segment_sizes, weights, strict=True):
                 weight = load_weight(segment["weight"], device)

@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterable, Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -36,12 +39,14 @@ from bionemo_ir._torch.layers.transformers.local_latents_decoder import LEGACY_R
 from bionemo_ir._torch.layers.transformers.local_latents_encoder import RFProteinaLatentEncoder
 from bionemo_ir._torch.layers.transformers.local_latents_transformer import LocalLatentsTransformer, TrunkMasks
 from bionemo_ir._torch.layers.triangle_nodes import defer_kf_folds
+from bionemo_ir._torch.modules.rfproteina import condition_names as conditions
 from bionemo_ir._torch.modules.rfproteina.atom_utils import finite_atom_mask
 from bionemo_ir._torch.modules.rfproteina.contracts import (
     RFProteinaCleanStateEncoding,
     RFProteinaConversionReport,
     RFProteinaDecodedOutput,
     RFProteinaPredictFn,
+    RFProteinaPrediction,
     RFProteinaRepresentations,
     RFProteinaSimulationOutput,
     RFProteinaState,
@@ -51,9 +56,6 @@ from bionemo_ir._torch.modules.rfproteina.groups import extract_groups
 from bionemo_ir._torch.modules.rfproteina.representation_builder import (
     ATOM37_SIZE,
     ATOMIZED_TOKEN_TYPE,
-    CONDITION_COORDINATE,
-    CONDITION_COORDINATE_MASK,
-    CONDITION_INDEX_MASK,
     DNA_TOKEN_TYPE,
     RNA_TOKEN_TYPE,
     RFProteinaRepresentationBuilder,
@@ -177,7 +179,7 @@ _DECODE_BATCH_KEYS = frozenset(
         "supports_local_latent",
         "coord_cond_mask",
         "token_type",
-        "condition_sequence_1_residue",
+        conditions.SEQUENCE,
     }
 )
 
@@ -275,12 +277,12 @@ def _resolve_runtime_masks(
         padding_mask,
     )
     has_known_index = static_features.get("has_known_index")
-    if has_known_index is None and CONDITION_INDEX_MASK in static_features:
-        index_mask = static_features[CONDITION_INDEX_MASK]
+    if has_known_index is None and conditions.INDEX_MASK in static_features:
+        index_mask = static_features[conditions.INDEX_MASK]
         atom37_mask = static_features.get("atom37_mask")
         if index_mask.ndim == 3:
             if atom37_mask is None or atom37_mask.shape != index_mask.shape:
-                raise ValueError(f"atom37_mask must match {CONDITION_INDEX_MASK} shape {tuple(index_mask.shape)}")
+                raise ValueError(f"atom37_mask must match {conditions.INDEX_MASK} shape {tuple(index_mask.shape)}")
             has_known_index = (index_mask.to(torch.bool) | ~atom37_mask.to(torch.bool)).all(dim=-1)
         else:
             has_known_index = index_mask
@@ -300,20 +302,20 @@ def _resolve_runtime_masks(
     if coordinate_condition_mask is None:
         coordinate_condition_mask = static_features.get("coord_cond_mask")
     if coordinate_condition_mask is None:
-        atom_mask = static_features.get(CONDITION_COORDINATE_MASK)
+        atom_mask = static_features.get(conditions.COORDINATE_MASK)
         if atom_mask is not None:
             expected = (*padding_mask.shape, ATOM37_SIZE)
             if atom_mask.shape != expected:
                 raise ValueError(
-                    f"{CONDITION_COORDINATE_MASK} must have shape {expected}, got {tuple(atom_mask.shape)}"
+                    f"{conditions.COORDINATE_MASK} must have shape {expected}, got {tuple(atom_mask.shape)}"
                 )
             coordinate_condition_mask = atom_mask.to(torch.bool).any(dim=-1)
     if coordinate_condition_mask is None:
-        coordinates = static_features.get(CONDITION_COORDINATE)
+        coordinates = static_features.get(conditions.COORDINATE)
         if coordinates is not None:
             expected = (*padding_mask.shape, ATOM37_SIZE, 3)
             if coordinates.shape != expected:
-                raise ValueError(f"{CONDITION_COORDINATE} must have shape {expected}, got {tuple(coordinates.shape)}")
+                raise ValueError(f"{conditions.COORDINATE} must have shape {expected}, got {tuple(coordinates.shape)}")
             coordinate_condition_mask = finite_atom_mask(coordinates).any(dim=-1)
     if coordinate_condition_mask is not None:
         coordinate_condition_mask = _normalize_token_mask(
@@ -324,6 +326,17 @@ def _resolve_runtime_masks(
     return can_be_encoded, coordinate_condition_mask
 
 
+@dataclass
+class _PredictionBatch:
+    """Static inputs shared by evaluations of one batch, without retaining a bound model or RNG."""
+
+    features: Mapping[str, torch.Tensor]
+    padding_mask: torch.Tensor
+    emit_masks: dict[str, torch.Tensor]
+    parts: StaticTrackParts | None = None
+    masks: TrunkMasks | None = None
+
+
 class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     """RFProteína encoder, velocity network, numerical integrator and decoder."""
 
@@ -332,6 +345,14 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     # The trunk's repeated computation is one recycle step, not the whole
     # forward, so a shape captures once instead of once per recycle depth.
     GRAPH_REGIONS = {"velocity_model": "velocity_model.trunk_graph"}
+
+    #: Fixed tensor condition keys, including their explicit masks.
+    condition_names: frozenset[str] = conditions.CONDITION_NAMES
+
+    @property
+    def schema_condition_names(self) -> frozenset[str]:
+        """Condition keys and metadata for this checkpoint's representation schema."""
+        return conditions.condition_names_for_schema(self.config.representation.input_schema)
 
     @classmethod
     @defer_kf_folds()
@@ -567,8 +588,12 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             "fallback": sum(tracker.fallback_to_eager_by_key.values()),
         }
 
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> RFProteina:
+        self._predict_step_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
     def reset_graphs(self) -> None:
-        """Release every captured graph and restore the eager trunk.
+        """Release captured graphs and cached step inputs, then restore the eager trunk.
 
         Call this before the weights, shapes, or sampling policy change: a
         retained graph replays the buffers and kernels it captured, not the
@@ -578,6 +603,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         region.reset()
         region.enabled = False
         region.policy = None
+        self._predict_step_cache.clear()
 
     @staticmethod
     def _default_mixed_precision_config(
@@ -630,6 +656,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self.model_name = MODEL_NAME
         self._sampler: SamplerSpec | None = sampler
         self._schedule: tuple[Schedule, tuple[int, ...]] | None = None
+        self._predict_step_cache: OrderedDict[frozenset[tuple[str, int, int]], _PredictionBatch] = OrderedDict()
         self.path_length_cutoff: int | None = path_length_cutoff
         self.config = config or self.get_pretrained_config()
         resolved_checkpoint = resolve_rfproteina_checkpoint(
@@ -795,6 +822,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         Coordinates use model units (nanometres). ``coordinates`` may be
         omitted when ``static_features`` carries ``coords_nm``.
         """
+        conditions.validate_conditions(static_features)
         if "padding_mask" not in static_features:
             raise ValueError("static_features must carry 'padding_mask' for encoding")
         if coordinates is None:
@@ -843,8 +871,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             token_index=(
                 None
                 if (
-                    "within_index_group_res_idx" not in static_features
-                    or "condition_index-group_1_token" not in static_features
+                    "within_index_group_res_idx" not in static_features or conditions.INDEX_GROUP not in static_features
                 )
                 else static_features["within_index_group_res_idx"].to(device=coordinates.device)
             ),
@@ -942,47 +969,137 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
 
         ``emit_masks`` are the masks the sampler integrates with, which the readout receives as given.
         """
-        parts: StaticTrackParts | None = None
-        masks: TrunkMasks | None = None
+        return partial(self._predict, _PredictionBatch(static_features, padding_mask, emit_masks))
 
-        def predict(
-            state: RFProteinaState,
-            times: dict[str, torch.Tensor],
-            self_conditioning: RFProteinaState,
-            self_conditioning_active: bool,
-            recycle_depth: int,
-        ) -> dict[str, dict[str, torch.Tensor]]:
-            nonlocal parts, masks
-            # The first step builds what the static features and the mask alone fix, and the rest reuse it.
-            if masks is None:
-                masks = self.velocity_model.prepare_masks(padding_mask)
-            pair_out = None
-            if parts is None:
-                parts = self.representation_builder.prepare(static_features, padding_mask)
-            # The builder writes the pair straight into the trunk's captured inputs when its dtype allows.
-            if self.representation_builder.output_dtype == self.representation_builder.pair_adaln_dtype:
-                pair_out = self.velocity_model.initial_pair_buffers(*padding_mask.shape, padding_mask.device)
-            representations = self.representation_builder(
-                static_features=static_features,
-                state=state,
-                times=times,
-                self_conditioning=self_conditioning,
-                self_conditioning_active=self_conditioning_active,
-                padding_mask=padding_mask,
-                parts=parts,
-                recycle_depth=recycle_depth,
-                pair_out=pair_out,
-            )
-            return self(
-                representations,
-                padding_mask,
-                recycle_depth=recycle_depth,
-                pair_in_buffers=pair_out is not None,
-                masks=masks,
-                emit_masks=emit_masks,
+    def _predict(
+        self,
+        batch: _PredictionBatch,
+        state: RFProteinaState,
+        times: dict[str, torch.Tensor],
+        self_conditioning: RFProteinaState,
+        self_conditioning_active: bool,
+        recycle_depth: int,
+    ) -> RFProteinaPrediction:
+        """Evaluate a single step, preparing static tracks on first use."""
+        padding_mask = batch.padding_mask
+        if batch.masks is None:
+            batch.masks = self.velocity_model.prepare_masks(padding_mask)
+        if batch.parts is None:
+            batch.parts = self.representation_builder.prepare(batch.features, padding_mask)
+        # The builder writes directly to the trunk's captured inputs when the dtypes match.
+        pair_out = None
+        if self.representation_builder.output_dtype == self.representation_builder.pair_adaln_dtype:
+            pair_out = self.velocity_model.initial_pair_buffers(*padding_mask.shape, padding_mask.device)
+        representations = self.representation_builder(
+            static_features=batch.features,
+            state=state,
+            times=times,
+            self_conditioning=self_conditioning,
+            self_conditioning_active=self_conditioning_active,
+            padding_mask=padding_mask,
+            parts=batch.parts,
+            recycle_depth=recycle_depth,
+            pair_out=pair_out,
+        )
+        return self(
+            representations,
+            padding_mask,
+            recycle_depth=recycle_depth,
+            pair_in_buffers=pair_out is not None,
+            masks=batch.masks,
+            emit_masks=batch.emit_masks,
+        )
+
+    def _step_batch(self, batch: Mapping[str, torch.Tensor]) -> _PredictionBatch:
+        """Keep two versioned batches warm. Inference tensors have no version counter."""
+        cache = self._predict_step_cache
+        key = None
+        if not any(value.is_inference() for value in batch.values()):
+            key = frozenset((name, id(value), value._version) for name, value in batch.items())
+            if key in cache:
+                cache.move_to_end(key)
+                return cache[key]
+
+        padding_mask = batch["padding_mask"].bool()
+        rollout_mask = _resolve_rollout_mask(batch, padding_mask)
+        can_be_encoded, _ = _resolve_runtime_masks(batch, padding_mask, None, None, self.decoder.num_residue_types)
+        # Snapshot the mapping, not the tensors. This pins their identities even if the caller reuses its dict.
+        prepared = _PredictionBatch(dict(batch), padding_mask, {"bb_ca": rollout_mask, "local_latents": can_be_encoded})
+        if key is not None:
+            cache[key] = prepared
+            if len(cache) > 2:
+                cache.popitem(last=False)
+        return prepared
+
+    @torch.no_grad()
+    def predict_step(
+        self,
+        batch: Mapping[str, torch.Tensor],
+        x: RFProteinaState,
+        t: Mapping[str, torch.Tensor],
+        *,
+        self_conditioning: RFProteinaState | None = None,
+        recycle_depth: int = 1,
+        context: SamplingContext | None = None,
+        seed: int | None = None,
+    ) -> RFProteinaPrediction:
+        """Evaluate the denoiser without integrating or mutating the caller's state.
+
+        Reuse the same tensors across calls to cache static tracks for up to two batches.
+        Replacement or a versioned in-place edit causes a miss. Inference tensors bypass the
+        cache. Device or dtype transfers and :meth:`reset_graphs` release the cached tensors.
+
+        Args:
+            batch: Tensor-only features on the model device, including ``padding_mask`` ``[B, N]``.
+                Use :meth:`prepare_batch` once for a workflow batch with metadata.
+            x: Noisy ``bb_ca`` ``[B, N, 3]`` in nm and ``local_latents`` ``[B, N, latent_dim]``.
+            t: Scalar or ``[B]`` flow time for each modality.
+            self_conditioning: Previous clean state in the same layout as ``x``, when available.
+            recycle_depth: Trunk depth for this evaluation, as in :meth:`partial_simulation`.
+            context: Caller-owned random stream. Takes precedence over ``seed``.
+            seed: Seed for an isolated stream when ``context`` is absent.
+
+        Returns:
+            Per-modality velocities under ``"v"`` and optional readout logits.
+        """
+        if recycle_depth < 0:
+            raise ValueError(f"recycle_depth must be non-negative, got {recycle_depth}")
+        for name, value in batch.items():
+            if not torch.is_tensor(value):
+                raise TypeError(f"batch[{name!r}] must be a torch.Tensor, got {type(value).__name__}")
+        conditions.validate_conditions(batch)
+        padding_mask = batch["padding_mask"]
+        batch_size = padding_mask.shape[0]
+        device = padding_mask.device
+        state = self._step_state(x, "x", device)
+        times: dict[str, torch.Tensor] = {}
+        for mode in PRODUCT_SPACE_MODALITIES:
+            if mode not in t:
+                raise ValueError(f"t must provide modality {mode!r}")
+            time = t[mode].to(device=device, dtype=self.state_dtype)
+            if time.ndim == 0:
+                time = time.expand(batch_size)
+            elif time.shape != (batch_size,):
+                raise ValueError(f"t[{mode!r}] must have shape ({batch_size},), got {tuple(time.shape)}")
+            times[mode] = time
+        clean: RFProteinaState = {}
+        if self_conditioning is not None:
+            clean = self._step_state(self_conditioning, "self_conditioning", device)
+        elif self.config.representation.input_schema == "legacy_self_conditioned":
+            clean = {mode: torch.zeros_like(value) for mode, value in state.items()}
+        with (
+            torch.autocast(device_type=device.type, enabled=False),
+            SamplingContext.resolve(device, context=context, seed=seed),
+        ):
+            return self._predict(
+                self._step_batch(batch), state, times, clean, self_conditioning is not None, recycle_depth
             )
 
-        return predict
+    def _step_state(self, state: Mapping[str, torch.Tensor], name: str, device: torch.device) -> RFProteinaState:
+        for mode in PRODUCT_SPACE_MODALITIES:
+            if mode not in state:
+                raise ValueError(f"{name} must provide modality {mode!r}")
+        return {mode: state[mode].to(device=device, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
 
     @torch.no_grad()
     def partial_simulation(
@@ -1030,6 +1147,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         Returns:
             State and clean prediction at the interval end, logits, and snapshots.
         """
+        conditions.validate_conditions(batch)
         padding_mask = batch["padding_mask"].to(torch.bool)
         rollout_mask = _resolve_rollout_mask(batch, padding_mask)
         can_be_encoded, coordinate_condition_mask = _resolve_runtime_masks(
@@ -1377,6 +1495,21 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             raise ValueError("inverse_folding requires finite backbone coordinates on every generated token")
         return torch.where(rollout_mask.unsqueeze(-1), backbone, torch.zeros_like(backbone))
 
+    @torch.no_grad()
+    def prepare_batch(self, batch: Mapping[str, Any], *, batch_size: int | None = None) -> dict[str, torch.Tensor]:
+        """Prepare a workflow batch for the tensor-only numerical APIs.
+
+        Args:
+            batch: Flat features or a workflow mapping with a ``features`` entry. Conditions
+                must already be tensors. Other non-tensor metadata stays with the caller.
+            batch_size: Optional number of rows to expand a single input to.
+
+        Returns:
+            Features and derived masks on the model device. Reuse this mapping across
+            :meth:`predict_step` calls. Prepare it again if the source features change.
+        """
+        return self._prepare_batch(batch, batch_size=batch_size)
+
     def _prepare_batch(
         self,
         batch: Mapping[str, Any],
@@ -1385,6 +1518,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         keys: Iterable[str] | None = None,
     ) -> dict[str, torch.Tensor]:
         raw = batch["features"] if "features" in batch else batch
+        conditions.validate_conditions(raw)
         dev = self.device
         selected = raw.items() if keys is None else ((key, raw[key]) for key in keys if key in raw)
         features: dict[str, torch.Tensor] = {}
@@ -1430,7 +1564,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
         """Encode an input feature batch into a clean product-space state."""
-        features = self._prepare_batch(batch)
+        features = self.prepare_batch(batch)
         dev = self.device
         dev_gen = _device_generator(generator, dev)
         with torch.autocast(device_type=dev.type, enabled=False):
@@ -1444,7 +1578,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         rows: int | None = None,
     ) -> dict[str, torch.Tensor]:
         """Sample an initial noisy product-space state, optionally across ``rows`` batched members."""
-        features = self._prepare_batch(batch, batch_size=rows)
+        features = self.prepare_batch(batch, batch_size=rows)
         bb_mask, emit, coord_cond = _compute_masks(features)
         fm = self.simulator.flow_matcher
         groups = extract_groups(features) if fm.group_keys else None
@@ -1483,7 +1617,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         """Corrupt ``clean`` state to the time ``schedule`` holds at ``step``."""
         sched, _ = schedule if schedule is not None else self.schedule()
         batch_size = int(clean["bb_ca"].shape[0])
-        features = self._prepare_batch(batch, batch_size=batch_size)
+        features = self.prepare_batch(batch, batch_size=batch_size)
         bb_mask, emit, coord_cond = _compute_masks(features)
         fm = self.simulator.flow_matcher
         groups = extract_groups(features) if fm.group_keys else None
@@ -1515,20 +1649,14 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         """Advance ``state`` over ``segment`` using :meth:`partial_simulation`."""
         sched, depths = schedule if schedule is not None else self.schedule()
         batch_size = int(state["bb_ca"].shape[0])
-        features = self._prepare_batch(batch, batch_size=batch_size)
+        features = self.prepare_batch(batch, batch_size=batch_size)
         start, end = segment
         dev = self.device
-        state_dev = {mode: state[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
-        clean_dev = (
-            None
-            if clean_prediction is None
-            else {
-                mode: clean_prediction[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES
-            }
-        )
+        state_dev = self._step_state(state, "state", dev)
+        carry = clean_prediction is not None and self.config.simulation.self_condition
+        clean_dev = self._step_state(clean_prediction, "clean_prediction", dev) if carry else None
         dev_gen = _device_generator(generator, dev)
         ctx = None if dev_gen is None else SamplingContext(generator=dev_gen, seed=dev_gen.initial_seed())
-        carry = clean_dev is not None and self.config.simulation.self_condition
         target_backbone = None
         if self.sampler.inverse_folding:
             target_backbone = self._target_backbone(features, features["flow_backbone_mask"], self.state_dtype)
@@ -1538,7 +1666,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 state_dev,
                 start_step=start,
                 end_step=end,
-                initial_clean=clean_dev if carry else None,
+                initial_clean=clean_dev,
                 carry_self_condition=carry,
                 ts={mode: sched.times[mode].to(dev) for mode in MODALITIES},
                 gt={mode: sched.noise_rate[mode].to(dev) for mode in MODALITIES},
@@ -1564,7 +1692,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         emit = features["can_be_encoded"]
         dev = self.device
         state_dev = {mode: state[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
-        cond_seq = features.get("condition_sequence_1_residue")
+        cond_seq = features.get(conditions.SEQUENCE)
         cond_mask = None if cond_seq is None else (cond_seq != _MASK_CLASS_INDEX)
         with torch.autocast(device_type=dev.type, enabled=False):
             decoded = self.decode(

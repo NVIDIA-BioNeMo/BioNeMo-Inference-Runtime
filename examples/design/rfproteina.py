@@ -20,8 +20,7 @@ from pathlib import Path
 
 import torch
 
-from bionemo_ir._torch.modules.rfproteina.representation_builder import SEQUENCE_PROBABILITY_TOKENS
-from bionemo_ir.models.rfproteina import RFProteina, RFProteinaSimulationConfig
+from bionemo_ir.models.rfproteina import SEQUENCE_PROBABILITY_KEYS, RFProteina, RFProteinaSimulationConfig
 from bionemo_ir.models.rfproteina.config import RFProteinaModalitySimulationConfig, RFProteinaVFStepConfig
 from bionemo_ir.models.rfproteina.convert import load_rfproteina_checkpoint_state
 
@@ -78,8 +77,8 @@ def _features(
         "token_bond_path_length": separation.view(1, length, length),
     }
     unspecified = torch.full((1, length), torch.nan, device=device)
-    for token in SEQUENCE_PROBABILITY_TOKENS:
-        features[f"condition_sequence-probability-{token}_1_residue"] = unspecified.clone()
+    for key in SEQUENCE_PROBABILITY_KEYS:
+        features[key] = unspecified.clone()
     return features
 
 

@@ -15,7 +15,7 @@
 """The numerical API a host application binds to stays as it is, whatever the design task gains.
 
 An external application reaches the design model through a small surface: it converts its own weights, configures
-graphs, and calls ``encode``, ``partial_simulation`` and ``decode`` per request, reading named fields off the results.
+graphs, and calls the model's numerical methods per request, reading named fields off the results.
 It passes most arguments by keyword, so a renamed parameter breaks it as surely as a renamed method.
 
 This test pins that surface: the methods, every parameter name a caller passes, the result fields it reads, and the
@@ -37,6 +37,7 @@ from bionemo_ir.models.rfproteina import (
     RFProteina,
     RFProteinaCleanStateEncoding,
     RFProteinaDecodedOutput,
+    RFProteinaPrediction,
     RFProteinaSimulationConfig,
     RFProteinaSimulationOutput,
     RFProteinaState,
@@ -50,6 +51,8 @@ REQUIRED_METHODS = (
     "configure_graphs",
     "graph_status",
     "reset_graphs",
+    "prepare_batch",
+    "predict_step",
     "partial_simulation",
     "encode",
     "decode",
@@ -68,6 +71,8 @@ REQUIRED_PARAMETERS = {
     ),
     "configure_graphs": ("capacity", "verify_capture", "max_tokens"),
     "encode": ("static_features",),
+    "prepare_batch": ("batch", "batch_size"),
+    "predict_step": ("batch", "x", "t", "self_conditioning", "recycle_depth", "context", "seed"),
     "partial_simulation": (
         "batch",
         "x",
@@ -136,6 +141,8 @@ def test_the_model_keeps_the_parameter_names_a_host_passes(name: str) -> None:
     # A host passes these positionally, so their order is part of the contract.
     expected_order = {
         "encode": ["static_features"],
+        "prepare_batch": ["batch"],
+        "predict_step": ["batch", "x", "t"],
         "partial_simulation": ["batch", "x"],
         "decode": ["state", "padding_mask"],
         "from_reference_state_dicts": ["flow_state", "autoencoder_state"],
@@ -144,11 +151,13 @@ def test_the_model_keeps_the_parameter_names_a_host_passes(name: str) -> None:
         assert positional[: len(expected_order)] == expected_order
 
 
-@pytest.mark.parametrize("name", ("encode", "partial_simulation", "decode"))
+@pytest.mark.parametrize("name", ("encode", "prepare_batch", "predict_step", "partial_simulation", "decode"))
 def test_a_host_can_omit_every_optional_argument_of_a_per_request_call(name: str) -> None:
     """Only the arguments a host always passes are required; the rest keep defaults."""
     required = {
         "encode": {"static_features"},
+        "prepare_batch": {"batch"},
+        "predict_step": {"batch", "x", "t"},
         "partial_simulation": {"batch", "x", "ts", "gt", "recycle_depths", "carry_self_condition"},
         "decode": {"state", "padding_mask"},
     }[name]
@@ -179,6 +188,7 @@ def test_the_decoded_output_and_trajectory_frames_keep_their_keys() -> None:
     )
     # The state a host hands in and gets back is a mapping of modality name to tensor.
     assert typing.get_origin(RFProteinaState) in (dict, None) or hasattr(RFProteinaState, "__annotations__")
+    assert typing.get_type_hints(RFProteina.predict_step)["return"] == RFProteinaPrediction
 
 
 def test_graph_status_reports_the_keys_a_host_reads() -> None:

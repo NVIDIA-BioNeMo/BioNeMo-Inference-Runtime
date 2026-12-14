@@ -21,12 +21,14 @@
 BioIR runs RFProteína's encoder, velocity network, numerical integration and
 decoder. The host application owns generation workflows, search, scoring,
 sequence constraints, atom selection, motif assignment and structure output,
-and runs the same application code on every backend. Both execution boundaries
-are public:
+and runs the same application code on every backend. Choose the public API
+based on which part of the computation the application owns:
 
 - `RFProteina.partial_simulation(...)` advances an existing state with the
   optimized feature builder and integrator. A host's BioIR backend uses this
   API for generation, partial diffusion and search.
+- `RFProteina.predict_step(...)` evaluates the same network once and returns
+  velocities and optional logits. The caller owns integration.
 - `RFProteinaTrunk.forward_features(...)` runs the numerical trunk on
   caller-built representations. Use it to change feature preparation,
   integration, autoencoders or readouts independently of BioIR.
@@ -90,9 +92,41 @@ application takes the clean state from
 schedule, then calls this numerical operation. The full interval is the
 default; `start_step` and `end_step` allow resuming.
 
-BioIR has no `sample()` or `sample_partial()` workflow, schedule builder,
-recycle strategy, or automatic sample-and-decode call. `model(...)` evaluates
-the velocity network from prepared representations.
+### Single evaluation
+
+Use `predict_step` when the application needs the raw network output before
+it updates the state. A BioIR workflow normally calls `advance` to integrate
+a segment through `partial_simulation`. Both paths share the feature builder
+and trunk, but `predict_step` does not advance the workflow or its schedule.
+
+```python
+from bionemo_ir.models.rfproteina import RFProteinaPrediction, SamplingContext
+
+features = model.prepare_batch(batch)
+rng = SamplingContext.create(model.device, seed=42)
+prediction: RFProteinaPrediction = model.predict_step(
+    features, state, times, self_conditioning=previous_clean, recycle_depth=depth, context=rng
+)
+```
+
+`prepare_batch` accepts a flat mapping or a workflow batch with `features`.
+It validates canonical condition names, drops non-tensor metadata and moves
+tensors to the model device. Skip this call if the frontend already provides
+the model's tensor-only batch and masks. See the
+[tensor condition interface](../ref/rfproteina.md#tensor-condition-interface).
+
+`times` maps each state key to a scalar tensor or a tensor of shape `[B]`.
+`previous_clean` is `None` on the first call. Read each velocity from
+`prediction[modality]["v"]`. The optional `sequence` and `insertion` entries
+contain `logits`. The model runs without autograd; a caller cannot backpropagate
+through `predict_step`. Reuse `rng` to continue its stream, or pass `seed`
+to start an isolated stream for one call.
+
+Prepare each batch once and reuse its tensors. BioIR caches static tracks
+for the two most recently used batches. Replacing a tensor or changing its
+PyTorch version causes a cache miss. Tensors created in inference mode have
+no version counter and bypass this cache. Call `model.reset_graphs()` before
+changing weights to release both the tracks and captured graphs.
 
 ## Sampler settings
 

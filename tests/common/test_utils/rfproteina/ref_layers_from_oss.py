@@ -47,6 +47,7 @@ __all__ = [
     "load_rfproteina_checkpoint_for_oss",
     "load_upstream_encoder_transformer",
     "load_upstream_noise_alignment",
+    "load_upstream_rdn_flow_matcher",
 ]
 
 _VENDORED_SRC = path_for_package_in_repo(tests).parent / "3rdparty" / "RFD4-Proteina" / "src"
@@ -301,6 +302,11 @@ def _import_upstream_module(module_name: str) -> types.ModuleType:
 def load_upstream_noise_alignment() -> types.ModuleType:
     """Return upstream ``rfproteina.nn.noise_alignment`` without third-party training deps."""
     return _import_upstream_module("rfproteina.nn.noise_alignment")
+
+
+def load_upstream_rdn_flow_matcher() -> types.ModuleType:
+    """Load the upstream tensor operations that consume denoiser outputs."""
+    return _import_upstream_module("rfproteina.flow_matching.rdn_flow_matcher")
 
 
 def load_upstream_encoder_transformer() -> type[torch.nn.Module]:

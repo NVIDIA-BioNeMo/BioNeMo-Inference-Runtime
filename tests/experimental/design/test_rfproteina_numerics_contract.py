@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU contract tests for RFProteína workflow integration, flow-matcher corruption, and registry isolation."""
+"""RFProteína workflow integration, upstream tensor parity, and registry isolation."""
 
 from __future__ import annotations
 
@@ -24,21 +24,38 @@ import pytest
 import torch
 
 from bionemo_ir._torch.modules.rfproteina.flow_matcher import RFProteinaProductSpaceFlowMatcher
+from bionemo_ir._torch.modules.rfproteina.representation_builder import RFProteinaRepresentationBuilder
+from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure, realize_segments
 from bionemo_ir.experimental.workflows.adapter import factory_hook
 from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
 from bionemo_ir.experimental.workflows.tasks.design.engine import GenerativeModel
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix
+from bionemo_ir.models.rfproteina import (
+    CONDITION_NAMES,
+    SEQUENCE_PROBABILITY_KEYS,
+    RFProteina,
+    condition_names_for_schema,
+)
 from bionemo_ir.models.rfproteina import modeling as rfproteina_modeling
 from bionemo_ir.models.rfproteina.components import (
     SamplerSpec,
+    Schedule,
     build_schedule,
     simulation_config_from_sampler,
     start_times,
 )
+from bionemo_ir.models.rfproteina.components.features import featurize
+from bionemo_ir.models.rfproteina.config import (
+    RFProteinaConfig,
+    RFProteinaDecoderConfig,
+    RFProteinaRepresentationConfig,
+    RFProteinaTrunkConfig,
+)
 from bionemo_ir.models.rfproteina.factory import RFProteinaFactory
-from bionemo_ir.models.rfproteina.modeling import RFProteina
 from bionemo_ir.registry import GenerativeRegistry
-from tests.experimental.design.fixtures import call, load_batch, load_trace
+from tests._torch import init_module_weights
+from tests.common.test_utils.rfproteina.ref_layers_from_oss import load_upstream_rdn_flow_matcher
+from tests.experimental.design.fixtures import DATA, call, load_batch, load_trace
 
 
 def test_rfproteina_modeling_implements_generative_model_without_importing_experimental() -> None:
@@ -54,6 +71,8 @@ def test_rfproteina_modeling_implements_generative_model_without_importing_exper
         "corrupt",
         "advance",
         "decode_batch",
+        "prepare_batch",
+        "predict_step",
     ):
         assert callable(getattr(RFProteina, method, None)), method
     assert isinstance(RFProteina.__new__(RFProteina), GenerativeModel)
@@ -68,6 +87,11 @@ def test_generative_registry_registers_rfproteina_without_loading_modeling() -> 
             "import sys, bionemo_ir; "
             "from bionemo_ir.registry import GenerativeRegistry; "
             "assert 'rfproteina' in GenerativeRegistry.get_models(); "
+            "from bionemo_ir.models import rfproteina as rf; "
+            "assert rf.CONDITION_NAMES is rf.condition_names.CONDITION_NAMES; "
+            "assert rf.condition_names_for_schema('latest') is rf.SCHEMA_CONDITION_NAMES['latest']; "
+            "assert len(rf.SEQUENCE_PROBABILITY_KEYS) == len(rf.SEQUENCE_PROBABILITY_TOKENS); "
+            "rf.validate_conditions({}); "
             "assert not any(m.endswith('.modeling') for m in sys.modules)",
         ],
         capture_output=True,
@@ -146,3 +170,147 @@ def test_flow_matcher_corrupt_matches_linear_interpolation_with_recorded_noise()
             groups,
         )
         torch.testing.assert_close(rebuilt, expected_xt[mode], atol=1e-6, rtol=1e-6)
+
+
+def test_model_advertises_its_tensor_contract() -> None:
+    assert RFProteina.condition_names == CONDITION_NAMES
+    for schema in ("legacy_self_conditioned", "latest", "sequence_probability"):
+        model = RFProteina.__new__(RFProteina)
+        model.config = RFProteinaConfig(representation=RFProteinaRepresentationConfig(input_schema=schema))
+        assert model.schema_condition_names == condition_names_for_schema(schema)
+
+
+@pytest.mark.parametrize("entrypoint", ["encode", "partial_simulation", "prepare", "encode_state", "predict_step"])
+@pytest.mark.parametrize("name", ["condition_unknown_1_atom", "mask_unknown_1_atom", "na_ss_unknown"])
+def test_conditions_fail_before_numerical_work(entrypoint: str, name: str) -> None:
+    # No weights or GPU allocation: invalid inputs must fail before using them.
+    features = {name: torch.zeros(1)}
+    model = RFProteina.__new__(RFProteina)
+    with pytest.raises(ValueError, match=name):
+        if entrypoint == "prepare":
+            builder = RFProteinaRepresentationBuilder.__new__(RFProteinaRepresentationBuilder)
+            builder.prepare(features)
+        elif entrypoint == "encode":
+            model.encode(features)
+        elif entrypoint == "encode_state":
+            model.encode_state({"features": features})
+        elif entrypoint == "predict_step":
+            model.predict_step(features, {}, {})
+        else:
+            model.partial_simulation(features, {}, ts={}, gt={}, recycle_depths=[])
+
+
+def test_prepare_batch_rejects_non_tensor_conditions_before_filtering() -> None:
+    model = RFProteina.__new__(RFProteina)
+    with pytest.raises(TypeError, match="must be a tensor"):
+        model.prepare_batch({"condition_sequence_1_residue": [1, 2], "metadata": "kept"})
+
+
+@pytest.mark.parametrize("schema", ["legacy_self_conditioned", "latest", "sequence_probability"])
+def test_canonical_conditions_reach_numerical_features(schema: str) -> None:
+    builder = RFProteinaRepresentationBuilder(
+        RFProteinaRepresentationConfig(input_schema=schema, latent_dim=4),
+        RFProteinaTrunkConfig(token_dim=32, pair_dim=16, condition_dim=8, latent_dim=4, num_heads=4),
+    )
+    padding = torch.ones(1, 2, dtype=torch.bool)
+    atoms = torch.ones(1, 2, 37, dtype=torch.bool)
+    atoms[0, 0, 0] = False
+    features = {
+        "token_type": torch.zeros(1, 2, dtype=torch.long),
+        "atom37_mask": atoms,
+        **dict.fromkeys(SEQUENCE_PROBABILITY_KEYS, torch.full((1, 2), torch.nan)),
+    }
+    baseline, _, _ = builder._single_static(features, padding)
+    selection = torch.zeros_like(atoms)
+    selection[0, 0, :2] = True
+    features.update(
+        condition_hotspot_1_atom=selection,
+        condition_pistack_1_atom=selection,
+        condition_ChainCentroid_1_chain=torch.tensor([[[10.0, 20.0, 30.0], [torch.nan] * 3]]),
+    )
+
+    conditioned, _, centroid = builder._single_static(features, padding)
+
+    # Each supported flag contributes one selected, occupied atom.
+    difference = conditioned - baseline
+    expected_flags = 1 if schema == "legacy_self_conditioned" else 2
+    assert torch.count_nonzero(difference).item() == expected_flags
+    assert difference.sum().item() == expected_flags
+    torch.testing.assert_close(centroid, torch.tensor([[[1.0, 2.0, 3.0], [0.0, 0.0, 0.0]]]))
+
+
+def test_predict_step_validates_inputs() -> None:
+    """predict_step rejects invalid recycle_depth, missing modalities, and malformed time shapes."""
+    model = RFProteina.__new__(RFProteina)
+    model.state_dtype = torch.float32
+    batch = {"padding_mask": torch.ones(2, 4, dtype=torch.bool)}
+    x = {"bb_ca": torch.zeros(2, 4, 3), "local_latents": torch.zeros(2, 4, 4)}
+    t = {"bb_ca": torch.zeros(2), "local_latents": torch.zeros(2)}
+    with pytest.raises(ValueError, match="recycle_depth"):
+        model.predict_step(batch, x, t, recycle_depth=-1)
+    with pytest.raises(ValueError, match="modality"):
+        model.predict_step(batch, {"bb_ca": x["bb_ca"]}, t)
+    with pytest.raises(ValueError, match="t must provide modality"):
+        model.predict_step(batch, x, {})
+    with pytest.raises(ValueError, match="self_conditioning must provide modality"):
+        model.predict_step(batch, x, t, self_conditioning={})
+    with pytest.raises(ValueError, match="shape"):
+        model.predict_step(batch, x, {"bb_ca": torch.zeros(3), "local_latents": t["local_latents"]})
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        model.predict_step({**batch, "meta": "non-tensor"}, x, t)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="RFProteina pair features require CUDA")
+@pytest.mark.parametrize(("run", "source"), [("unconditional", "unconditional_spec"), ("partial", "partial_input")])
+def test_upstream_step_readout_matches_workflow_advance(run: str, source: str) -> None:
+    """Compare the OSS consumer of a raw prediction with one workflow interval on the same recorded inputs.
+
+    The upstream traces record inputs, not intermediate velocities. Use the same small, fixed network
+    on both sides to isolate differences in feature preparation, mask handling, time and readout.
+    """
+    upstream = load_upstream_rdn_flow_matcher()
+    args = call(load_trace(run), "partial_simulation")["args"]
+    width = args["x"]["local_latents"].shape[-1]
+    dims = {"token_dim": 32, "pair_dim": 16, "condition_dim": 8, "latent_dim": width}
+    layers = {**dims, "num_layers": 2, "num_heads": 4, "pairwise_attention_backend": "SDPA"}
+    torch.manual_seed(0)
+    model = (
+        RFProteina(
+            RFProteinaConfig(
+                dtype="bfloat16",
+                trunk=RFProteinaTrunkConfig(
+                    **layers, trimul_hidden_dim=8, recycle_enabled=True, use_sequence_readout=True
+                ),
+                representation=RFProteinaRepresentationConfig(
+                    **dims, input_schema="sequence_probability", recycle_conditioning="recycle_remaining"
+                ),
+                decoder=RFProteinaDecoderConfig(**layers),
+            )
+        )
+        .cuda()
+        .eval()
+    )
+    init_module_weights(model)
+    # The host supplies its own collated batch, state and scalar times.
+    batch = model.prepare_batch(load_batch(run))
+    state = {key: tensor.cuda() for key, tensor in args["x"].items()}
+    times = {key: grid[0].cuda() for key, grid in args["ts"].items()}
+    depths = tuple(args["recycle_depths"])
+    prediction = model.predict_step(batch, state, times, recycle_depth=depths[0], seed=11)
+
+    # The workflow starts at the original input, with no tensors copied from the upstream batch.
+    structure = realize_segments(read_annotated_structure(DATA / f"{source}.cif.zst"))
+    _, clean, extras = model.advance(
+        {"features": featurize(structure)},
+        state,
+        (0, 1),
+        (Schedule(times=args["ts"], noise_rate=args["gt"]), depths),
+        generator=torch.Generator(device="cuda").manual_seed(11),
+    )
+    assert clean is not None
+    for mode, value in state.items():
+        matcher = upstream.RDNFlowMatcher(dim=value.shape[-1])
+        mask = batch["flow_backbone_mask" if mode == "bb_ca" else "can_be_encoded"]
+        expected = matcher.nn_out_add_clean_sample_prediction(value, times[mode], mask, prediction[mode])
+        torch.testing.assert_close(clean[mode], expected["x_1"], rtol=0, atol=1e-5)
+    torch.testing.assert_close(extras["sequence_logits"], prediction["sequence"]["logits"].cpu(), rtol=0, atol=0)

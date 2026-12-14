@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import dataclasses
+from collections import OrderedDict
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -70,7 +73,6 @@ from tests._torch import init_module_weights
 
 def _run_model(model, mask, representation_builder=None, *, static_features=None, seed=0, num_steps=4):
     from contextlib import nullcontext
-    from unittest.mock import patch
 
     features = {"padding_mask": mask} if static_features is None else static_features
     generated = mask & features.get("flow_backbone_mask", mask)
@@ -1800,3 +1802,157 @@ def test_simulation_rejects_unknown_nested_settings(modality: str, field: str | 
     target["typo"] = 1
     with pytest.raises(ValueError, match="typo"):
         RFProteinaSimulationConfig.model_validate(config)
+
+
+def test_step_batch_lru_owns_its_mapping_and_bypasses_inference_tensors() -> None:
+    # Exercise the cache on CPU without constructing the CUDA-only trunk.
+    model = RFProteina.__new__(RFProteina)
+    torch.nn.Module.__init__(model)
+    model.decoder = SimpleNamespace(num_residue_types=33)
+    model._predict_step_cache = OrderedDict()
+    batch = {"padding_mask": torch.ones(1, 3, dtype=torch.bool), "value": torch.zeros(1)}
+    original = batch.copy()
+    first = model._step_batch(batch)
+    batch["value"] = batch["value"].clone()
+    second = model._step_batch(batch)
+    assert first is not second
+    assert first.features["value"] is original["value"]
+    assert model._step_batch(dict(reversed(list(original.items())))) is first
+
+    with torch.inference_mode():
+        unversioned = {**batch, "value": torch.ones(1)}
+        assert model._step_batch(unversioned) is not model._step_batch(unversioned)
+    assert model._step_batch(batch) is second
+    assert model._step_batch(original) is first
+
+    # The third entry evicts the least recently used batch, even when the tensors compare equal.
+    model._step_batch({**batch, "value": batch["value"].clone()})
+    assert model._step_batch(original) is first
+    rebuilt = model._step_batch(batch)
+    assert rebuilt is not second
+    batch["value"].add_(1)
+    assert model._step_batch(batch) is not rebuilt
+    model.to(dtype=torch.float64)
+    assert not model._predict_step_cache
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_predict_step_matches_partial_simulation_cuda_graphs_and_dynamic_conditions() -> None:
+    """predict_step matches partial_simulation, replays CUDA graphs, caches static tracks, and tracks edits."""
+    torch.manual_seed(0)
+    trunk = _small_trunk_config().model_copy(
+        update={"dtype": "bfloat16", "recycle_enabled": True, "use_sequence_readout": True}
+    )
+    rep = RFProteinaRepresentationConfig(
+        input_schema="legacy_self_conditioned",
+        token_dim=32,
+        pair_dim=16,
+        condition_dim=8,
+        latent_dim=4,
+        dtype="bfloat16",
+    )
+    model = (
+        RFProteina(
+            RFProteinaConfig(
+                dtype="bfloat16",
+                trunk=trunk,
+                decoder=_small_decoder_config(dtype="bfloat16"),
+                representation=rep,
+                simulation=_deterministic_simulation_config(),
+            )
+        )
+        .cuda()
+        .eval()
+    )
+    init_module_weights(model)
+    device = torch.device("cuda")
+    mask = torch.tensor([[True, True, True, True, True, True, True, False]], device=device)
+    raw = {**_native_static_features(mask), "example_id": "test"}
+    batch = model.prepare_batch({"features": raw})
+    assert "example_id" not in batch and "example_id" in raw
+    batch["condition_coordinate_1_atom"] = torch.full((1, 8, 37, 3), float("nan"), device=device)
+    batch["condition_coordinate_1_atom"][:, 0, 1, :] = torch.tensor([[1.0, 2.0, 3.0]], device=device)
+    batch["condition_ChainCentroid_1_chain"] = torch.zeros(1, 8, 3, device=device)
+    batch["condition_ChainCentroid_1_chain"][:, :4, :] = torch.tensor([[[12.0, 0.0, 0.0]]], device=device)
+    x = {
+        "bb_ca": torch.randn(1, 8, 3, device=device) * mask[..., None],
+        "local_latents": torch.randn(1, 8, 4, device=device) * mask[..., None],
+    }
+    t = {"bb_ca": torch.tensor([0.25], device=device), "local_latents": torch.tensor([0.25], device=device)}
+    ts = {m: torch.tensor([0.25, 0.55], device=device) for m in ("bb_ca", "local_latents")}
+    gt = {m: torch.zeros(1, device=device) for m in ("bb_ca", "local_latents")}
+
+    x_before = {k: v.clone() for k, v in x.items()}
+    step_out = model.predict_step(batch, x, t, recycle_depth=2)
+    sim_out = model.partial_simulation(batch, x, start_step=0, end_step=1, ts=ts, gt=gt, recycle_depths=[2])
+    for m in ("bb_ca", "local_latents"):
+        expected_clean = velocity_to_clean(x[m], step_out[m]["v"], t[m], mask)
+        torch.testing.assert_close(sim_out.clean_prediction[m], expected_clean, rtol=0, atol=1e-5)
+        torch.testing.assert_close(x[m], x_before[m], rtol=0, atol=0)
+
+    # Scalar 0-D time broadcasts cleanly and unchanged tensors reuse cached tracks regardless of key order.
+    builder = model.representation_builder
+    with patch.object(builder, "prepare", wraps=builder.prepare) as prepare:
+        scalar_out = model.predict_step(
+            dict(reversed(list(batch.items()))), x, {mode: time[0] for mode, time in t.items()}, recycle_depth=2
+        )
+        torch.testing.assert_close(scalar_out["bb_ca"]["v"], step_out["bb_ca"]["v"], rtol=0, atol=0)
+        prepare.assert_not_called()
+        uncond = {k: v for k, v in batch.items() if k != "condition_ChainCentroid_1_chain"}
+        for features in (uncond, batch, uncond):
+            model.predict_step(features, x, t, recycle_depth=2)
+        prepare.assert_called_once()
+
+    # Self-conditioning alters predictions; CUDA graphs capture and replay deterministically.
+    sc = {m: torch.ones_like(v) for m, v in x.items()}
+    assert not torch.allclose(
+        model.predict_step(batch, x, t, self_conditioning=sc, recycle_depth=2)["bb_ca"]["v"], step_out["bb_ca"]["v"]
+    )
+    model.configure_graphs(capacity=2, verify_capture=False)
+    g1 = model.predict_step(batch, x, t, recycle_depth=2)
+    tracker = model._graph_tracker()
+    assert tracker is not None
+    with patch.object(tracker, "_replay", wraps=tracker._replay) as replay:
+        g2 = model.predict_step(batch, x, t, recycle_depth=2)
+        assert replay.called
+    torch.testing.assert_close(g1["bb_ca"]["v"], g2["bb_ca"]["v"], rtol=0, atol=0)
+    status = model.graph_status()
+    assert status["captured"] >= 1, status
+    assert status["fallback"] == 0, status
+
+    # Isolated RNG context/seed yields bit-identical outputs when coordinate groups permute labels.
+    grp_batch = {**batch, "condition_CoordinateGroup_1_atom": torch.full((1, 8, 37), -1, device=device)}
+    grp_batch["condition_CoordinateGroup_1_atom"][:, :3, 1] = 1
+    grp_batch["condition_CoordinateGroup_1_atom"][:, 3:6, 1] = 2
+    default_rng = torch.cuda.get_rng_state()
+    s1 = model.predict_step(grp_batch, x, t, recycle_depth=2, seed=7)
+    context = SamplingContext.create(device, seed=7)
+    before = context.generator.get_state()
+    s2 = model.predict_step(grp_batch, x, t, recycle_depth=2, context=context, seed=999)
+    assert not torch.equal(context.generator.get_state(), before)
+    assert torch.equal(torch.cuda.get_rng_state(), default_rng)
+    torch.testing.assert_close(s1["bb_ca"]["v"], s2["bb_ca"]["v"], rtol=0, atol=0)
+
+    # In-place updates to coordinate and centroid conditions each invalidate a hot cache independently.
+    model.predict_step(batch, x, t, recycle_depth=2)
+    batch["condition_coordinate_1_atom"][:, 0, 1, :] += 10.0
+    assert not torch.allclose(model.predict_step(batch, x, t, recycle_depth=2)["bb_ca"]["v"], g1["bb_ca"]["v"])
+    batch["condition_coordinate_1_atom"][:, 0, 1, :] -= 10.0
+    restored = model.predict_step(batch, x, t, recycle_depth=2)
+    torch.testing.assert_close(restored["bb_ca"]["v"], g1["bb_ca"]["v"], rtol=0, atol=0)
+    batch["condition_ChainCentroid_1_chain"][:, :4, :] += 10.0
+    assert not torch.allclose(model.predict_step(batch, x, t, recycle_depth=2)["bb_ca"]["v"], g1["bb_ca"]["v"])
+
+    # reset_graphs() releases cached static tracks and strong GPU references.
+    model.reset_graphs()
+    assert not model._predict_step_cache
+
+    # Inference-mode tensors bypass track caching so in-place edits cannot serve stale predictions.
+    with torch.inference_mode():
+        inf_batch = {k: v.clone() for k, v in batch.items()}
+        inf_out1 = model.predict_step(inf_batch, x, t, recycle_depth=2)
+        assert not model._predict_step_cache
+        inf_batch["condition_ChainCentroid_1_chain"][:, :4, :] += 10.0
+        inf_out2 = model.predict_step(inf_batch, x, t, recycle_depth=2)
+        assert not model._predict_step_cache
+        assert not torch.allclose(inf_out2["bb_ca"]["v"], inf_out1["bb_ca"]["v"])

@@ -302,13 +302,10 @@ settles it:
 - The benchmark inputs, which ship with `v0.0.3`, state the column under the
   old name. Both `centroid_conditioning` inputs do.
 
-So the rename is upstream's, the new name is the one of the commit BioIR
-follows, and the old name survives as the alias of a file column. The latent
-bug was real on the model side: `representation_builder.py` read only
-`condition_ChainCentroid_1_atom` and silently zeroes the feature when the key
-is absent, so a centroid built by this featurizer would never have reached the
-model. It now reads the new key and falls back to the old one, which also keeps
-a batch collated by `v0.0.3` working.
+BioIR accepts both spellings in files but only the chain spelling in tensor
+batches. A frontend that collates a `v0.0.3` batch must translate the atom
+key before passing it to the model. The validator rejects the old key
+instead of silently dropping the centroid.
 
 ### What is verified
 

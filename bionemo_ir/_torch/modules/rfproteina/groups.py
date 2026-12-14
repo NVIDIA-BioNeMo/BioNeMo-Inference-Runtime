@@ -27,9 +27,7 @@ from collections.abc import Mapping
 
 import torch
 
-#: Atom-level coordinate-group condition; a token belongs to the highest group
-#: any of its atoms carries.
-CONDITION_COORDINATE_GROUP = "condition_CoordinateGroup_1_atom"
+from .condition_names import COORDINATE_GROUP as CONDITION_COORDINATE_GROUP
 
 #: Group tensors the ``per_group`` scope may be keyed on.
 GROUP_KEYS = frozenset({"chain_iid", "pn_unit_iid", "molecule_iid", "coord_group"})
@@ -50,7 +48,7 @@ def extract_groups(
     """
     coordinate_group = static_features.get(CONDITION_COORDINATE_GROUP)
     if coordinate_group is not None:
-        # [batch, tokens, 37] atom-level -> token-level.
+        # A token belongs to the highest group any of its atoms carries.
         coordinate_group = coordinate_group.long().max(dim=-1).values
 
     groups: dict[str, torch.Tensor | None] = {"coord_group": coordinate_group}

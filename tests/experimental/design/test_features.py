@@ -33,6 +33,7 @@ from bionemo_ir.data.parsers.annotated_structure import (
     unconditional_structure,
 )
 from bionemo_ir.data.schemas import AnnotatedStructure
+from bionemo_ir.models.rfproteina import validate_conditions
 from bionemo_ir.models.rfproteina.components.features import _vocabulary, batch_identity, featurize
 from tests.experimental.design.fixtures import DATA, load_batch, load_tree
 
@@ -575,6 +576,7 @@ def test_a_chain_centroid_is_read_under_either_name_and_is_all_or_nothing(
     """The condition states where a chain's centroid should end up, under the new key name or the old one."""
     target = np.array([10.0, -4.0, 2.0])
     batch = featurize(_annotated(protein, column, np.broadcast_to(target, (protein.n_atoms, 3)).copy()))
+    validate_conditions(batch)
     centroid = batch["condition_ChainCentroid_1_chain"][0]
     assert centroid.shape == (40, 3) and centroid.dtype == torch.float32
     # One chain, one target: the centring puts the weighted mean of the targets at the origin, so the target is zero.
@@ -1022,3 +1024,8 @@ def test_the_pieces_of_an_unindexed_motif_follow_the_index_groups(protein: Annot
     # Group 1 comes before group 2, whatever the order of the residues in the file.
     assert batch["condition_index-group_1_token"][0].tolist() == [0] * 36 + [1, 1, 2, 2]
     assert [int(batch["token_bond_path_length"][0][i, i + 1]) for i in (35, 36, 37, 38)] == [0, 1, 0, 1]
+
+
+def test_frontend_condition_schema_is_accepted_by_numerical_boundary(protein: AnnotatedStructure) -> None:
+    batch = featurize(protein)
+    validate_conditions(batch)

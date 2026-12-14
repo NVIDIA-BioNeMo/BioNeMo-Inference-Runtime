@@ -24,8 +24,11 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-# Public name -> (module path, attribute name)
-_EXPORTS: dict[str, tuple[str, str]] = {
+_CONDITIONS = "bionemo_ir._torch.modules.rfproteina.condition_names"
+
+# Public name -> (module path, attribute name or None for the module itself)
+_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "CONDITION_NAMES": (_CONDITIONS, "CONDITION_NAMES"),
     "FlowMatchingSchedule": ("bionemo_ir._torch.sampling.flow_matching", "FlowMatchingSchedule"),
     "RFProteina": ("bionemo_ir.models.rfproteina.modeling", "RFProteina"),
     "RFProteinaCleanStateEncoding": (
@@ -34,6 +37,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "RFProteinaConfig": ("bionemo_ir.models.rfproteina.config", "RFProteinaConfig"),
     "RFProteinaDecodedOutput": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaDecodedOutput"),
+    "RFProteinaPrediction": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaPrediction"),
     "RFProteinaSimulationConfig": ("bionemo_ir.models.rfproteina.config", "RFProteinaSimulationConfig"),
     "RFProteinaSimulationOutput": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaSimulationOutput"),
     "RFProteinaState": ("bionemo_ir._torch.modules.rfproteina.contracts", "RFProteinaState"),
@@ -43,6 +47,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "LocalLatentsTransformer",
     ),
     "SamplingContext": ("bionemo_ir._torch.sampling.contracts", "SamplingContext"),
+    "SCHEMA_CONDITION_NAMES": (_CONDITIONS, "SCHEMA_CONDITION_NAMES"),
+    "SEQUENCE_PROBABILITY_KEYS": (_CONDITIONS, "SEQUENCE_PROBABILITY_KEYS"),
+    "SEQUENCE_PROBABILITY_TOKENS": (_CONDITIONS, "SEQUENCE_PROBABILITY_TOKENS"),
+    "condition_names": (_CONDITIONS, None),
+    "condition_names_for_schema": (_CONDITIONS, "condition_names_for_schema"),
+    "validate_conditions": (_CONDITIONS, "validate_conditions"),
 }
 
 __all__ = sorted(_EXPORTS)
@@ -53,7 +63,8 @@ def __getattr__(name: str) -> Any:
     if target is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attr_name = target
-    value = getattr(importlib.import_module(module_name), attr_name)
+    module = importlib.import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
     globals()[name] = value
     return value
 

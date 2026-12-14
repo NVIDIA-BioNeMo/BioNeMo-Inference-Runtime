@@ -30,51 +30,44 @@ from bionemo_ir._torch.sampling.random import randperm
 from bionemo_ir.dsl_kernels.triton.rfd4_pair_init import rfd4_pair_init
 from bionemo_ir.utils import str_dtype_to_torch
 
+from . import condition_names
 from .atom_utils import angstrom_to_nanometer, finite_atom_mask
 from .chirality import CHIRAL_FRAME_ATOMS, CHIRAL_SLOT_OWNER, CHIRALITY, align_chirality, chiral_frames
 from .contracts import RFProteinaRepresentations
-from .groups import CONDITION_COORDINATE_GROUP
 
 if TYPE_CHECKING:
     from bionemo_ir.models.rfproteina.config import RFProteinaRepresentationConfig, RFProteinaTrunkConfig
 
-# Atomworks/RFProteína condition names are part of the serialized tensor-batch
-# contract. Keeping the strings here avoids importing either package. The token-type
-# ids mirror ``bionemo_ir.data.schemas.vocabulary.TOKEN_TYPE_IDS``, and a test pins them.
+CONDITION_CATH = condition_names.CATH
+CONDITION_CHAIN_CENTROID = condition_names.CHAIN_CENTROID
+CONDITION_COORDINATE = condition_names.COORDINATE
+CONDITION_COORDINATE_GROUP = condition_names.COORDINATE_GROUP
+CONDITION_COORDINATE_MASK = condition_names.COORDINATE_MASK
+CONDITION_HBOND = condition_names.HBOND
+CONDITION_HOTSPOT = condition_names.HOTSPOT
+CONDITION_HYDROPHOBIC = condition_names.HYDROPHOBIC
+CONDITION_INDEX_GROUP = condition_names.INDEX_GROUP
+CONDITION_INTERNAL_COORDINATE = condition_names.INTERNAL_COORDINATE
+CONDITION_INTERNAL_COORDINATE_MASK = condition_names.INTERNAL_COORDINATE_MASK
+CONDITION_METAL_COORDINATION = condition_names.METAL_COORDINATION
+CONDITION_NA_SS_STATE = condition_names.NA_SS_STATE
+CONDITION_NA_SS_STATE_MASK = condition_names.NA_SS_STATE_MASK
+CONDITION_NOT_CYSTEINE = condition_names.NOT_CYSTEINE
+CONDITION_PICATION = condition_names.PICATION
+CONDITION_PISTACK = condition_names.PISTACK
+CONDITION_RASA = condition_names.RASA
+CONDITION_SALT_BRIDGE = condition_names.SALT_BRIDGE
+CONDITION_SECONDARY_STRUCTURE = condition_names.SECONDARY_STRUCTURE
+CONDITION_SEQUENCE = condition_names.SEQUENCE
+CONDITION_SEQUENCE_MASK = condition_names.SEQUENCE_MASK
+NA_SS_PAIR = condition_names.NA_SS_PAIR
+NA_SS_PAIR_MASK = condition_names.NA_SS_PAIR_MASK
+SEQUENCE_PROBABILITY_TOKENS = condition_names.SEQUENCE_PROBABILITY_TOKENS
+
+# Token-type ids mirror ``bionemo_ir.data.schemas.vocabulary.TOKEN_TYPE_IDS``; a test pins them.
 ATOMIZED_TOKEN_TYPE = 3
 RNA_TOKEN_TYPE = 1
 DNA_TOKEN_TYPE = 2
-CONDITION_INDEX_MASK = "mask_index_1_residue"
-
-CONDITION_SEQUENCE = "condition_sequence_1_residue"
-CONDITION_SEQUENCE_MASK = "mask_sequence_1_residue"
-CONDITION_COORDINATE = "condition_coordinate_1_atom"
-CONDITION_COORDINATE_MASK = "mask_coordinate_1_atom"
-CONDITION_INTERNAL_COORDINATE = "condition_InternalCoordinate_1_atom"
-CONDITION_INTERNAL_COORDINATE_MASK = "mask_InternalCoordinate_1_atom"
-CONDITION_RASA = "condition_rasa-binned_1_atom"
-CONDITION_SECONDARY_STRUCTURE = "condition_secondary-structure_1_residue"
-CONDITION_HBOND = "condition_hbond_1_atom"
-CONDITION_PISTACK = "mask_pistack_1_atom"
-CONDITION_PISTACK_SPECIFIED = "condition_pistack_1_atom"
-CONDITION_PICATION = "condition_pication_1_atom"
-CONDITION_SALT_BRIDGE = "condition_saltbridge_1_atom"
-CONDITION_HYDROPHOBIC = "condition_hydrophobic_1_atom"
-CONDITION_METAL_COORDINATION = "condition_metal-coord_1_atom"
-CONDITION_NA_SS_STATE = "na_ss_state"
-CONDITION_NA_SS_STATE_MASK = "na_ss_state_mask"
-CONDITION_HOTSPOT = "mask_hotspot_1_atom"
-CONDITION_HOTSPOT_SPECIFIED = "condition_hotspot_1_atom"
-CONDITION_NOT_CYSTEINE = "mask_not-cysteine_1_residue"
-# The chain-centroid condition holds one value per chain. RFProteina renamed its key from the atom-level
-# ``condition_ChainCentroid_1_atom`` of the public v0.0.3 tag to ``condition_ChainCentroid_1_chain``, and kept the
-# old name as an alias of the column a file states. A batch may carry either, so both are read.
-CONDITION_CHAIN_CENTROID = "condition_ChainCentroid_1_chain"
-CONDITION_CHAIN_CENTROID_ALIAS = "condition_ChainCentroid_1_atom"
-CONDITION_CATH = "condition_cath-label_1_residue"
-CONDITION_INDEX_GROUP = "condition_index-group_1_token"
-NA_SS_PAIR = "na_ss_pair"
-NA_SS_PAIR_MASK = "na_ss_pair_mask"
 
 ATOM37_SIZE = 37
 COORDINATE_GROUP_UNKNOWN = -1
@@ -84,37 +77,6 @@ COORDINATE_GROUP_UNKNOWN = -1
 COORDINATE_GROUP_ABSOLUTE = 0
 TIME_EMBEDDING_MAX_POSITIONS = 2000
 RECYCLE_EMBEDDING_MAX_POSITIONS = 100
-# Unified standard-polymer tokens, excluding unknown, mask, atomized, and gap.
-SEQUENCE_PROBABILITY_TOKENS = (
-    "ALA",
-    "ARG",
-    "ASN",
-    "ASP",
-    "CYS",
-    "GLN",
-    "GLU",
-    "GLY",
-    "HIS",
-    "ILE",
-    "LEU",
-    "LYS",
-    "MET",
-    "PHE",
-    "PRO",
-    "SER",
-    "THR",
-    "TRP",
-    "TYR",
-    "VAL",
-    "A",
-    "C",
-    "G",
-    "U",
-    "DA",
-    "DC",
-    "DG",
-    "DT",
-)
 
 
 class _PairAdaptiveLayerNorm(nn.Module):
@@ -414,8 +376,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         """Probability value and explicit-mask channels in unified token order."""
         channels = []
         missing = []
-        for token in SEQUENCE_PROBABILITY_TOKENS:
-            key = f"condition_sequence-probability-{token}_1_residue"
+        for key in condition_names.SEQUENCE_PROBABILITY_KEYS:
             value = static_features.get(key)
             if value is None:
                 missing.append(key)
@@ -555,12 +516,8 @@ class RFProteinaRepresentationBuilder(nn.Module):
         else:
             chirality = static_features[CHIRALITY].to(self.dtype)
 
-        centroid_key = next(
-            (key for key in (CONDITION_CHAIN_CENTROID, CONDITION_CHAIN_CENTROID_ALIAS) if key in static_features),
-            None,
-        )
-        if centroid_key is not None:
-            centroid = static_features[centroid_key].float()
+        if CONDITION_CHAIN_CENTROID in static_features:
+            centroid = static_features[CONDITION_CHAIN_CENTROID].float()
             included = torch.isfinite(centroid).all(dim=-1, keepdim=True)
             centroid = torch.where(included, angstrom_to_nanometer(centroid), torch.zeros_like(centroid))
         else:
@@ -587,13 +544,13 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 self._rasa_binned(static_features, padding_mask),
                 secondary_structure,
                 self._atom_role_annotation(static_features, padding_mask, CONDITION_HBOND),
-                self._masked_atom_values(static_features, padding_mask, CONDITION_PISTACK_SPECIFIED, nonzero=False),
+                self._masked_atom_values(static_features, padding_mask, CONDITION_PISTACK, nonzero=False),
                 self._atom_role_annotation(static_features, padding_mask, CONDITION_PICATION),
                 self._masked_atom_values(static_features, padding_mask, CONDITION_SALT_BRIDGE, nonzero=True),
                 self._masked_atom_values(static_features, padding_mask, CONDITION_HYDROPHOBIC, nonzero=False),
                 self._masked_atom_values(static_features, padding_mask, CONDITION_METAL_COORDINATION, nonzero=True),
                 self._na_state(static_features, padding_mask),
-                self._masked_atom_values(static_features, padding_mask, CONDITION_HOTSPOT_SPECIFIED, nonzero=False),
+                self._masked_atom_values(static_features, padding_mask, CONDITION_HOTSPOT, nonzero=False),
                 charge,
                 element,
             ]
@@ -947,6 +904,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         Returns:
             The design's :class:`StaticTrackParts`.
         """
+        condition_names.validate_conditions(static_features)
         if padding_mask is None:
             padding_mask = static_features["padding_mask"]
         padding_mask = padding_mask.to(torch.bool)

@@ -177,12 +177,79 @@ compose these calls with their own scoring, branching, and selection.
 Reuse the random context and carry the clean prediction to resume a trajectory.
 The method does not decode or evaluate rewards.
 
+`RFProteina.predict_step` returns velocities and optional logits for one
+evaluation without updating the state. Call `RFProteina.prepare_batch` once
+to convert a workflow batch to tensor-only inputs. A frontend that already
+supplies these tensors can call `predict_step` directly.
+
 `RFProteinaTrunk.forward_features(single, pair, condition, padding_mask, ...)`
 exposes the same trunk without the feature builder, autoencoder or integrator.
 The caller can replace those components and all readouts. A host's BioIR backend
 uses `partial_simulation` to reuse static features and masks across steps;
 the trunk-only API is the extension point for caller-built representations.
-See the [two API examples](../advanced/design-with-rfproteina.md).
+See the [public API examples](../advanced/design-with-rfproteina.md).
+
+## Tensor condition interface
+
+Import `condition_names`, `CONDITION_NAMES`, `condition_names_for_schema` and
+`validate_conditions` from `bionemo_ir.models.rfproteina`. These exports do
+not load the network. `CONDITION_NAMES` and `RFProteina.condition_names`
+list the same keys across all supported schemas. For one checkpoint, use
+`condition_names_for_schema(input_schema)` or `model.schema_condition_names`.
+The subset includes metadata; not every key affects the representation.
+
+Frontends must translate annotations and aliases to the keys in
+`condition_names`. For example, the BioIR featurizer accepts the RFD4
+v0.0.3 column `condition_ChainCentroid_1_atom` but emits only
+`condition_ChainCentroid_1_chain`. Passing the old key directly in a tensor
+batch raises `ValueError`.
+
+`validate_conditions` checks names against the full set. It rejects unknown
+`condition_*`, `mask_*` and `na_ss_*` keys and non-tensor condition values.
+It does not read or copy tensor data or check shapes, dtypes or ranges.
+`prepare_batch`, `encode`, `predict_step`, `partial_simulation` and
+representation preparation run this check before numerical work.
+
+Here `B` is batch size and `N` is token count. Atom tensors use the model's
+37-slot layout. Integer values are model vocabulary or category codes;
+frontends must convert their own labels to those codes. Floating values use
+the units below; masks are boolean. The following keys have a `condition_`
+prefix:
+
+| Key after `condition_`                                                                             | Shape              | Values                                                                                  |
+| -------------------------------------------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------- |
+| `sequence_1_residue`                                                                               | `[B, N]`           | Integer residue type IDs                                                                |
+| `sequence-probability-{token}_1_residue`                                                           | `[B, N]` per token | Floating probabilities; NaN means unspecified                                           |
+| `coordinate_1_atom`, `InternalCoordinate_1_atom`                                                   | `[B, N, 37, 3]`    | Floating coordinates in ångströms                                                       |
+| `CoordinateGroup_1_atom`                                                                           | `[B, N, 37]`       | Integer groups: -1 unspecified, 0 absolute, positive internal                           |
+| `ChainCentroid_1_chain`                                                                            | `[B, N, 3]`        | Floating targets in ångströms, broadcast over the chain's tokens; NaN means unspecified |
+| `secondary-structure_1_residue`                                                                    | `[B, N]`           | Integer secondary-structure codes                                                       |
+| `cath-label_1_residue`                                                                             | `[B, N, 3]`        | Integer class, architecture and topology codes; -1 unspecified                          |
+| `index-group_1_token`                                                                              | `[B, N]`           | Integer index groups                                                                    |
+| `hotspot_1_atom`, `pistack_1_atom`, `hydrophobic_1_atom`                                           | `[B, N, 37]`       | Boolean selections                                                                      |
+| `rasa-binned_1_atom`, `hbond_1_atom`, `pication_1_atom`, `saltbridge_1_atom`, `metal-coord_1_atom` | `[B, N, 37]`       | Integer category codes; 0 unspecified                                                   |
+| `index_1_residue`                                                                                  | `[B, N, 37]`       | Boolean metadata; positional effects are carried by token indices and index groups      |
+
+The sequence-probability schema requires all keys in
+`SEQUENCE_PROBABILITY_KEYS`, ordered by `SEQUENCE_PROBABILITY_TOKENS`.
+Supply NaNs for unspecified probabilities.
+
+- `mask_sequence_1_residue` selects sequence constraints with shape `[B, N]`.
+- `mask_coordinate_1_atom` and `mask_InternalCoordinate_1_atom` select
+  coordinate constraints with shape `[B, N, 37]`. When absent, absolute
+  coordinates use finite values; internal coordinates use positive coordinate
+  groups. Both coordinate inputs are converted to nanometres inside BioIR.
+- `mask_index_1_residue` has shape `[B, N]` or `[B, N, 37]`. The atom form
+  reduces over occupied slots from `atom37_mask` to identify known indices.
+- `mask_not-cysteine_1_residue` has shape `[B, N]`.
+- `na_ss_state` and `na_ss_state_mask` have shape `[B, N]`;
+  `na_ss_pair` and `na_ss_pair_mask` have shape `[B, N, N]`. These are
+  featurized nucleic-acid secondary-structure values with explicit masks.
+
+Shapes and encodings must match the selected checkpoint schema. This
+interface does not add absent conditions or change their values. Parsing,
+annotation renames and unit conversion into this contract belong to the
+caller; `encode`, `partial_simulation` and `decode` remain numerical APIs.
 
 ## Kernel support
 

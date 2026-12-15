@@ -314,7 +314,7 @@ requires-dist = [
     { name = "scipy", marker = "extra == 'all'", specifier = ">=1.13.1,<2" },
     { name = "setuptools", specifier = ">=84.1.0" },
     { name = "torch", specifier = ">=2.13" },
-    { name = "triton", specifier = ">=3.6.0,<3.9" },
+    { name = "triton", specifier = ">=3.6.0,<3.10" },
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "uvloop", marker = "python_full_version >= '3.14' and extra == 'all'", specifier = "==0.23.0" },
     { name = "uvloop", marker = "python_full_version < '3.14' and extra == 'all'", specifier = "==0.21.0" },

@@ -129,10 +129,10 @@ def _ln_pair_bias_kernel(
         acc = tl.dot(normed, tl.trans(w))
         # bias[b, h, r, s], or bias[b, h, s, r] when TRANSPOSED.
         if TRANSPOSED:
-            bias_rows = (b[:, None] * H + offs_h[None, :]) * dim_s + s[:, None]
+            bias_rows = (b * H + offs_h[None, :]) * dim_s + s[:, None]
             keys, key_count, queries_valid = r, dim_r, s < dim_s
         else:
-            bias_rows = (b[:, None] * H + offs_h[None, :]) * dim_r + r[:, None]
+            bias_rows = (b * H + offs_h[None, :]) * dim_r + r[:, None]
             keys, key_count, queries_valid = s, dim_s, r < dim_r
         if KEY_ALIGN > 1:
             # Write zeros to the padded keys rather than masking them, so the

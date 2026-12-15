@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import ClassVar, Self
+
 from pydantic import Field, model_validator
 
 from bionemo_ir._torch.graph_optimization.config import CUDAGraphOptimizationConfig, NamedDimTies
@@ -436,51 +438,62 @@ class OpenFold2_NoTempl_PTM1_Config(OpenFold2Config):
         return self
 
 
-class AlphaFold2_1_Config(OpenFold2Config):
+class _AlphaFold2MonomerConfig(OpenFold2Config):
+    """The pTM variant adds a confidence head to the same monomer preset."""
+
+    _parameter_set: ClassVar[int]
+    _ptm: ClassVar[bool] = False
+
     @model_validator(mode="after")
-    def fill_config(self) -> "AlphaFold2_1_Config":
-        self.enable_template = True
-        self.max_extra_msa = 5120
-        self.confidence_module.tm.enabled = False
-        self.reduce_msa_clusters_by_max_templates = True
-        self.use_template_torsion_angles = True
+    def fill_config(self) -> Self:
+        self.confidence_module.tm.enabled = self._ptm
+        self.enable_template = self._parameter_set in (1, 2)
+        if self.enable_template:
+            self.reduce_msa_clusters_by_max_templates = True
+            self.use_template_torsion_angles = True
+        if self._parameter_set in (1, 3, 4):
+            self.max_extra_msa = 5120
         return self
 
 
-class AlphaFold2_2_Config(OpenFold2Config):
-    @model_validator(mode="after")
-    def fill_config(self) -> "AlphaFold2_2_Config":
-        self.enable_template = True
-        self.confidence_module.tm.enabled = False
-        self.reduce_msa_clusters_by_max_templates = True
-        self.use_template_torsion_angles = True
-        return self
+class AlphaFold2_1_Config(_AlphaFold2MonomerConfig):
+    _parameter_set = 1
 
 
-class AlphaFold2_3_Config(OpenFold2Config):
-    @model_validator(mode="after")
-    def fill_config(self) -> "AlphaFold2_3_Config":
-        self.enable_template = False
-        self.max_extra_msa = 5120
-        self.confidence_module.tm.enabled = False
-        return self
+class AlphaFold2_2_Config(_AlphaFold2MonomerConfig):
+    _parameter_set = 2
 
 
-class AlphaFold2_4_Config(OpenFold2Config):
-    @model_validator(mode="after")
-    def fill_config(self) -> "AlphaFold2_4_Config":
-        self.enable_template = False
-        self.max_extra_msa = 5120
-        self.confidence_module.tm.enabled = False
-        return self
+class AlphaFold2_3_Config(_AlphaFold2MonomerConfig):
+    _parameter_set = 3
 
 
-class AlphaFold2_5_Config(OpenFold2Config):
-    @model_validator(mode="after")
-    def fill_config(self) -> "AlphaFold2_5_Config":
-        self.enable_template = False
-        self.confidence_module.tm.enabled = False
-        return self
+class AlphaFold2_4_Config(_AlphaFold2MonomerConfig):
+    _parameter_set = 4
+
+
+class AlphaFold2_5_Config(_AlphaFold2MonomerConfig):
+    _parameter_set = 5
+
+
+class AlphaFold2_1_PTM_Config(AlphaFold2_1_Config):
+    _ptm = True
+
+
+class AlphaFold2_2_PTM_Config(AlphaFold2_2_Config):
+    _ptm = True
+
+
+class AlphaFold2_3_PTM_Config(AlphaFold2_3_Config):
+    _ptm = True
+
+
+class AlphaFold2_4_PTM_Config(AlphaFold2_4_Config):
+    _ptm = True
+
+
+class AlphaFold2_5_PTM_Config(AlphaFold2_5_Config):
+    _ptm = True
 
 
 class AlphaFold2_Multimer_1_Config(OpenFold2MultimerConfig):
@@ -522,6 +535,11 @@ PRETRAINED_CONFIG_REGISTRY = {
     SupMat.AlphaFold2_3: AlphaFold2_3_Config,
     SupMat.AlphaFold2_4: AlphaFold2_4_Config,
     SupMat.AlphaFold2_5: AlphaFold2_5_Config,
+    SupMat.AlphaFold2_1_PTM: AlphaFold2_1_PTM_Config,
+    SupMat.AlphaFold2_2_PTM: AlphaFold2_2_PTM_Config,
+    SupMat.AlphaFold2_3_PTM: AlphaFold2_3_PTM_Config,
+    SupMat.AlphaFold2_4_PTM: AlphaFold2_4_PTM_Config,
+    SupMat.AlphaFold2_5_PTM: AlphaFold2_5_PTM_Config,
     SupMat.AlphaFold2_Multimer_1: AlphaFold2_Multimer_1_Config,
     SupMat.AlphaFold2_Multimer_2: AlphaFold2_Multimer_2_Config,
     SupMat.AlphaFold2_Multimer_3: AlphaFold2_Multimer_3_Config,

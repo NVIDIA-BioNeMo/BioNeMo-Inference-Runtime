@@ -99,7 +99,7 @@ What the public source covers, per family — the per-file list is the
 | Boltz      | HuggingFace `boltz-community`, plus metadata    | MIT         |
 | OpenFold3  | HuggingFace `OpenFold/OpenFold3` (**gated**)    | Apache-2.0  |
 | Protenix   | none; stage your own file                       | Proprietary |
-| AlphaFold2 | **conversion required**, refer to the following | CC BY 4.0   |
+| AlphaFold2 | stage monomer `.npz` or converted `.pt` weights | CC BY 4.0   |
 
 Downloads are resumable and skipped when already present. Hugging Face URLs
 name the same commits as `HF_REVISIONS`, and every file is checked against its
@@ -110,14 +110,8 @@ Anything that cannot be fetched is reported and skipped, never fatal — so a ru
 with no credentials completes, and the tests whose weights are missing skip
 themselves.
 
-OpenFold3 is gated and needs `HF_TOKEN`; refer to
-[Authentication](#downloads). AlphaFold2 is not downloadable at all — refer to
-[AlphaFold2 parameters](#alphafold2-parameters), then point the script at your
-converted files:
-
-```bash
-ALPHAFOLD2_DIR=/path/to/converted scripts/fetch_weights.sh --model alphafold2
-```
+OpenFold3 is gated and needs `HF_TOKEN`. See [Authentication](#downloads).
+For AlphaFold2, [download the parameters separately](#alphafold2-parameters).
 
 ## Resolution Order
 
@@ -128,8 +122,9 @@ order (`hubs/local.py`):
 2. The model's `<MODEL>_CKPT` env var, **if it names an existing file**. A bad
    path is warned and ignored — resolution continues (a typo can silently fall
    through to a download).
-3. A staged file under `<checkpoint root>/<model key>/`: `*.pt` first, then
-   `*.ckpt`; sorted-first match wins (keep one file per directory).
+3. In `<checkpoint root>/<model key>/`, the loader checks `*.pt` first, then
+   `*.ckpt`. For AlphaFold2 monomers it also checks `*.npz` last. The first
+   file in alphabetical order wins within each format.
 
 A miss returns `None` and Hub is tried. `hub="local"` / `hub="hf"` restrict to
 one side; the pipeline uses the default (both). A key absent from
@@ -188,7 +183,7 @@ Local and Hub paths use the same family handlers:
 | Boltz-1/2              | `torch.load` under `safe_globals` (omegaconf), then `["state_dict"]`     |
 | OpenFold3              | `torch.load` under `safe_globals`, then `["ema"]["params"]` when present |
 | Protenix               | `torch.load`, then `["model"]`, strip a leading `module.` prefix         |
-| OpenFold2 / AlphaFold2 | plain `torch.load(weights_only=True)`                                    |
+| OpenFold2 / AlphaFold2 | `torch.load(weights_only=True)` or `.npz` for AlphaFold2 monomers        |
 
 After load, each family's `convert.py` remaps upstream names — refer to
 [architecture][architecture].
@@ -284,51 +279,56 @@ same restricted unpickler as the Boltz molecules.
 
 ## AlphaFold2 Parameters
 
-BioIR distributes no AF2 weights. Converting DeepMind's published parameters
-is manual:
+BioIR reads DeepMind's monomer `.npz` files directly. Download the parameters
+from [AlphaFold][af2]. The 2022-12-06 parameter archive uses CC BY 4.0.
+For other releases, check the licence included in the archive.
 
-1. Obtain `params_model_<N>[_ptm].npz` from the DeepMind
-   [AlphaFold repository][af2], under the terms stated there.
-2. Install upstream `openfold` — the converter imports `openfold.config`,
-   `openfold.model.model`, and `openfold.utils.import_weights`. It is not a
-   BioIR dependency, so use a throwaway environment.
-3. Run `examples/folding/openfold2/jax_to_pt.py` with `--jax_path`,
-   `--config_preset`, `--output_dir`. The preset ↔ parameter mapping for the
-   **monomer** presets is the table in `models/openfold2/config.py` — template
-   and pTM variants are **not** interchangeable, so read it before choosing.
-   Multimer presets are not in that table; they follow the
-   `model_<N>_multimer_v3` form.
-4. Set `ALPHAFOLD2_<N>_CKPT` or stage the result under the model key — or hand
-   the output directory to `fetch_weights.sh` through `ALPHAFOLD2_DIR`, which
-   recognises the converter's `params_model_*.pt` names.
-
-End to end, for one preset:
+Match the model number and the `_ptm` suffix. For example, use
+`params_model_3.npz` with `alphafold2_3` and `params_model_3_ptm.npz` with
+`alphafold2_3_ptm`. To run the pTM model with the standard folding demo,
+start in the repository root.
 
 ```bash
 curl -O https://storage.googleapis.com/alphafold/alphafold_params_2022-12-06.tar
+mkdir -p params
 tar -xf alphafold_params_2022-12-06.tar -C params/
-# In a throwaway env with upstream `openfold` installed. Repeat for
-# params_model_{1..5}.npz and params_model_{1..5}_multimer_v3.npz, passing the
-# matching --config_preset (model_N / model_N_multimer_v3):
-python examples/folding/openfold2/jax_to_pt.py \
-    --jax_path params/params_model_1.npz --config_preset model_1 \
-    --output_dir converted/
+export ALPHAFOLD2_3_PTM_CKPT="$PWD/params/params_model_3_ptm.npz"
+python examples/folding/run_demo.py --model-source alphafold2_3_ptm \
+    --input examples/data/samples/monomers/T1031.json
+```
 
+You can also stage the file under `$BIOIR_CHECKPOINTS/alphafold2_3_ptm/`.
+Use the matching `ALPHAFOLD2_<N>_CKPT` or `ALPHAFOLD2_<N>_PTM_CKPT` to select
+a specific file when both formats are present.
+
+Multimer models still require converted `.pt` files. Run the converter in a
+separate environment with upstream `openfold` installed. Keep the original
+filename because the converter reads the model version from it.
+
+```bash
+python examples/folding/openfold2/jax_to_pt.py \
+    --jax_path params/params_model_1_multimer_v3.npz \
+    --config_preset model_1_multimer_v3 --output_dir converted/
 ALPHAFOLD2_DIR=converted scripts/fetch_weights.sh --model alphafold2
 ```
 
-That tarball is pinned to `2022-12-06` because that release is **CC BY 4.0**;
-the earlier ones were non-commercial. Review the licence before using these
-weights for anything.
+For an optional parity check, convert the monomer weights in the OpenFold
+environment. Save the reference next to the original `.npz`.
 
-**Do not rename the `.npz` first.** The converter derives the upstream weight
-version from the file name (`params_model_1_ptm.npz` → `model_1_ptm`) and
-passes it to `import_jax_weights_`; the output is named after the same stem
-(`params_model_1_ptm.pt`). A renamed input silently converts against the wrong
-version.
+```bash
+python examples/folding/openfold2/jax_to_pt.py \
+    --jax_path "$ALPHAFOLD2_3_PTM_CKPT" --config_preset model_3_ptm \
+    --output_dir params/
+```
 
-Multimer presets convert the same way: `--config_preset model_<N>_multimer_v3`
-against `params_model_<N>_multimer_v3.npz`.
+Back in the BioIR environment, keep `ALPHAFOLD2_3_PTM_CKPT` set to the
+`.npz`. The tests compare the tensors and GPU workflow outputs against
+`params_model_3_ptm.pt`.
+
+```bash
+python -m pytest tests/hubs/test_jax_params.py \
+    tests/pipeline/models/openfold2/test_alphafold2_ptm_pipeline.py
+```
 
 ## Related
 

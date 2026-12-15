@@ -43,6 +43,7 @@ available yet.
 | Model key                                                                  | `nn.Module`                   | Pipeline (`build_workflow`) | Default `runtime_args`                                                          |
 | -------------------------------------------------------------------------- | ----------------------------- | --------------------------- | ------------------------------------------------------------------------------- |
 | `alphafold2_1` … `alphafold2_5`                                            | `OpenFold2`                   | Yes                         | `{}` — recycle count is the feature axis (`max_recycling_iters + 1`, default 4) |
+| `alphafold2_1_ptm` … `alphafold2_5_ptm`                                    | `OpenFold2`                   | Yes                         | same as `alphafold2_*`; the pTM head is on, so pTM and PAE are scored           |
 | `alphafold2_multimer_1` … `_5`                                             | `OpenFold2` (multimer config) | Yes                         | `{}`                                                                            |
 | `openfold2_finetuning_2` … `_5`, `openfold2_ptm_*`, `openfold2_no_templ_*` | `OpenFold2`                   | Yes                         | `{}`                                                                            |
 | `boltz-1`                                                                  | `Boltz1`                      | Yes                         | `{recycling_steps: 3, num_sampling_steps: 200, diffusion_samples: 1}`           |
@@ -50,6 +51,12 @@ available yet.
 | `openfold3`                                                                | `OpenFold3`                   | Yes                         | same Boltz-style names ([`api.md` runtime args](api.md#runtime-args))           |
 | `protenix-v2`                                                              | `Protenix`                    | Yes                         | `{recycling_steps: 9, num_sampling_steps: 200, diffusion_samples: 5}`           |
 | `boltz-2-affinity`                                                         | `Boltz2Affinity`              | Scoring workflow only       | `{recycling_steps: 5, num_sampling_steps: 200, diffusion_samples: 3}`           |
+
+The `alphafold2_{k}_ptm` presets add pTM and PAE scores to the corresponding
+monomer models. Both variants load DeepMind's `.npz` files directly without JAX
+or upstream OpenFold. See
+[AlphaFold2 parameters](model-weights.md#alphafold2-parameters) for the matching
+files and a folding demo.
 
 `boltz-2-affinity` belongs to `ScoringSupportMatrix` (`ScoringRegistry`), not
 `FoldingSupportMatrix`. Run it through the experimental `scoring` workflow or

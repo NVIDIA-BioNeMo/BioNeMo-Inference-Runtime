@@ -42,12 +42,30 @@ class FoldingSupportMatrix(_SupportMatrix):
     AlphaFold2_3 = "alphafold2_3"
     AlphaFold2_4 = "alphafold2_4"
     AlphaFold2_5 = "alphafold2_5"
+    AlphaFold2_1_PTM = "alphafold2_1_ptm"
+    AlphaFold2_2_PTM = "alphafold2_2_ptm"
+    AlphaFold2_3_PTM = "alphafold2_3_ptm"
+    AlphaFold2_4_PTM = "alphafold2_4_ptm"
+    AlphaFold2_5_PTM = "alphafold2_5_ptm"
     AlphaFold2_Multimer_1 = "alphafold2_multimer_1"
     AlphaFold2_Multimer_2 = "alphafold2_multimer_2"
     AlphaFold2_Multimer_3 = "alphafold2_multimer_3"
     AlphaFold2_Multimer_4 = "alphafold2_multimer_4"
     AlphaFold2_Multimer_5 = "alphafold2_multimer_5"
     OpenFold3 = "openfold3"
+
+    ALPHAFOLD2_MONOMERS = (
+        AlphaFold2_1,
+        AlphaFold2_2,
+        AlphaFold2_3,
+        AlphaFold2_4,
+        AlphaFold2_5,
+        AlphaFold2_1_PTM,
+        AlphaFold2_2_PTM,
+        AlphaFold2_3_PTM,
+        AlphaFold2_4_PTM,
+        AlphaFold2_5_PTM,
+    )
 
 
 class GenerativeSupportMatrix(_SupportMatrix):

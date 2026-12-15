@@ -87,11 +87,7 @@ class OpenFold2Factory(ModelComponentsFactory):
             SupMat.OpenFold2_NoTempl_PTM1,
             SupMat.OpenFold2_PTM1,
             SupMat.OpenFold2_PTM2,
-            SupMat.AlphaFold2_1,
-            SupMat.AlphaFold2_2,
-            SupMat.AlphaFold2_3,
-            SupMat.AlphaFold2_4,
-            SupMat.AlphaFold2_5,
+            *SupMat.ALPHAFOLD2_MONOMERS,
         ]
 
 

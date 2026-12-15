@@ -749,6 +749,10 @@ from bionemo_ir.models.protenix import Protenix
 os.environ["ALPHAFOLD2_1_CKPT"] = "/checkpoints/alphafold2_1.pt"
 af2 = OpenFold2(model_name="alphafold2_1").cuda().eval()
 
+# AlphaFold2 JAX parameters load directly, with the pTM head on (pTM and PAE in the output).
+os.environ["ALPHAFOLD2_1_PTM_CKPT"] = "/checkpoints/params_model_1_ptm.npz"
+af2p = OpenFold2(model_name="alphafold2_1_ptm").cuda().eval()
+
 os.environ["ALPHAFOLD2_MULTIMER_1_CKPT"] = "/checkpoints/alphafold2_multimer_1.pt"
 af2m = OpenFold2(model_name="alphafold2_multimer_1").cuda().eval()
 

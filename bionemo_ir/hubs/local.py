@@ -112,31 +112,10 @@ LOCAL_CHECKPOINTS = {
         weights_only=True,
         state_dict_key=None,
     ),
-    SupMat.AlphaFold2_1: LocalCheckpoint(
-        env="ALPHAFOLD2_1_CKPT",
-        weights_only=True,
-        state_dict_key=None,
-    ),
-    SupMat.AlphaFold2_2: LocalCheckpoint(
-        env="ALPHAFOLD2_2_CKPT",
-        weights_only=True,
-        state_dict_key=None,
-    ),
-    SupMat.AlphaFold2_3: LocalCheckpoint(
-        env="ALPHAFOLD2_3_CKPT",
-        weights_only=True,
-        state_dict_key=None,
-    ),
-    SupMat.AlphaFold2_4: LocalCheckpoint(
-        env="ALPHAFOLD2_4_CKPT",
-        weights_only=True,
-        state_dict_key=None,
-    ),
-    SupMat.AlphaFold2_5: LocalCheckpoint(
-        env="ALPHAFOLD2_5_CKPT",
-        weights_only=True,
-        state_dict_key=None,
-    ),
+    **{
+        name: LocalCheckpoint(env=f"{name.upper()}_CKPT", weights_only=True, state_dict_key=None)
+        for name in SupMat.ALPHAFOLD2_MONOMERS
+    },
     SupMat.AlphaFold2_Multimer_1: LocalCheckpoint(
         env="ALPHAFOLD2_MULTIMER_1_CKPT",
         weights_only=True,
@@ -179,9 +158,6 @@ LOCAL_CHECKPOINTS = {
     ),
 }
 
-# File extensions scanned when probing the local checkpoint cache.
-_CHECKPOINT_EXTENSIONS = (".pt", ".ckpt")
-
 
 def _checkpoint_env(checkpoint: LocalCheckpoint, index: int = 0) -> str:
     """Return one environment name; index zero is the primary checkpoint."""
@@ -205,11 +181,14 @@ def local_checkpoint_dir() -> Path:
 
 
 def resolve_cached_checkpoint(name: str) -> str | None:
-    """Path of a ``*.pt``/``*.ckpt`` staged under ``<dir>/<name>/``, else None."""
+    """Return the first supported checkpoint staged for this model, if any."""
     model_dir = local_checkpoint_dir() / name
     if not model_dir.is_dir():
         return None
-    for ext in _CHECKPOINT_EXTENSIONS:
+    extensions = (".pt", ".ckpt")
+    if name in SupMat.ALPHAFOLD2_MONOMERS:
+        extensions += (".npz",)
+    for ext in extensions:
         matches = sorted(p for p in model_dir.glob(f"*{ext}") if p.is_file())
         if matches:
             return str(matches[0])
@@ -404,10 +383,14 @@ def load_local_weights(
         return None
     filepath = str(filepath)
     logger.info(f"Loading {name} from local filesystem {filepath}")
-    cached_file = open(filepath, "rb")
     if return_raw:
-        return cached_file
-    cached_file.close()
+        return open(filepath, "rb")
+    if filepath.endswith(".npz"):
+        if name not in SupMat.ALPHAFOLD2_MONOMERS:
+            raise ValueError(f"{name} does not support .npz checkpoints")
+        from bionemo_ir.models.openfold2.convert import load_alphafold2_jax_params
+
+        return load_alphafold2_jax_params(filepath)
     if name == SupMat.OpenFold3:
         state_dict = _load_of3_state_dict(filepath)
     elif name in BOLTZ_MODEL_NAMES:

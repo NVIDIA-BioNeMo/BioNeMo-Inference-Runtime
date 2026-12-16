@@ -565,6 +565,8 @@ class Polymer(dict):
         msas: list[MSARecord] | None = None,
         paired_msas: list[MSARecord] | None = None,
         templates: list[Template] | None = None,
+        modifications: list[dict] | None = None,
+        cyclic: bool = False,
     ):
         if isinstance(polymer_type, str):
             polymer_type = PolymerType(polymer_type)
@@ -572,6 +574,9 @@ class Polymer(dict):
         self._validate_chain_id(chain_id)
         self._validate_polymer_fields(polymer_type, sequence, templates)
         sequence = self._normalize_polymer_sequence(polymer_type, chain_id, sequence)
+        modifications = self._normalize_modifications(polymer_type, sequence, modifications)
+        if cyclic and polymer_type.value not in Polymer._SEQUENCE_ALPHABETS:
+            raise ValueError(f"'cyclic' applies to protein, rna and dna polymers, not {polymer_type.value}")
 
         super().__init__(
             polymer_type=polymer_type.value if isinstance(polymer_type, PolymerType) else polymer_type,
@@ -581,6 +586,44 @@ class Polymer(dict):
             paired_msas=paired_msas,
             templates=templates,
         )
+        # Set only when used, so a polymer without them keeps the shape every consumer already reads.
+        if modifications:
+            self["modifications"] = modifications
+        if cyclic:
+            self["cyclic"] = True
+
+    _MODIFICATION_CODE = re.compile(r"^[A-Z0-9]{1,5}$")
+
+    @staticmethod
+    def _normalize_modifications(
+        polymer_type: PolymerType, sequence: str | None, modifications: list[dict] | None
+    ) -> list[dict] | None:
+        """Validate chemical modifications: ``[{"ccd": "SEP", "position": 5}]``, ``position`` one-based.
+
+        The residue at ``position`` is replaced by the CCD component ``ccd``, as OSS Boltz does for a polymer's
+        ``modifications``. The sequence keeps its own letter there, for the MSA.
+        """
+        if modifications is None or len(modifications) == 0:
+            return None
+        if polymer_type.value not in Polymer._SEQUENCE_ALPHABETS:
+            raise ValueError(f"'modifications' apply to protein, rna and dna polymers, not {polymer_type.value}")
+        out: list[dict] = []
+        seen: set[int] = set()
+        for i, mod in enumerate(modifications):
+            if not isinstance(mod, dict) or mod.keys() != {"ccd", "position"}:
+                raise ValueError(f"modifications[{i}] must be a dict with 'ccd' and 'position', got {mod!r}")
+            code, position = mod["ccd"], mod["position"]
+            if not isinstance(code, str) or not Polymer._MODIFICATION_CODE.match(code):
+                raise ValueError(f"modifications[{i}]: 'ccd' must be a CCD code (1-5 of A-Z0-9), got {code!r}")
+            if isinstance(position, bool) or not isinstance(position, int | np.integer) or position < 1:
+                raise ValueError(f"modifications[{i}]: 'position' is one-based and must be a positive integer")
+            if sequence is not None and position > len(sequence):
+                raise ValueError(f"modifications[{i}]: position {position} is beyond the {len(sequence)}-residue chain")
+            if int(position) in seen:
+                raise ValueError(f"modifications[{i}]: position {position} is modified twice")
+            seen.add(int(position))
+            out.append({"ccd": code, "position": int(position)})
+        return out
 
     @staticmethod
     def _validate_chain_id(chain_id: str | list[str] | None) -> None:
@@ -764,16 +807,231 @@ class Polymer(dict):
                 )
 
 
+DEFAULT_CONSTRAINT_MAX_DISTANCE = 6.0
+"""Default contact distance in angstrom of a pocket or contact constraint (OSS Boltz-2 default)."""
+
+
+def _normalize_site(site: object, *, where: str, atom_required: bool = False) -> dict:
+    """Normalise one residue or atom reference of a constraint to a dict.
+
+    Accepts the OSS Boltz YAML form, a sequence ``[chain, residue]``, ``[chain, atom_name]`` (a ligand atom) or
+    ``[chain, residue, atom_name]``, and the dict form ``{"chain_id", "residue_index", "atom_name"}``. ``residue_index``
+    is one-based. A polymer site names a ``residue_index``. A ligand site names an ``atom_name``. A bond atom names
+    both for a polymer and only ``atom_name`` for a ligand, whose single residue is ``1``.
+    """
+    if isinstance(site, dict):
+        unknown = set(site) - {"chain_id", "residue_index", "atom_name"}
+        if unknown:
+            raise ValueError(f"{where}: unknown keys {sorted(unknown)}")
+        chain_id, residue_index, atom_name = site.get("chain_id"), site.get("residue_index"), site.get("atom_name")
+    elif isinstance(site, list | tuple):
+        if len(site) == 2:
+            chain_id, other = site
+            residue_index, atom_name = (None, other) if isinstance(other, str) else (other, None)
+        elif len(site) == 3:
+            chain_id, residue_index, atom_name = site
+        else:
+            raise ValueError(
+                f"{where}: expected [chain, residue], [chain, atom] or [chain, residue, atom], got {site!r}"
+            )
+    else:
+        raise ValueError(f"{where}: expected a dict or a sequence, got {type(site).__name__}")
+
+    if not isinstance(chain_id, str) or not chain_id:
+        raise ValueError(f"{where}: 'chain_id' must be a non-empty string, got {chain_id!r}")
+    if residue_index is not None and (
+        isinstance(residue_index, bool) or not isinstance(residue_index, int | np.integer) or residue_index < 1
+    ):
+        raise ValueError(f"{where}: 'residue_index' is one-based and must be a positive integer, got {residue_index!r}")
+    if atom_name is not None and (not isinstance(atom_name, str) or not atom_name):
+        raise ValueError(f"{where}: 'atom_name' must be a non-empty string, got {atom_name!r}")
+    if residue_index is None and atom_name is None:
+        raise ValueError(f"{where}: give a 'residue_index' (polymer) or an 'atom_name' (ligand)")
+    if atom_required and atom_name is None:
+        raise ValueError(f"{where}: 'atom_name' is required")
+
+    out: dict = {"chain_id": chain_id}
+    if residue_index is not None:
+        out["residue_index"] = int(residue_index)
+    if atom_name is not None:
+        out["atom_name"] = atom_name
+    return out
+
+
+def _normalize_distance(value: object, where: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float | np.integer | np.floating):
+        raise ValueError(f"{where}: 'max_distance' must be a number, got {value!r}")
+    if not 0 < float(value) <= 100.0:
+        raise ValueError(f"{where}: 'max_distance' must be in (0, 100] angstrom, got {value!r}")
+    return float(value)
+
+
+class PocketConstraint(dict):
+    """Boltz-2 pocket constraint: the ``binder`` chain should sit within ``max_distance`` of every ``contacts`` site.
+
+    ``contacts`` lists polymer residues (``{"chain_id": "A", "residue_index": 10}``, one-based) or ligand atoms
+    (``{"chain_id": "B", "atom_name": "C1"}``). ``force`` turns on the steering potential that pushes the sampled
+    structure to satisfy the constraint, as in OSS Boltz-2.
+    """
+
+    def __init__(
+        self,
+        binder: str,
+        contacts: list[dict | list | tuple],
+        max_distance: float = DEFAULT_CONSTRAINT_MAX_DISTANCE,
+        force: bool = False,
+    ):
+        where = "pocket constraint"
+        if not isinstance(binder, str) or not binder:
+            raise ValueError(f"{where}: 'binder' must be a non-empty chain id, got {binder!r}")
+        if not contacts:
+            raise ValueError(f"{where}: 'contacts' must list at least one site")
+        super().__init__(
+            constraint_type="pocket",
+            binder=binder,
+            contacts=[_normalize_site(c, where=f"{where} contact") for c in contacts],
+            max_distance=_normalize_distance(max_distance, where),
+            force=bool(force),
+        )
+
+
+class ContactConstraint(dict):
+    """Boltz-2 contact constraint: two sites (``token1``, ``token2``) within ``max_distance``. Site form as in
+    :class:`PocketConstraint` ``contacts``."""
+
+    def __init__(
+        self,
+        token1: dict | list | tuple,
+        token2: dict | list | tuple,
+        max_distance: float = DEFAULT_CONSTRAINT_MAX_DISTANCE,
+        force: bool = False,
+    ):
+        where = "contact constraint"
+        super().__init__(
+            constraint_type="contact",
+            token1=_normalize_site(token1, where=f"{where} token1"),
+            token2=_normalize_site(token2, where=f"{where} token2"),
+            max_distance=_normalize_distance(max_distance, where),
+            force=bool(force),
+        )
+
+
+class BondConstraint(dict):
+    """Boltz-2 covalent bond between two atoms, each ``{"chain_id", "residue_index", "atom_name"}`` (one-based
+    residue; a ligand's single residue is ``1`` and may be omitted)."""
+
+    def __init__(self, atom1: dict | list | tuple, atom2: dict | list | tuple):
+        where = "bond constraint"
+        super().__init__(
+            constraint_type="bond",
+            atom1=_normalize_site(atom1, where=f"{where} atom1", atom_required=True),
+            atom2=_normalize_site(atom2, where=f"{where} atom2", atom_required=True),
+        )
+
+
+_CONSTRAINT_TYPES = {"pocket": PocketConstraint, "contact": ContactConstraint, "bond": BondConstraint}
+
+
+def _plain(value: object) -> object:
+    """Numpy arrays and scalars of a row that went through Arrow, as lists and Python numbers."""
+    if isinstance(value, np.ndarray):
+        return _plain(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain(v) for v in value]
+    return value
+
+
+def normalize_constraints(constraints: list | tuple | None) -> list[dict] | None:
+    """Validate request constraints and return them as plain dicts, or ``None`` when there are none.
+
+    An entry is a :class:`PocketConstraint`, :class:`ContactConstraint` or :class:`BondConstraint`, or a dict with a
+    ``constraint_type`` of ``pocket``, ``contact`` or ``bond`` (or, as in OSS Boltz YAML, one key of that name holding
+    the fields).
+    """
+    if constraints is None:
+        return None
+    constraints = _plain(constraints)
+    if not isinstance(constraints, list | tuple):
+        raise ValueError(f"constraints must be a list, got {type(constraints).__name__}")
+    out: list[dict] = []
+    for i, raw in enumerate(constraints):
+        if not isinstance(raw, dict):
+            raise ValueError(f"constraints[{i}] must be a dict, got {type(raw).__name__}")
+        kind = raw.pop("constraint_type", None)
+        if kind is None:
+            named = [k for k in _CONSTRAINT_TYPES if raw.get(k) is not None]
+            if len(named) != 1 or not isinstance(raw[named[0]], dict):
+                raise ValueError(f"constraints[{i}] needs a 'constraint_type' of {sorted(_CONSTRAINT_TYPES)}")
+            kind = named[0]
+            raw = raw[kind]
+        # Arrow fills absent fields with nulls in both flat and named constraints.
+        fields = {k: v for k, v in raw.items() if v is not None}
+        if kind not in _CONSTRAINT_TYPES:
+            raise ValueError(
+                f"constraints[{i}]: unknown constraint_type {kind!r}, expected one of {sorted(_CONSTRAINT_TYPES)}"
+            )
+        try:
+            out.append(dict(_CONSTRAINT_TYPES[kind](**fields)))
+        except TypeError as e:
+            raise ValueError(f"constraints[{i}] ({kind}): {e}") from e
+    return out or None
+
+
+def _chain_ids_of_polymers(polymers: list | None) -> set[str]:
+    ids: set[str] = set()
+    # ``polymers`` is an array when the request came back from an Arrow batch, so never test it for truth.
+    for poly in () if polymers is None else polymers:
+        chain_id = poly.get("chain_id") if isinstance(poly, dict) else None
+        if chain_id is None:
+            ids.add("A")  # the featurizers name a chain without an id "A"
+        elif isinstance(chain_id, str):
+            ids.add(chain_id)
+        else:
+            ids.update(str(c) for c in chain_id)
+    return ids
+
+
+def _constraint_chain_ids(constraint: dict) -> list[str]:
+    kind = constraint["constraint_type"]
+    if kind == "pocket":
+        return [constraint["binder"], *(c["chain_id"] for c in constraint["contacts"])]
+    if kind == "contact":
+        return [constraint["token1"]["chain_id"], constraint["token2"]["chain_id"]]
+    return [constraint["atom1"]["chain_id"], constraint["atom2"]["chain_id"]]
+
+
 class InputRequest(dict):
+    """One prediction input: polymers and, for Boltz-2, optional pocket, contact and bond ``constraints``.
+
+    ``constraints`` is validated here and stored as plain dicts under the ``constraints`` key, only when given. Every
+    chain a constraint names must be a ``chain_id`` of ``polymers``. Residue and atom names resolve at featurization.
+    """
+
     def __init__(
         self,
         input_id: str | None = None,
         polymers: list[Polymer] | None = None,
+        constraints: list[PocketConstraint | ContactConstraint | BondConstraint | dict] | None = None,
     ):
         super().__init__(
             input_id=input_id,
             polymers=polymers,
         )
+        normalized = normalize_constraints(constraints)
+        if normalized is not None:
+            known = _chain_ids_of_polymers(polymers)
+            for i, constraint in enumerate(normalized):
+                missing = sorted({c for c in _constraint_chain_ids(constraint) if c not in known})
+                if missing:
+                    raise ValueError(
+                        f"constraints[{i}] ({constraint['constraint_type']}) names chain(s) {missing} "
+                        f"that are not a chain_id of any polymer (known: {sorted(known)})"
+                    )
+            self["constraints"] = normalized
 
 
 class MSAParsed(dict):
@@ -847,6 +1105,8 @@ class PolymerParsed(dict):
         msas: list[MSAParsed] | None = None,
         paired_msas: list[MSAParsed] | None = None,
         templates: list[TemplateParsed] | None = None,
+        modifications: list[dict] | None = None,
+        cyclic: bool = False,
     ):
         super().__init__(
             polymer_type=polymer_type.value if isinstance(polymer_type, PolymerType) else polymer_type,
@@ -856,15 +1116,24 @@ class PolymerParsed(dict):
             paired_msas=paired_msas,
             templates=templates,
         )
+        if modifications:
+            self["modifications"] = [dict(m) for m in modifications]
+        if cyclic:
+            self["cyclic"] = True
 
 
 class InputParsed(dict):
+    """Parsed input. ``constraints`` (already validated by :class:`InputRequest`) is set only when given."""
+
     def __init__(
         self,
         input_id: str | None = None,
         polymers: list[PolymerParsed] | None = None,
+        constraints: list[dict] | None = None,
     ):
         super().__init__(input_id=input_id, polymers=polymers)
+        if constraints:
+            self["constraints"] = constraints
 
 
 # Canonical mol-type encoding used by ``FoldingOutput.mol_types``. Producers
@@ -894,6 +1163,7 @@ class FoldingOutput(dict):
         mol_types: np.ndarray | None = None,
         atom_names: np.ndarray | None = None,
         atom_elements: np.ndarray | None = None,
+        atom_token_rank: np.ndarray | None = None,
     ):
         """
         Args:
@@ -957,6 +1227,8 @@ class FoldingOutput(dict):
                 Per-slot element symbol. Writers otherwise derive the element
                 from the first character of the atom name, which is wrong for
                 two-letter elements (CL, FE, MG, ZN, ...).
+            atom_token_rank: (num_res, num_atom_type) integer ndarray, optional
+                Order of occupied slots within each token in the source model.
         """
         super().__init__(
             atom_positions=atom_positions,
@@ -975,6 +1247,8 @@ class FoldingOutput(dict):
             atom_names=atom_names,
             atom_elements=atom_elements,
         )
+        if atom_token_rank is not None:
+            self["atom_token_rank"] = atom_token_rank
 
     def get_score_values(self) -> dict[str, np.ndarray | float | None]:
         """Score fields as stored: arrays for ``plddt`` and ``pae``, floats otherwise.

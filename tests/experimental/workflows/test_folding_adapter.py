@@ -780,6 +780,102 @@ def test_the_extras_of_a_lone_sample_survive_the_flat_row(fold: Callable[..., li
     assert "__extras__" not in only.payload and "__program_metrics__" not in only.payload
 
 
+def test_custom_files_follow_kept_rank_without_changing_candidate_metrics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _skip_model_resolution(monkeypatch)
+    monkeypatch.setattr(FoldingAdapter, "prep_stages", lambda *args: [StatefulStage(fn=_StampSeed)])
+    samples = [{**multi_polymer_folding(), **_extras(i), "ptm": ptm} for i, ptm in enumerate((0.6, 0.4, 0.8))]
+    _stub_engine(monkeypatch, lambda batch: samples[0], lambda batch: samples)
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source="openfold3", compact_confidence=False, all_samples=True, keep_extras=True
+        ),
+        program=SinglePassSpec(metric="ptm", keep=2),
+        stages=FoldingStagesSpec(
+            writer={
+                "output_path": str(tmp_path),
+                "format": "cif",
+                "file_names": {"structure": "{input_id}_pick_{rank}", "scores": None, "confidence": "quality_{stem}"},
+                "write_confidence_summary": True,
+                "confidence_fields": {"gpde": "error", "ptm": "quality"},
+            }
+        ),
+        execution=ExecutionSpec(backend="inline"),
+    )
+    restored = WorkflowConfig.model_validate_json(config.model_dump_json())
+    assert restored == config
+    with build_workflow(restored) as workflow:
+        [result] = workflow.run([_request("req")], random_seeds=[5])
+    assert result.error is None
+    assert [candidate.candidate_id for candidate in result.candidates] == ["req_2", "req_0"]
+    for rank, candidate in enumerate(result.candidates):
+        stem = f"req_pick_{rank}"
+        assert candidate.payload["output_path"] == str(tmp_path / "req" / f"{stem}.cif")
+        assert json.loads(candidate.payload["scores"])["ptm"] == candidate.metrics["ptm"]
+        assert "best_sample_idx" in candidate.metrics
+        summary = Path(json.loads(candidate.payload["artifact_paths"])["confidence"])
+        assert summary == tmp_path / "req" / f"quality_{stem}.json"
+        assert json.loads(summary.read_text()) == {
+            "error": candidate.metrics["gpde"],
+            "quality": candidate.metrics["ptm"],
+        }
+    assert not list(tmp_path.rglob("*_scores.json"))
+
+
+@pytest.mark.parametrize("all_samples", [False, True])
+@pytest.mark.parametrize("save_matrices", [False, True])
+def test_saved_matrices_can_stay_out_of_workflow_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, all_samples: bool, save_matrices: bool
+) -> None:
+    """The public workflow passes writer options through and preserves each candidate's metrics."""
+    _skip_model_resolution(monkeypatch)
+    monkeypatch.setattr(FoldingAdapter, "prep_stages", lambda *args: [StatefulStage(fn=_StampSeed)])
+    samples = [
+        {**multi_polymer_folding(), **_extras(i), "pae": np.full((2, 2), i + 0.5, dtype=np.float32)} for i in range(2)
+    ]
+    _stub_engine(monkeypatch, lambda batch: samples[0], lambda batch: samples)
+    config = WorkflowConfig(
+        engine=FoldingEngineSpec(
+            model_source="openfold3",
+            compact_confidence=False,
+            all_samples=all_samples,
+            keep_extras=True,
+        ),
+        stages=FoldingStagesSpec(
+            writer=WriterStageConfig(
+                format="cif",
+                output_path=str(tmp_path) if save_matrices else None,
+                write_full_pae=True,
+                write_full_pde=True,
+                write_confidence_summary=True,
+                inline_pair_matrices=False,
+            )
+        ),
+        execution=ExecutionSpec(backend="inline"),
+    )
+    with build_workflow(config) as workflow:
+        [result] = workflow.run([_request("req")], random_seeds=[5])
+    assert not result.error
+    assert len(result.candidates) == (2 if all_samples else 1)
+    for i, candidate in enumerate(result.candidates):
+        payload = candidate.payload
+        scores = json.loads(payload["scores"])
+        assert candidate.metrics["gpde"] == payload["extras"]["gpde"] == 7.5 + i
+        if save_matrices:
+            assert scores["pae"] is None and "pde" not in payload["extras"]
+            paths = json.loads(payload["artifact_paths"])
+            for key in ("pae", "pde"):
+                with np.load(paths[key]) as arrays:
+                    np.testing.assert_array_equal(arrays[key], samples[i][key])
+            summary = json.loads(Path(paths["confidence"]).read_text())
+            assert summary["gpde"] == 7.5 + i
+        else:
+            assert "artifact_paths" not in payload
+            assert scores["pae"] == samples[i]["pae"].tolist()
+            assert payload["extras"]["pde"] == samples[i]["pde"].tolist()
+
+
 def test_extras_are_a_setting_of_the_engine_and_the_writer() -> None:
     spec = FoldingEngineSpec(model_source="boltz-2", compact_confidence=False)
     assert "keep_extras" not in spec.folding_engine_kwargs(), "an engine that keeps no extras is built as it was"

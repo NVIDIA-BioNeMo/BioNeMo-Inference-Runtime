@@ -302,6 +302,8 @@ class ParserUDF(StatefulStageUDF):
             msas=msas_parsed,
             paired_msas=paired_msas_parsed,
             templates=templates_parsed,
+            modifications=polymer.get("modifications"),
+            cyclic=bool(polymer.get("cyclic")),
         )
 
     def _parse_input_request(
@@ -333,6 +335,7 @@ class ParserUDF(StatefulStageUDF):
         return InputParsed(
             input_id=input_id,
             polymers=polymers_parsed,
+            constraints=input.get("constraints"),
         )
 
     async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:

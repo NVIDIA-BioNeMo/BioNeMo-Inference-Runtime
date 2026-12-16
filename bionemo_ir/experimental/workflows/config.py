@@ -232,10 +232,16 @@ def _default_workflow_request(candidate: Candidate) -> Any:
     fallback_id = candidate.request_id
     if isinstance(payload, Mapping):
         if "polymers" in payload:
-            return InputRequest(input_id=str(payload.get("input_id") or fallback_id), polymers=payload["polymers"])
+            return InputRequest(
+                input_id=str(payload.get("input_id") or fallback_id),
+                polymers=payload["polymers"],
+                constraints=payload.get("constraints"),
+            )
         if "input_request" in payload and payload["input_request"] is not None:
             raw_req = payload["input_request"]
-            return InputRequest(input_id=fallback_id, polymers=raw_req.get("polymers"))
+            return InputRequest(
+                input_id=fallback_id, polymers=raw_req.get("polymers"), constraints=raw_req.get("constraints")
+            )
         resolved = _coerce_resolved_structure(payload)
         if resolved is not None:
             return resolved_structure_to_input_request(fallback_id, resolved)

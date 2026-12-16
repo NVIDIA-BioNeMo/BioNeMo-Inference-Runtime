@@ -52,6 +52,7 @@ _PIPELINE_ALLOWED = {
         *(
             f"bionemo_ir.models.boltz2.components.{name}"
             for name in (
+                "constraints",
                 "feature_collators",
                 "feature_context",
                 "feature_factory",

@@ -24,6 +24,7 @@ from bionemo_ir.data.features.atom import (
     decode_element_symbols,
     encode_atom_name_chars,
     encode_atom_name_chars_one_hot,
+    folding_atom_layout,
     one_hot_host,
     scatter_flat_atoms_to_folding_layout,
     to_numpy,
@@ -92,6 +93,23 @@ def test_one_hot_host_matches_torch_one_hot(dtype: torch.dtype) -> None:
     assert empty.shape == (0, 119)
     assert empty.dtype == dtype
     assert empty.stride() == (119, 1)
+
+
+def test_reuse_layout_keeps_source_indices_for_overflow_and_skips_padding() -> None:
+    layout = folding_atom_layout(
+        np.array([0, 0, 1, 0, 10]),
+        ["C24", "CA", "N", "", "O"],
+        np.array([1, 1, 1, 0, 1]),
+        2,
+        atom_name_to_index={"CA": 0, "N": 1, "O": 2},
+    )
+    assert layout.names.tolist() == [["CA", "C24", ""], ["", "N", ""]]
+    assert layout.atom_token_rank().tolist() == [[1, 0, 0], [0, 2, 0]]
+    for offset in (0, 100):
+        flat = np.arange(15).reshape(5, 3) + offset
+        np.testing.assert_array_equal(layout.positions(flat)[layout.mask.astype(bool)], flat[[1, 0, 2]])
+    with pytest.raises(ValueError, match="positions must have shape"):
+        layout.positions(np.empty((3, 3)))
 
 
 def test_scatter_flat_atoms_to_folding_layout():

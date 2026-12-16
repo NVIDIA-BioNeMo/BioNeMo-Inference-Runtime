@@ -101,6 +101,8 @@ def test_postprocessor_handles_bfloat16_embeddings_and_ensemble_scalars() -> Non
     assert out["scores"]["affinity_pred_value"] == pytest.approx(1.5, abs=1e-2)
     assert out["scores"]["affinity_probability_binary"] == pytest.approx(0.8, abs=1e-2)
     assert out["scores"]["ptm"] == pytest.approx(0.8, abs=1e-5)
+    # The NIM's ``affinity_pic50`` is ``(6 - affinity_pred_value) * 1.364``.
+    assert out["scores"]["affinity_pic50"] == pytest.approx((6 - 1.5) * 1.364, abs=1e-2)
     assert out["embeddings"]["affinity_embedding"].dtype == np.float32
 
 

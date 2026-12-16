@@ -372,6 +372,8 @@ class Boltz2Config(BaseConfig):
     use_residue_feats_atoms: bool = _Default.use_residue_feats_atoms
     confidence_prediction: bool = True
     skip_run_structure: bool = False
+    # Opt in when the confidence stage needs the sampler's cached blocks released to the driver.
+    release_diffusion_cache: bool = False
     recompute_rel_pos: bool = True
 
     input_embedder: InputEmbedderConfig = InputEmbedderConfig()

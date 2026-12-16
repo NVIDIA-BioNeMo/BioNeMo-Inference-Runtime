@@ -218,6 +218,33 @@ class ScatteredAtoms(NamedTuple):
     elements: np.ndarray
 
 
+class FoldingAtomLayout(NamedTuple):
+    """Atom placement shared by diffusion samples of one structure."""
+
+    num_atoms: int
+    rows: np.ndarray
+    slots: np.ndarray
+    indices: np.ndarray
+    mask: np.ndarray
+    names: np.ndarray
+    elements: np.ndarray
+
+    def positions(self, positions: torch.Tensor | np.ndarray) -> np.ndarray:
+        """Place one sample's flat coordinates in the assigned slots."""
+        flat = to_numpy(positions)
+        if flat.shape != (self.num_atoms, 3):
+            raise ValueError(f"positions must have shape {(self.num_atoms, 3)}, got {flat.shape}")
+        result = np.zeros((*self.mask.shape, 3), dtype=np.float32)
+        result[self.rows, self.slots] = flat[self.indices]
+        return result
+
+    def atom_token_rank(self) -> np.ndarray:
+        """Return the source atom index of each occupied slot."""
+        rank = np.zeros(self.mask.shape, dtype=np.int64)
+        rank[self.rows, self.slots] = self.indices
+        return rank
+
+
 def scatter_flat_atoms_to_folding_layout(
     positions: torch.Tensor | np.ndarray,
     atom_to_token_index: torch.Tensor | np.ndarray,
@@ -257,12 +284,33 @@ def scatter_flat_atoms_to_folding_layout(
             already full. That is unrepresentable in this layout, and losing
             the atom quietly is exactly the failure this function must avoid.
     """
-    flat_positions = to_numpy(positions)
+    layout = folding_atom_layout(
+        atom_to_token_index,
+        atom_names,
+        atom_mask,
+        num_tokens,
+        atom_name_to_index=atom_name_to_index,
+        atom_elements=atom_elements,
+    )
+    return ScatteredAtoms(layout.positions(positions), layout.mask, layout.names, layout.elements)
+
+
+def folding_atom_layout(
+    atom_to_token_index: torch.Tensor | np.ndarray,
+    atom_names: Sequence[str] | np.ndarray,
+    atom_mask: torch.Tensor | np.ndarray,
+    num_tokens: int,
+    *,
+    atom_name_to_index: Mapping[str, int] = ATOM_NAME_TO_FOLDING_INDEX,
+    atom_elements: Sequence[str] | np.ndarray | None = None,
+) -> FoldingAtomLayout:
+    """Assign canonical and overflow slots once for all samples with the same atom topology.
+
+    Arguments follow :func:`scatter_flat_atoms_to_folding_layout` except for the per-sample coordinates.
+    """
     ownership = to_numpy(atom_to_token_index)
     active = to_numpy(atom_mask).astype(bool, copy=False)
     num_atoms = active.shape[0]
-    if flat_positions.shape != (num_atoms, 3):
-        raise ValueError(f"positions must have shape {(num_atoms, 3)}, got {flat_positions.shape}")
     if ownership.shape != (num_atoms,):
         raise ValueError(f"atom_to_token_index must have shape {(num_atoms,)}, got {ownership.shape}")
     if len(atom_names) != num_atoms:
@@ -271,7 +319,6 @@ def scatter_flat_atoms_to_folding_layout(
         raise ValueError(f"atom_elements must contain {num_atoms} entries, got {len(atom_elements)}")
 
     num_atom_types = max(atom_name_to_index.values(), default=-1) + 1
-    atom_positions = np.zeros((num_tokens, num_atom_types, 3), dtype=np.float32)
     output_mask = np.zeros((num_tokens, num_atom_types), dtype=np.float32)
     output_names = np.zeros((num_tokens, num_atom_types), dtype=f"<U{NUM_ATOM_NAME_CHARS}")
     output_elements = np.zeros((num_tokens, num_atom_types), dtype="<U2")
@@ -286,13 +333,7 @@ def scatter_flat_atoms_to_folding_layout(
     # Pass 1 — canonical slots. Done first so that an overflow atom can never
     # squat on a slot a named atom in the same row still needs.
     canonical = in_range & (slot_of >= 0)
-    rows, columns = token_of[canonical], slot_of[canonical]
-    source = active_indices[canonical]
-    atom_positions[rows, columns] = flat_positions[source]
-    output_mask[rows, columns] = 1.0
-    output_names[rows, columns] = name_array[source]
-    if element_array is not None:
-        output_elements[rows, columns] = element_array[source]
+    output_mask[token_of[canonical], slot_of[canonical]] = 1.0
 
     # Pass 2 — the k-th overflow atom of a row, in atom order, takes the row's
     # k-th slot left free by pass 1.
@@ -315,12 +356,8 @@ def scatter_flat_atoms_to_folding_layout(
                 f"atom {str(name_array[atom_index])!r} cannot be placed: token {token_index} already "
                 f"holds {num_atom_types} atoms, the width of the FoldingOutput layout"
             )
-        columns = free_columns[np.cumsum(free_count)[row_of] - free_count[row_of] + rank]
-        atom_positions[rows, columns] = flat_positions[source]
-        output_mask[rows, columns] = 1.0
-        output_names[rows, columns] = name_array[source]
-        if element_array is not None:
-            output_elements[rows, columns] = element_array[source]
+        slot_of[overflow] = free_columns[np.cumsum(free_count)[row_of] - free_count[row_of] + rank]
+        output_mask[rows, slot_of[overflow]] = 1.0
 
     out_of_range = int((~in_range).sum())
     if out_of_range:
@@ -331,7 +368,12 @@ def scatter_flat_atoms_to_folding_layout(
             num_tokens,
         )
 
-    return ScatteredAtoms(atom_positions, output_mask, output_names, output_elements)
+        active_indices, token_of, slot_of = active_indices[in_range], token_of[in_range], slot_of[in_range]
+
+    output_names[token_of, slot_of] = name_array[active_indices]
+    if element_array is not None:
+        output_elements[token_of, slot_of] = element_array[active_indices]
+    return FoldingAtomLayout(num_atoms, token_of, slot_of, active_indices, output_mask, output_names, output_elements)
 
 
 def _lookup_slots(names: np.ndarray, atom_name_to_index: Mapping[str, int]) -> np.ndarray:

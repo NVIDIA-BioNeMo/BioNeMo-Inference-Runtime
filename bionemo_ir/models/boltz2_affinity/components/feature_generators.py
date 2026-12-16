@@ -44,12 +44,15 @@ class Boltz2AffinityTokenFeatureGenerator(FeatureGeneratorBase):
     def __call__(self, batch: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
         del batch
         row = _row(context)
+        options = row.get("inference_options") or {}
         return process_affinity_token_features(
             row["tokens"],
             row["token_bonds"],
             row["structure"],
             override_method="other",
             max_tokens=None,
+            pocket_constraints=options.get("pocket_constraints"),
+            contact_constraints=options.get("contact_constraints"),
         )
 
 

@@ -61,6 +61,24 @@ from .convert import (
 # isort: on
 
 
+def _release_diffusion_cache(device: torch.device) -> bool:
+    """Return the blocks the diffusion stage cached to the driver before the confidence module runs.
+
+    Releasing cached blocks can reduce reserved memory on long inputs. Avoid the allocator
+    synchronization by default, and never issue it during CUDA graph capture.
+
+    Args:
+        device: Device the prediction runs on.
+
+    Returns:
+        Whether the cache was released.
+    """
+    if device.type != "cuda" or torch.cuda.is_current_stream_capturing():
+        return False
+    torch.cuda.empty_cache()
+    return True
+
+
 class Boltz2(nn.Module, OptimizedModuleSetterMixin):
     GRAPH_REGIONS = {
         "trunk": "trunk.graph",
@@ -74,6 +92,7 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         self.model_name = model_name or SupMat.Boltz2
         self.config = config or self.get_pretrained_config(self.model_name)
         self.steering_args = None
+        self._warned_templates_off = False
 
         self.confidence_prediction = self.config.confidence_prediction
         self.skip_run_structure = self.config.skip_run_structure
@@ -492,6 +511,13 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         template_feats = None
         if getattr(self.trunk_config, "use_templates_v2", False) and has_templates:
             template_feats = self.get_module_feed_dict(feed_dict, "template")
+        elif has_templates and "has_templates" in feed_dict and not self._warned_templates_off:
+            # The request carries templates and the model was built without the template module: they do nothing.
+            self._warned_templates_off = True
+            logger.warning(
+                "The request has structural templates, but the model was built with trunk.use_templates_v2=False, "
+                "so they are ignored. Build the model with a config that sets trunk.use_templates_v2=True."
+            )
         # Apply the trunk's own input cast here, so the FP32 accumulator frees now
         # instead of overlapping the whole trunk.
         z_init = z_init.to(self.trunk.dtype)
@@ -553,6 +579,8 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
         # not read by the confidence stage.
         del q, c, atom_enc_bias, atom_dec_bias, token_trans_bias
         del network_condition_kwargs, diffusion_output
+        if self.config.release_diffusion_cache:
+            _release_diffusion_cache(x_pred.device)
 
         feed_dict["frames_idx"] = feed_dict["frames_idx"].squeeze(1)
 

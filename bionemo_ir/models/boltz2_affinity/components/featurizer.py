@@ -33,7 +33,15 @@ from bionemo_ir.data.features.msa import msa_profile
 from bionemo_ir.data.features.rng import _feature_rng, _python_rng, coerce_seed
 from bionemo_ir.data.parsers.a3m import parse_a3m_content
 from bionemo_ir.data.path import resolve_input_path
-from bionemo_ir.data.schemas.basic import FoldingOutput, InputParsed, MSAParsed, Polymer, PolymerParsed, PolymerType
+from bionemo_ir.data.schemas.basic import (
+    FoldingOutput,
+    InputParsed,
+    MSAParsed,
+    Polymer,
+    PolymerParsed,
+    PolymerType,
+    normalize_constraints,
+)
 from bionemo_ir.data.schemas.scoring import ScoringRequest
 from bionemo_ir.hubs.metadata import load_metadata as hubs_load_metadata
 from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
@@ -71,6 +79,8 @@ def process_affinity_token_features(
     structure: Structure,
     override_method: str | None = "other",
     max_tokens: int | None = None,
+    pocket_constraints: list[dict] | None = None,
+    contact_constraints: list[dict] | None = None,
 ) -> dict[str, torch.Tensor]:
     """Build token features for affinity with default ``override_method='other'``."""
     return process_token_features(
@@ -79,6 +89,8 @@ def process_affinity_token_features(
         structure,
         override_method=override_method,
         max_tokens=max_tokens,
+        pocket_constraints=pocket_constraints,
+        contact_constraints=contact_constraints,
     )
 
 
@@ -616,6 +628,8 @@ def _coerce_polymer_parsed(poly: Mapping[str, Any], input_root: Path | None = No
         msas=msas_parsed,
         paired_msas=paired_parsed,
         templates=normalized.get("templates"),
+        modifications=normalized.get("modifications"),
+        cyclic=bool(normalized.get("cyclic")),
     )
 
 
@@ -654,11 +668,16 @@ def _normalize_to_parsed(
         raw.get("affinity_binder") or options.get("binder") or options.get("affinity_binder") or default_affinity_binder
     )
 
+    rec = raw.get("record")
+    source = rec if isinstance(rec, Mapping) else raw
+    request_constraints = normalize_constraints(source.get("constraints") or raw.get("constraints"))
     if isinstance(raw.get("parsed"), Mapping):
         parsed = deepcopy(dict(raw["parsed"]))
+        # Keep the constraints ``parsed`` already carries and add the request's own.
+        merged = list(normalize_constraints(parsed.get("constraints")) or [])
+        merged += [c for c in request_constraints or [] if c not in merged]
+        parsed["constraints"] = merged or None
     else:
-        rec = raw.get("record")
-        source = rec if isinstance(rec, Mapping) else raw
         if binder is None:
             rec_opts = source.get("options") if isinstance(source.get("options"), Mapping) else {}
             binder = source.get("affinity_binder") or rec_opts.get("binder") or rec_opts.get("affinity_binder")
@@ -670,6 +689,8 @@ def _normalize_to_parsed(
             InputParsed(
                 input_id=str(source.get("input_id") or raw.get("example_id") or "scoring"),
                 polymers=polymers_parsed,
+                # The request's pocket, contact and bond constraints condition the affinity trunk too.
+                constraints=request_constraints,
             )
         )
 

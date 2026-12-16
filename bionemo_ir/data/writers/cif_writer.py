@@ -17,6 +17,7 @@ import io
 import string
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from functools import cache
 from itertools import chain, repeat
 from typing import NamedTuple
 
@@ -68,6 +69,34 @@ def _chain_id_from_index(idx: int) -> str:
         if n < 0:
             break
     return out
+
+
+@cache
+def _standard_residue_codes(kind: str) -> frozenset[str]:
+    """Return the component identifiers for the polymer alphabet, including unknowns."""
+    alphabet = _pick_polymer_alphabet(kind)()
+    return frozenset(comp.id for comp in alphabet.values) | {"UNK", "N", "DN", "X"}
+
+
+def _modified_residue_codes(kind: str, entity_seq: list[str], cif_seq: list[str]) -> dict[int, str]:
+    """Find unknown polymer tokens that carry a specific CCD component in the producer's residue names."""
+    # Boltz emits the protein unknown token even for a modified nucleotide.
+    unknown = {"UNK", "X"} if kind == "protein" else {"UNK", "X", "N", "DN"}
+    standard = _standard_residue_codes(kind)
+    return {
+        i: name
+        for i, (short, name) in enumerate(zip(entity_seq, cif_seq, strict=True))
+        if short in unknown and name and name not in standard
+    }
+
+
+def _modified_chem_comp(kind: str, code: str) -> ihm.ChemComp:
+    """A chemical component of a modified residue, which the polymer alphabets do not have."""
+    if kind == "rna":
+        return ihm.RNAChemComp(id=code, code=code, code_canonical="N")
+    if kind == "dna":
+        return ihm.DNAChemComp(id=code, code=code, code_canonical="N")
+    return ihm.LPeptideChemComp(id=code, code=code, code_canonical="X")
 
 
 def _pick_polymer_alphabet(kind: str):
@@ -461,6 +490,8 @@ class CIFWriter(BaseWriter):
         self,
         folding_output: FoldingOutput,
         system_title: str | None = "BioNeMo Inference Runtime Prediction",
+        *,
+        token_order: bool = False,
     ) -> str:
         """Serialise ``folding_output`` to a mmCIF string (and optionally to file).
 
@@ -468,6 +499,7 @@ class CIFWriter(BaseWriter):
             folding_output: Result of the forward pass of a structure
                 prediction network (OpenFold2, Boltz1/2, OpenFold3).
             system_title: Title written into the mmCIF data block.
+            token_order: Use the producer's atom order within each residue when available.
 
         Returns:
             The mmCIF document as a string.
@@ -630,7 +662,7 @@ class CIFWriter(BaseWriter):
         # Entity each. Without this dedup, IHM's ``modelcif.Entity`` rejects
         # the second "Non-polymer ligand subunit" with a Duplicate entity
         # ValueError.
-        polymer_entities: dict[tuple[str, tuple[str, ...]], modelcif.Entity] = {}
+        polymer_entities: dict[tuple[str, tuple[str, ...], tuple[tuple[int, str], ...]], modelcif.Entity] = {}
         nonpoly_entities: dict[tuple[str, ...], modelcif.Entity] = {}
         entities_map: dict[int, modelcif.Entity] = {}
         for c, seq in chain_to_seq.items():
@@ -659,14 +691,19 @@ class CIFWriter(BaseWriter):
             # they're present, because those are not valid alphabet keys
             # (e.g. "ALA" is not in LPeptideAlphabet).
             entity_seq = [_IHM_REMAP.get(r, r) for r in seq]
-            key = (kind, tuple(entity_seq))
+            # A modified residue is an unknown one in ``seq`` and carries its own CCD code in ``residue_names``
+            # (``SEP``, ``PTR``): the entity needs a chemical component of that code, which no alphabet has.
+            modified = _modified_residue_codes(kind, entity_seq, cif_seq)
+            key = (kind, tuple(entity_seq), tuple(modified.items()))
             if key not in polymer_entities:
                 # Protein ``N`` is asparagine; only RNA/DNA may substitute
                 # unknown-nucleotide ChemComps (RNA ``N``, DNA ``DN``).
                 if kind in ("rna", "dna"):
                     ihm_seq = [_UNKNOWN_NUCLEOTIDE_COMPS.get(code, code) for code in entity_seq]
                 else:
-                    ihm_seq = entity_seq
+                    ihm_seq = list(entity_seq)
+                for position, code in modified.items():
+                    ihm_seq[position] = _modified_chem_comp(kind, code)
                 try:
                     polymer_entities[key] = modelcif.Entity(
                         ihm_seq,
@@ -711,7 +748,13 @@ class CIFWriter(BaseWriter):
         # Capture closure state. Atom values stay NumPy scalars: ``ihm``
         # formats those with ``str`` and Python floats with three decimals.
         _atoms = _occupied_atoms(
-            atom_types, atom_positions, atom_mask, b_factors, per_slot_atom_names, per_slot_elements
+            atom_types,
+            atom_positions,
+            atom_mask,
+            b_factors,
+            per_slot_atom_names,
+            per_slot_elements,
+            atom_token_rank=folding_output.get("atom_token_rank") if token_order else None,
         )
         _atom_mask = atom_mask
         _b_factors = b_factors

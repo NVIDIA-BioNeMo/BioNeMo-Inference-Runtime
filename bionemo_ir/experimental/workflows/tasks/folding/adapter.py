@@ -59,7 +59,7 @@ from bionemo_ir.experimental.workflows.overrides import (
 )
 from bionemo_ir.experimental.workflows.processor import build_cpu_stage_map_kwargs, build_engine_stage_map_kwargs
 from bionemo_ir.experimental.workflows.programs.specs import SinglePassSpec
-from bionemo_ir.experimental.workflows.stage import StatefulStage
+from bionemo_ir.experimental.workflows.stage import StageConfigBase, StatefulStage
 from bionemo_ir.experimental.workflows.tasks.folding.engine import FoldingEngine
 from bionemo_ir.experimental.workflows.tasks.folding.extras import EXTRAS_COLUMN, EXTRAS_PAYLOAD_KEY
 from bionemo_ir.experimental.workflows.tasks.folding.stages import (
@@ -418,9 +418,8 @@ def _build_writer_stage(
     return WriterStage(
         fn_constructor_kwargs={
             "mappings": mappings,
-            "output_path": writer_stage_cfg.output_path,
-            "format": writer_stage_cfg.format,
-            **({"extras": True} if engine.keep_extras else {}),
+            "extras": engine.keep_extras,
+            **writer_stage_cfg.model_dump(exclude=set(StageConfigBase.model_fields)),
         },
         map_batches_kwargs=build_cpu_stage_map_kwargs(writer_stage_cfg) if execution.backend == "ray" else {},
         compute_by_rows=writer_stage_cfg.compute_by_rows,

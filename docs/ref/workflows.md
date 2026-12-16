@@ -386,6 +386,97 @@ With `all_samples=True` every sample is a candidate and carries its own
 extras, so a per-sample score needs no state on the postprocessor. The flag is
 off by default, so a default workflow returns what it always did.
 
+### Per-sample files
+
+Configure output once on the writer stage of `build_workflow`. Each kept
+candidate has its own files. This example keeps all samples and saves the
+pair matrices once, outside the JSON payload.
+
+```python
+from bionemo_ir.experimental.workflows import WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import WriterStageConfig
+
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(model_source="boltz-2", all_samples=True, keep_extras=True),
+    stages=FoldingStagesSpec(
+        writer=WriterStageConfig(
+            output_path="predictions",
+            format="cif",
+            write_full_pae=True,
+            write_full_pde=True,
+            write_confidence_summary=True,
+            inline_pair_matrices=False,
+        )
+    ),
+)
+with build_workflow(config) as workflow:
+    results = workflow.run(requests)
+```
+
+The writer lists the files it created in the candidate's
+`payload["artifact_paths"]` JSON string. The `pae` and `pde` paths point to
+float32 NPZ files, with the matrix stored under the same key. A model that
+omits a matrix produces no file for it. The `confidence` path points to a
+JSON summary of finite scores, workflow metrics and available chain tables.
+
+By default the writer also returns PAE in `scores` and, with
+`keep_extras=True`, PDE in `extras`. With `inline_pair_matrices=False`, a saved
+PAE becomes `null` in `scores` and a saved PDE is omitted from `extras`.
+A matrix stays inline when its file is disabled or `output_path` is unset.
+
+By default a single structure uses the request ID. Multiple structures use
+their candidate IDs inside a request directory. To choose different names,
+pass `file_names` to `WriterStageConfig`. For example, this writer saves
+`demo/demo_model_0.cif`, `demo/confidence_demo_model_0.json` and the two
+available matrices for the highest-ranked candidate of request `demo`.
+
+```python
+writer = WriterStageConfig(
+    output_path="predictions",
+    format="cif",
+    file_names={
+        "request_subdir": True,
+        "structure": "{input_id}_model_{rank}",
+        "scores": None,
+        "confidence": "confidence_{stem}",
+        "pae": "pae_{stem}",
+        "pde": "pde_{stem}",
+    },
+    write_full_pae=True,
+    write_full_pde=True,
+    write_confidence_summary=True,
+    confidence_fields={"ptm": "pTM", "iptm": "ipTM", "ranking_score": "rank_score"},
+)
+```
+
+Pass this writer to `FoldingStagesSpec(writer=writer)`. The structure template
+accepts `{input_id}`, `{candidate_id}` and `{rank}`, the zero-based position
+after the program ranks and keeps candidates. In the other templates,
+`{stem}` is the resulting structure name without its extension. The writer
+adds extensions for each format. Use single names without directory
+separators. In a shared directory, include an ID in the structure name
+and `{stem}` in each sidecar name. `request_subdir=True` keeps even a single
+candidate in its request directory. `"scores": None` skips the separate
+scores file. The writer checks for duplicate paths within a request before
+writing any files.
+
+`confidence_fields` controls only the confidence JSON. Pass a list such as
+`["ptm", "iptm", "chains_ptm"]` to retain those names, or map source names
+to output names as above. The writer accepts scalar model scores, workflow
+metrics and nested numeric tables. It omits missing and non-finite values.
+Omit `confidence_fields` to include all available numeric fields and tables.
+A finite model score takes precedence over a metric with the same name.
+These options leave the returned `scores`, `extras` and candidate metrics
+unchanged.
+
+Set `cif_atom_order="token"` to follow the producer's atom order within
+each residue when available. PDB output always keeps canonical slot order.
+
+Boltz rounds pair matrices to three decimals by default. Set
+`engine_kwargs={"postprocessor_config": {"pair_matrix_decimals": None}}`
+on the folding engine to save the original float32 values.
+
 `build_workflow`, described next, drives `FoldingEngine` through
 `FoldingAdapter` and `ProgramStage`.
 
@@ -452,6 +543,17 @@ variants, or docking poses:
   (Boltz-2 affinity returns arrays of shape `(1, 384)`), in
   `candidate.payload["extras"]`, as they are. The scores stay the metrics.
   Without the flag the engine keeps the scalar scores alone.
+
+Per-request settings of `boltz-2-affinity` ride on `runtime_args`
+(`Workflow.run(..., overrides={"runtime_args": {...}})`): `num_sampling_steps`
+and `diffusion_samples` set the affinity sampling, and
+`affinity_mw_correction=True` adds the molecular-weight correction to
+`affinity_pred_value` for that request. Without it the engine follows
+`engine_kwargs["affinity_mw_correction"]`. The model returns the ensemble value
+and the two ensemble members (`affinity_pred_value`, `affinity_pred_value1`,
+`affinity_pred_value2`, and the `affinity_probability_binary*` pair) as scores,
+and the three `affinity_embedding*` arrays as extras. `affinity_pic50`,
+`(6 - affinity_pred_value) * 1.364`, is a score too.
 
 `ScoringAdapter` registers under `"scoring"`. `EngineScorerSpec` also accepts a
 registered scoring `model_source` directly, so `BestOfN`, `Rescore`, or
@@ -709,7 +811,8 @@ They keep what a replay needs as scalar columns of the first candidate:
 as the candidate's `provenance["seed"]`, `["rng_mode"]` and `["sampling_seed"]`.
 A flat row has no conditioning record, so its candidate has none.
 
-The folding writer writes every structure the program kept. A request that kept
+The folding writer writes every structure the program kept. With the
+[default file names](#per-sample-files), a request that kept
 one is named after it (`<id>.<ext>` and `<id>_scores.json`), whatever the id of
 its candidate. One that kept several gets a directory, best first:
 `<id>/<candidate id>.<ext>` and `<id>/<candidate id>_scores.json`, each file

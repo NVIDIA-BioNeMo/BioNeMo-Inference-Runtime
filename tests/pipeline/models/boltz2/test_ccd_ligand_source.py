@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import pickle
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from rdkit import Chem
 
+from bionemo_ir.data.schemas import BondConstraint, ContactConstraint, PocketConstraint
 from bionemo_ir.models.boltz1.components.feature_context import Boltz1ContextGenerator
 from bionemo_ir.models.boltz2.components import feature_context
 from bionemo_ir.models.boltz2.components.feature_context import Boltz2ContextGenerator
@@ -70,6 +72,19 @@ def test_boltz2_loads_ccd_ligand_from_mol_dir(stores: tuple[Path, Path]) -> None
     assert bond_types == {bond_type_ids["AROMATIC"]}
 
 
+def test_component_is_read_once_and_mutations_stay_in_one_request(stores: tuple[Path, Path]) -> None:
+    """Load each CCD component once and isolate molecule mutations to the request that made them."""
+    ccd_path, mol_dir = stores
+    generator = Boltz2ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir)
+    with patch.object(feature_context, "load_component_mol", wraps=feature_context.load_component_mol) as load:
+        molecule = generator._load_ccd_ligands(_PARSED)["BNZ"]
+        molecule.SetProp("request_only", "first")
+        first, second = generator(_PARSED), generator(_PARSED)
+        assert sum(call.args[1] == "BNZ" for call in load.call_args_list) == 1
+    assert first["molecules"]["BNZ"] == second["molecules"]["BNZ"]
+    assert not generator._load_ccd_ligands(_PARSED)["BNZ"].HasProp("request_only")
+
+
 def test_boltz1_keeps_ccd_ligand_from_ccd_pkl(stores: tuple[Path, Path]) -> None:
     ccd_path, mol_dir = stores
     bond_types = _bond_types(Boltz1ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir))
@@ -91,3 +106,23 @@ def test_boltz2_falls_back_to_ccd_pkl_when_ligand_absent_from_mol_dir(stores: tu
     bond_types = {int(b["type"]) for b in context["structure"]["bonds"]}
     assert bond_types == {bond_type_ids["SINGLE"], bond_type_ids["DOUBLE"]}
     assert "BNZ" in context["molecules"]
+
+
+def test_only_boltz2_applies_request_constraints(stores: tuple[Path, Path]) -> None:
+    """Boltz-2 applies pocket, contact and bond constraints. Boltz-1 ignores them."""
+    ccd_path, mol_dir = stores
+    parsed = {
+        "polymers": [{"polymer_type": "ccd_ligand", "chain_id": ["A", "B"], "sequence": "BNZ"}],
+        "constraints": [
+            BondConstraint(["A", "C1"], ["B", "C1"]),
+            ContactConstraint(["A", "C2"], ["B", "C2"]),
+            PocketConstraint("A", [["B", "C3"]]),
+        ],
+    }
+    boltz1 = Boltz1ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir)(parsed)
+    boltz2 = Boltz2ContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir)(parsed)
+
+    assert "inference_options" not in boltz1
+    assert all(bond["type"] != bond_type_ids["COVALENT"] for bond in boltz1["structure"]["bonds"])
+    assert set(boltz2["inference_options"]) == {"contact_constraints", "pocket_constraints"}
+    assert sum(bond["type"] == bond_type_ids["COVALENT"] for bond in boltz2["structure"]["bonds"]) == 1

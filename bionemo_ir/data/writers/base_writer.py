@@ -90,6 +90,7 @@ def _occupied_atoms(
     b_factors: np.ndarray,
     names: np.ndarray | None,
     elements: np.ndarray | None,
+    atom_token_rank: np.ndarray | None = None,
 ) -> _OccupiedAtoms:
     """Gather occupied slots with producer atom identity.
 
@@ -100,9 +101,13 @@ def _occupied_atoms(
         b_factors: Per-slot B factors, shaped ``[R, A]``.
         names: Optional producer names, shaped ``[R, A]``.
         elements: Optional element symbols, shaped ``[R, A]``.
+        atom_token_rank: Optional source order within each row, shaped ``[R, A]``.
     """
     width = min(len(atom_types), positions.shape[1], mask.shape[1], b_factors.shape[1])
     rows, slots = np.nonzero(~(mask[:, :width] < 0.5))
+    if atom_token_rank is not None:
+        # Rows are already grouped. Reorder only occupied slots, retaining canonical slot identity.
+        slots = slots[np.lexsort((np.asarray(atom_token_rank)[rows, slots], rows))]
     atom_names = np.asarray(atom_types[:width], dtype=str)[slots]
     if names is not None:
         given = np.asarray(names, dtype=str)[rows, slots]

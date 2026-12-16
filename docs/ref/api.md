@@ -226,6 +226,76 @@ smiles = InputRequest(
 )
 ```
 
+### Modified residues and cyclic polymers
+
+For Boltz-2, `Polymer` accepts `modifications=[{"ccd": "SEP", "position": 5}]`
+and `cyclic=True` on protein, RNA and DNA chains. Positions are one-based.
+The structure uses the CCD component at that position and the MSA keeps the
+original letter. Boltz-2 treats MSE as methionine. It removes leaving groups
+from modified residues by default. Set `metadata["drop_leaving_atoms"] = False`
+to retain them. A cyclic chain sets `cyclic_period` to its length.
+
+`Boltz2ContextGenerator` reads each alignment in full by default. To limit
+the number of input rows, including the query, pass `max_msa_seqs` to the
+constructor or set `metadata["max_msa_seqs"]`. The constructor argument
+takes precedence. The Boltz-2 NIM defaults to 4096 input rows.
+The featurizer has a separate limit of 8192 rows. `boltz-2-affinity`
+ignores `max_msa_seqs` and reads the full alignment.
+
+Templates require `trunk.use_templates_v2=True`. Otherwise the model warns
+once and ignores the templates.
+
+Boltz-2 normally reuses the GPU allocator's cached blocks between diffusion
+and confidence scoring. For long inputs, set
+`Boltz2Config(release_diffusion_cache=True)` to return unused blocks to the
+driver before scoring. This can reduce reserved memory at the cost of an
+allocator synchronization. The option has no effect during graph capture.
+
+### Boltz-2 constraints
+
+Boltz-2 folding and affinity scoring read the optional `constraints` list
+on `InputRequest`. Use one-based residue indices for polymers and
+`atom_name` for ligand atoms.
+
+- `PocketConstraint(binder, contacts, max_distance=6.0, force=False)`: the
+  `binder` chain should sit within `max_distance` angstrom of every contact.
+  Each contact is `{"chain_id": "A", "residue_index": 88}` for a polymer
+  residue or `{"chain_id": "B", "atom_name": "C1"}` for a ligand atom.
+- `ContactConstraint(token1, token2, max_distance=6.0, force=False)`: two sites
+  in the contact form above.
+- `BondConstraint(atom1, atom2)`: a covalent bond between two atoms, each
+  `{"chain_id": "A", "residue_index": 97, "atom_name": "SG"}`. A ligand atom
+  needs no `residue_index`.
+
+```python
+from bionemo_ir.data.schemas import InputRequest, PocketConstraint, Polymer
+
+request = InputRequest(
+    input_id="pocket_demo",
+    polymers=[
+        Polymer(chain_id="A", sequence="ACDEFGHIK"),
+        Polymer(polymer_type="ccd_ligand", chain_id="B", sequence="BNZ"),
+    ],
+    constraints=[
+        PocketConstraint(binder="B", contacts=[{"chain_id": "A", "residue_index": r} for r in (3, 5, 7)]),
+    ],
+)
+```
+
+The request also accepts dictionaries such as
+`{"constraint_type": "pocket", "binder": "B", "contacts": [...]}`, or the OSS
+YAML shape `{"pocket": {"binder": "B", "contacts": [["A", 88]]}}`.
+`InputRequest` checks the types and that every named chain is a `chain_id` of
+`polymers`. Residue and atom names resolve when the structure is built, and an
+unknown one fails the request with its name.
+
+A pocket or a contact sets `contact_conditioning` and `contact_threshold`, and a
+bond sets `token_bonds` and `type_bonds`, both as OSS Boltz-2 does. `force` adds
+the atom pairs of the contact potential. It acts only when the engine runs with
+steering (`runtime_args={"steering_args": BoltzSteeringParams()}`).
+`boltz-2-affinity` applies the same constraints to its own trunk, with `force`
+off because the affinity run never steers.
+
 Same shape in JSON (`smiles_demo.json` / `R1117v2.json` in that sample
 dir; there is no bundled DNA JSON — DNA is the RNA shape with ACGT):
 
@@ -674,12 +744,15 @@ The writer is the terminal stage (`update_row=False`). Each output row:
 | `model_inference_time` | `float`       | Present when `profile_inference=True`                                            |
 | `__inference_error__`  | `dict`        | `{error_msg, traceback}` when `should_continue_on_error=True` and the row failed |
 
-`scores` includes pLDDT / pTM / ipTM / PAE when the model produces them, and
-nothing else: extras that some models keep on the output, such as Boltz-2's
-`confidence_score`, `complex_plddt`, `ligand_iptm` and `pde`, are not written.
+`scores` holds the standard pLDDT, pTM, ipTM, PAE and maximum PAE fields.
+Set `FoldingEngineSpec(keep_extras=True)` to receive model-specific outputs
+such as `confidence_score` and `pde` in the candidate's `payload["extras"]`.
 
-A sidecar `{id}_scores.json` is written next to the structure when
-`output_path` is set.
+By default the writer saves `{id}_scores.json` next to the structure when
+`output_path` is set. Use `WriterStageConfig.file_names` to customize file names
+or skip this file. Use `confidence_fields` to select or rename fields in a
+separate confidence summary. See
+[Per-sample files](workflows.md#per-sample-files).
 
 A workflow row adds `__considered__`, `__program_metrics__` and the seed columns
 `random_seed`, `rng_mode` and `sampling_seed`. A request whose program kept

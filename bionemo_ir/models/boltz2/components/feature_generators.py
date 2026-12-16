@@ -88,6 +88,7 @@ class Boltz2TokenFeatureGenerator(FeatureGeneratorBase):
         token_bonds = row["token_bonds"]
         from .gpu_features import boltz2_gpu_compact_enabled
 
+        options = row.get("inference_options") or {}
         return process_token_features(
             tokens,
             token_bonds,
@@ -95,6 +96,8 @@ class Boltz2TokenFeatureGenerator(FeatureGeneratorBase):
             override_method=None,
             max_tokens=None,
             compact=boltz2_gpu_compact_enabled(),
+            pocket_constraints=options.get("pocket_constraints"),
+            contact_constraints=options.get("contact_constraints"),
         )
 
 
@@ -240,4 +243,11 @@ class Boltz2ContactConstraintFeatureGenerator(FeatureGeneratorBase):
         batch: dict[str, torch.Tensor],
         context: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
-        return process_contact_feature_constraints()
+        row = _row(context)
+        options = row.get("inference_options") or {}
+        return process_contact_feature_constraints(
+            tokens=row.get("tokens"),
+            structure=row.get("structure"),
+            pocket_constraints=options.get("pocket_constraints"),
+            contact_constraints=options.get("contact_constraints"),
+        )

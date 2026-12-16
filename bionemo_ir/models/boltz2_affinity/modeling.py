@@ -129,7 +129,16 @@ class Boltz2Affinity(Boltz2, OptimizedModuleSetterMixin):
         max_parallel_samples: int | None = None,
         steering_args: BoltzSteeringParams | None = None,
         sampling_seed: int | None = None,
+        affinity_mw_correction: bool | None = None,
     ) -> dict[str, torch.Tensor]:
+        """Predict the affinity of the binder ligand of ``feed_dict``.
+
+        Args:
+            affinity_mw_correction: Add the molecular-weight correction to ``affinity_pred_value`` (OSS
+                ``--affinity_mw_correction``). ``None`` takes ``config.affinity_mw_correction``. Set per request
+                through ``runtime_args`` to switch it without rebuilding the model. ``True`` needs ``affinity_mw`` in
+                ``feed_dict``, which the affinity featurizer computes from the ligand.
+        """
         if steering_args is not None:
             steering_args.physical_guidance_update = False
             steering_args.contact_guidance_update = False
@@ -196,7 +205,16 @@ class Boltz2Affinity(Boltz2, OptimizedModuleSetterMixin):
 
         affinity_pred_value = torch.concat(affinity_pred_values).mean()
         affinity_probability_binary = torch.concat(affinity_probabilities).mean()
-        if getattr(self.config, "affinity_mw_correction", False) and "affinity_mw" in feed_dict:
+        apply_mw_correction = (
+            bool(getattr(self.config, "affinity_mw_correction", False))
+            if affinity_mw_correction is None
+            else bool(affinity_mw_correction)
+        )
+        if apply_mw_correction and "affinity_mw" not in feed_dict:
+            if affinity_mw_correction:
+                raise ValueError("affinity_mw_correction needs 'affinity_mw' in the features; none was computed")
+            apply_mw_correction = False
+        if apply_mw_correction:
             raw_mw = feed_dict["affinity_mw"]
             if isinstance(raw_mw, torch.Tensor):
                 mw_tensor = raw_mw.reshape(-1)[0].to(device=affinity_pred_value.device, dtype=affinity_pred_value.dtype)

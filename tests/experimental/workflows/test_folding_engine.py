@@ -321,6 +321,18 @@ def test_a_confidence_wins_a_name_that_an_extra_shares() -> None:
     assert candidate.metrics == {"ptm": 0.8, "plddt_mean": 20.0}
 
 
+def test_matrix_extras_round_trip_finite_and_nonfinite_values() -> None:
+    import json
+
+    matrix = np.array([[0.123456789, -0.0, 1e-19], [np.nan, np.inf, -np.inf]], dtype=np.float32)
+    encoded = extras_json({"custom_matrix": matrix, "chain": {"0": 0.25}})
+    assert encoded is not None
+    decoded = json.loads(encoded)
+    np.testing.assert_array_equal(decoded["custom_matrix"], matrix.astype(np.float64))
+    assert np.signbit(decoded["custom_matrix"][0][1])
+    assert decoded["chain"] == {"0": 0.25}
+
+
 def test_extras_json_handles_non_dict_mappings() -> None:
     import json
     from types import MappingProxyType

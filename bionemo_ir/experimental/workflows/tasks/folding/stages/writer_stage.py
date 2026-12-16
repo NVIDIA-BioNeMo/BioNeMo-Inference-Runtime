@@ -15,7 +15,6 @@
 
 import json
 import math
-import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
@@ -30,9 +29,10 @@ from bionemo_ir.data.writers import CIFWriter, PDBWriter, _text
 from bionemo_ir.experimental.workflows.candidates import PROVENANCE_COLUMNS, TIMING_COLUMNS
 from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
 from bionemo_ir.experimental.workflows.tasks.folding.extras import EXTRAS_COLUMN, extras_json
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import FoldingFileNames
 
 _SUPPORTED_FORMATS = {"pdb", "cif"}
-_EXT_MAP = {"pdb": ".pdb", "cif": ".cif"}
+_RUN_COLUMNS = frozenset((*TIMING_COLUMNS, *PROVENANCE_COLUMNS.values()))
 
 
 def normalize_writer_formats(raw: Any, *, label: str = "writer_format") -> list[str]:
@@ -104,16 +104,31 @@ def _encode_rounded_float32_array(values: np.ndarray) -> str:
     return _encode_float_array(scaled)
 
 
+def _finite_metrics(metrics: Mapping[str, Any] | None) -> dict[str, float]:
+    return {
+        str(key): float(value)
+        for key, value in (metrics or {}).items()
+        if isinstance(value, int | float | np.integer | np.floating)
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    }
+
+
+def _confidence_values(values: Mapping[str, object]) -> dict[str, object]:
+    """Keep finite scores and nonempty numeric tables, omitting arrays and missing values."""
+    result: dict[str, object] = dict(_finite_metrics(values))
+    for key, value in values.items():
+        if isinstance(value, Mapping) and (table := _confidence_values(value)):
+            result[str(key)] = table
+    return result
+
+
 def program_metrics_json(metrics: Mapping[str, Any] | None) -> str | None:
     """Return the finite scalar ``metrics`` a program added to a candidate as JSON, or ``None`` when it added none.
 
     This is the ``__program_metrics__`` column of a flat row: a string, so Arrow types it the same for every row.
     """
-    finite = {
-        str(key): float(value)
-        for key, value in (metrics or {}).items()
-        if isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(float(value))
-    }
+    finite = _finite_metrics(metrics)
     return json.dumps(finite) if finite else None
 
 
@@ -214,8 +229,29 @@ class WriterUDF(StatefulStageUDF):
         format: str | list[str] | None = "pdb",
         output_path: str | None = None,
         extras: bool = False,
+        write_full_pae: bool = False,
+        write_full_pde: bool = False,
+        inline_pair_matrices: bool = True,
+        write_confidence_summary: bool = False,
+        file_names: FoldingFileNames | dict[str, object] | None = None,
+        confidence_fields: list[str] | dict[str, str] | None = None,
+        cif_atom_order: str = "slot",
     ):
         super().__init__(compute_by_rows, drop_keys, expected_input_keys, update_row)
+        if cif_atom_order not in ("slot", "token"):
+            raise ValueError(f"unknown cif_atom_order {cif_atom_order!r}")
+        self.file_names = FoldingFileNames.model_validate(file_names if file_names is not None else {})
+        self.confidence_fields = (
+            {key: key for key in confidence_fields} if isinstance(confidence_fields, list) else confidence_fields
+        )
+        self.cif_atom_order = cif_atom_order
+        self.matrix_files: dict[str, str] = {}
+        if write_full_pae:
+            self.matrix_files["pae"] = self.file_names.pae
+        if write_full_pde:
+            self.matrix_files["pde"] = self.file_names.pde
+        self.inline_pair_matrices = inline_pair_matrices
+        self.write_confidence_summary = write_confidence_summary
         self.formats: list[str] = normalize_writer_formats(format or "pdb", label="format")
         self.mappings = mappings
         self.output_path = output_path
@@ -276,36 +312,6 @@ class WriterUDF(StatefulStageUDF):
             return CIFWriter(res_type_mapping=res_type_mapping, atom_type_mapping=atom_type_mapping)
         raise ValueError(f"Invalid format: {fmt}")
 
-    def _resolve_path(self, row: dict[str, Any], row_id: Any, suffix: str) -> str | None:
-        """Resolve one output destination inside the configured output directory.
-
-        Record identifiers come from user input and may contain ``..`` segments
-        or an absolute path, either of which would place the file outside the
-        output directory, so the resolved destination is checked against the
-        resolved output root.
-
-        Args:
-            row: Row being written, used for the fallback batch-index name.
-            row_id: Record identifier, or a falsy value to name the file by
-                batch index instead.
-            suffix: Extension or scores-file suffix to append to the name.
-
-        Returns:
-            The destination path, or ``None`` when no output directory is set.
-
-        Raises:
-            ValueError: The destination resolves outside the output directory.
-        """
-        if not self.output_path:
-            return None
-
-        output_dir = Path(self.output_path)
-        filename = f"{row_id if row_id else row[self.IDX_IN_BATCH_COLUMN]}{suffix}"
-        output_path = output_dir / filename
-        if not output_path.resolve().is_relative_to(output_dir.resolve()):
-            raise ValueError("Output path escapes output directory")
-        return str(output_path)
-
     def _row_formats(self, row: Mapping[str, Any]) -> list[str]:
         """Return the formats to write for ``row``: its per-request ``writer_format`` override, else the configured ones."""
         raw = row.get(WRITER_FORMAT_COLUMN)
@@ -314,28 +320,55 @@ class WriterUDF(StatefulStageUDF):
         decoded = json.loads(raw) if isinstance(raw, str) else raw
         return normalize_writer_formats(decoded)
 
-    def _validate_candidate_paths(self, base: str, stems: Sequence[str], formats: Sequence[str]) -> None:
-        """Ensure every candidate stem stays inside the request's subdirectory before writing any file."""
+    def _output_paths(self, request: str, candidates: Sequence[str], formats: Sequence[str]) -> list[dict[str, str]]:
+        """Plan and check all destinations before writing the first candidate, including optional files."""
         if not self.output_path:
-            return
-        output_dir = Path(self.output_path).resolve()
-        request_dir = (Path(self.output_path) / base).resolve()
-        if not request_dir.is_relative_to(output_dir):
+            return [{} for _ in candidates]
+
+        root = Path(self.output_path)
+        templates = self.file_names
+        input_id = Path(request).name
+        several = len(candidates) > 1
+        directory = root / (request if templates.request_subdir or several else Path(request).parent)
+        resolved = directory.resolve()
+        if not input_id or input_id == ".." or not resolved.is_relative_to(root.resolve()):
             raise ValueError("Output path escapes output directory")
-        suffixes = (*(_EXT_MAP[fmt] for fmt in formats), "_scores.json")
-        for stem in stems:
-            if stem in ("", ".", "..") or any(sep in stem for sep in ("/", "\\", os.sep)):
-                raise ValueError(f"Output path escapes output directory: invalid candidate id {stem!r}")
-            for suffix in suffixes:
-                target = (request_dir / f"{stem}{suffix}").resolve()
-                if not target.is_relative_to(request_dir) or target.parent != request_dir:
+
+        outputs = []
+        seen: set[Path] = set()
+        for rank, candidate in enumerate(candidates):
+            if several and (candidate in ("", ".", "..") or "/" in candidate or "\\" in candidate):
+                raise ValueError(f"Output path escapes output directory: invalid candidate id {candidate!r}")
+            stem = candidate if several else input_id
+            if templates.structure is not None:
+                stem = templates.structure.format(input_id=input_id, candidate_id=candidate, rank=rank)
+            if stem in ("", ".", "..") or "/" in stem or "\\" in stem:
+                raise ValueError(f"Output path escapes output directory: invalid file stem {stem!r}")
+            names = {fmt: f"{stem}.{fmt}" for fmt in formats}
+            if templates.scores is not None:
+                names["scores"] = templates.scores.format(stem=stem) + ".json"
+            if self.write_confidence_summary:
+                names["confidence"] = templates.confidence.format(stem=stem) + ".json"
+            for key, template in self.matrix_files.items():
+                names[key] = template.format(stem=stem) + ".npz"
+
+            paths = {key: directory / name for key, name in names.items()}
+            for path in paths.values():
+                target = path.resolve()
+                if target.parent != resolved:
                     raise ValueError("Output path escapes output directory")
+                if target in seen:
+                    raise ValueError(f"Duplicate output path: {path}")
+                seen.add(target)
+            outputs.append({key: str(path) for key, path in paths.items()})
+        directory.mkdir(parents=True, exist_ok=True)
+        return outputs
 
     async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:
         """Write every kept structure in every configured format, plus its scores.
 
-        One kept structure is named after its request (``<id>.<ext>``, ``<id>_scores.json``), whatever the id of its
-        candidate. Several are named by candidate, best first, in a directory of the request
+        By default one kept structure is named after its request (``<id>.<ext>``, ``<id>_scores.json``), whatever the id
+        of its candidate. Several are named by candidate, best first, in a directory of the request
         (``<id>/<candidate id>.<ext>``, ``<id>/<candidate id>_scores.json``), and each file equals what a lone write
         of that candidate produces. The row keeps the first candidate's columns at the top level, and a request that
         kept several adds ``__candidates__``, a JSON string with one ``{candidate_id, provenance, payload}`` entry per
@@ -355,33 +388,32 @@ class WriterUDF(StatefulStageUDF):
             raise ValueError("the folding writer has no structure to write: the program kept none")
         row_id = row.get(self.RECORD_ID_IN_BATCH_COLUMN)
         formats = self._row_formats(row)
+        request = str(row_id or row.get(self.IDX_IN_BATCH_COLUMN, "0"))
         entries: list[dict[str, Any]] = []
         if kept is None or len(kept) == 1:
-            result = self._write_one(row, row, row_id, formats)
-            if kept is not None:
+            entry = kept[0] if kept else None
+            candidate = str(entry.get("candidate_id", request)) if entry else request
+            [paths] = self._output_paths(request, [candidate], formats)
+            result = self._write_one(entry["payload"] if entry else row, formats, paths, entry)
+            if entry:
                 extra_provenance = {
                     key: value
-                    for key, value in (kept[0].get("provenance") or {}).items()
+                    for key, value in (entry.get("provenance") or {}).items()
                     if key not in PROVENANCE_COLUMNS
                 }
                 if extra_provenance:
                     result["__provenance__"] = json.dumps(extra_provenance)
-                if self.extras and (extras := extras_json(kept[0]["payload"])):
-                    result[EXTRAS_COLUMN] = extras
         else:
-            stems = [str(entry["candidate_id"]) for entry in kept]
-            if len(set(stems)) != len(stems):
+            candidate_ids = [str(entry["candidate_id"]) for entry in kept]
+            if len(set(candidate_ids)) != len(candidate_ids):
                 raise ValueError(
-                    f"the folding writer names each file by its candidate, and the program repeated one: {stems}"
+                    f"the folding writer requires unique candidate IDs, the program repeated one: {candidate_ids}"
                 )
-            base = str(row_id or row.get(self.IDX_IN_BATCH_COLUMN, "0"))
-            self._validate_candidate_paths(base, stems, formats)
-            for stem, entry in zip(stems, kept, strict=True):
-                written = self._write_one(entry["payload"], row, f"{base}/{stem}", formats)
+            destinations = self._output_paths(request, candidate_ids, formats)
+            for entry, paths in zip(kept, destinations, strict=True):
+                written = self._write_one(entry["payload"], formats, paths, entry)
                 if metrics := program_metrics_json(entry["metrics"]):
                     written["__program_metrics__"] = metrics
-                if self.extras and (extras := extras_json(entry["payload"])):
-                    written[EXTRAS_COLUMN] = extras
                 entries.append(
                     {"candidate_id": entry["candidate_id"], "provenance": entry["provenance"], "payload": written}
                 )
@@ -395,16 +427,14 @@ class WriterUDF(StatefulStageUDF):
         return result
 
     def _write_one(
-        self, source: Mapping[str, Any], row: dict[str, Any], row_id: Any, formats: Sequence[str]
+        self,
+        source: Mapping[str, Any],
+        formats: Sequence[str],
+        paths: Mapping[str, str],
+        entry: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
-        """Write one structure in every configured format, plus its scores, and return the columns that describe it.
-
-        Args:
-            source: The folding output to write: the row itself for one structure, or a candidate's payload.
-            row: The row being written, which names the batch-index fallback for the file name.
-            row_id: Name of the files, relative to the output directory: the record id, or ``record/candidate``.
-            formats: The formats to write, the first being the primary one.
-        """
+        """Serialize one prediction using the paths planned for its request."""
+        file_only = self.matrix_files if paths and not self.inline_pair_matrices else ()
         chain_indices = source.get("chain_indices")
         if chain_indices is None:
             residue_indices = source.get("residue_indices")
@@ -418,26 +448,22 @@ class WriterUDF(StatefulStageUDF):
                 b_factors = np.zeros_like(atom_mask, dtype=np.float32)
 
         record = FoldingOutput(
-            atom_positions=source.get("atom_positions", None),
-            residue_types=source.get("residue_types", None),
-            atom_mask=source.get("atom_mask", None),
-            residue_indices=source.get("residue_indices", None),
+            atom_positions=source.get("atom_positions"),
+            residue_types=source.get("residue_types"),
+            atom_mask=source.get("atom_mask"),
+            residue_indices=source.get("residue_indices"),
             b_factors=b_factors,
             chain_indices=chain_indices,
-            plddt=source.get("plddt", None),
-            ptm=source.get("ptm", None),
-            iptm=source.get("iptm", None),
-            pae=source.get("pae", None),
-            max_pae=source.get("max_pae", None),
-            residue_names=source.get("residue_names", None),
-            mol_types=source.get("mol_types", None),
-            # Ligand atoms whose names fall outside the ``AtomTypes`` vocabulary
-            # sit in overflow slots, so the slot's canonical name is unrelated to
-            # the atom. Dropping these two here made every such atom inherit its
-            # slot name, which collides inside a residue ("Multiple atoms with
-            # same atom_id") and loses the element.
-            atom_names=source.get("atom_names", None),
-            atom_elements=source.get("atom_elements", None),
+            plddt=source.get("plddt"),
+            ptm=source.get("ptm"),
+            iptm=source.get("iptm"),
+            pae=None if "pae" in file_only else source.get("pae"),
+            max_pae=source.get("max_pae"),
+            residue_names=source.get("residue_names"),
+            mol_types=source.get("mol_types"),
+            atom_names=source.get("atom_names"),
+            atom_elements=source.get("atom_elements"),
+            atom_token_rank=source.get("atom_token_rank"),
         )
         output_paths: dict[str, str | None] = {}
         primary_raw: str | None = None
@@ -445,14 +471,13 @@ class WriterUDF(StatefulStageUDF):
         scores = _PendingScores(self._encode_scores, record)
         try:
             for fmt in formats:
-                ext = _EXT_MAP[fmt]
-                out_path = self._resolve_path(row, row_id, ext)
-                if out_path:
-                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-
+                out_path = paths.get(fmt)
                 writer = self._create_writer(fmt)
                 writer.set_output_path(out_path)
-                raw = writer.write(record)
+                if fmt == "cif" and self.cif_atom_order == "token":
+                    raw = writer.write(record, token_order=True)
+                else:
+                    raw = writer.write(record)
 
                 output_paths[fmt] = out_path
                 if primary_raw is None:
@@ -463,20 +488,53 @@ class WriterUDF(StatefulStageUDF):
 
         scores_json = scores.result()
 
-        score_path = self._resolve_path(row, row_id, "_scores.json")
-
-        if score_path:
+        if score_path := paths.get("scores"):
             with open(score_path, "w") as f:
                 f.write(scores_json)
 
         primary_path = output_paths.get(formats[0])
-        return {
+        written = {
             "output_path": primary_path,
             "output_paths": json.dumps(output_paths),
             "format": formats[0],
             "output_raw": primary_raw,
             "scores": scores_json,
         }
+        if artifacts := self._write_artifacts(source, paths, entry.get("metrics") if entry else None):
+            written["artifact_paths"] = json.dumps(artifacts)
+        if self.extras and entry is not None and (extras := extras_json(source, exclude=file_only)):
+            written[EXTRAS_COLUMN] = extras
+        return written
+
+    def _write_artifacts(
+        self, source: Mapping[str, Any], paths: Mapping[str, str], metrics: Mapping[str, Any] | None
+    ) -> dict[str, str]:
+        """Save requested matrices without compression and report only files actually written."""
+        artifacts = {}
+        for key in self.matrix_files:
+            if key in paths and source.get(key) is not None:
+                np.savez(paths[key], **{key: np.asarray(source[key], dtype=np.float32)})
+                artifacts[key] = paths[key]
+        if path := paths.get("confidence"):
+            summary = self._confidence_summary(source, metrics)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(summary, fh, indent=4, allow_nan=False)
+            artifacts["confidence"] = path
+        return artifacts
+
+    def _confidence_summary(
+        self, source: Mapping[str, object], metrics: Mapping[str, object] | None
+    ) -> dict[str, object]:
+        """Use the model's finite values first and fill missing scores from the program's metrics."""
+        fields = self.confidence_fields
+        if fields is None:
+            scores = {k: v for k, v in source.items() if not k.startswith("__") and k not in _RUN_COLUMNS}
+        else:
+            scores = {key: source.get(key) for key in fields}
+        summary = {**_finite_metrics(metrics), **_confidence_values(scores)}
+        if fields is None:
+            return summary
+        return {name: summary[key] for key, name in fields.items() if key in summary}
 
     def on_row_error(self, row: dict[str, Any], error: Exception) -> dict[str, Any]:
         return {

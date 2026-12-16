@@ -36,7 +36,12 @@ from bionemo_ir.models.boltz2_affinity.components.ligand import (
 )
 from bionemo_ir.models.boltz2_affinity.components.structure import extract_coords_and_parsed_from_structure_source
 from bionemo_ir.models.boltz2_affinity.components.tokenizer_logic import tokenize_affinity_structure
-from bionemo_ir.models.boltz2_affinity.const import bond_type_ids, method_types_ids, ref_atoms
+from bionemo_ir.models.boltz2_affinity.const import (
+    bond_type_ids,
+    contact_conditioning_info,
+    method_types_ids,
+    ref_atoms,
+)
 
 
 def _make_named_conformer_mol(name: str, atom_names: list[str]) -> Chem.Mol:
@@ -496,3 +501,195 @@ def test_ccd_ligand_uses_mol_dir_aromatic_bonds_not_ccd_pkl(mini_ccd_and_mols: t
     )
     bond_types = {int(b["type"]) for b in ctx["structure"]["bonds"] if int(b["type"]) != bond_type_ids["COVALENT"]}
     assert bond_type_ids["AROMATIC"] in bond_types
+
+
+@pytest.mark.parametrize(
+    ("smiles", "expected"),
+    [
+        # OSS reads ``MolWt`` off the SMILES ligand right after ``RemoveHs(sanitize=False)``: heavy atoms only (benzene
+        # is 6 x 12.011, not the 78.114 of C6H6), plus the one hydrogen a stereo centre keeps (L-alanine, 83.046).
+        ("c1ccccc1", 72.066),
+        ("C[C@H](N)C(=O)O", 83.046),
+    ],
+)
+def test_affinity_mw_of_a_smiles_ligand_is_the_oss_value(
+    mini_ccd_and_mols: tuple[Path, Path], smiles: str, expected: float
+) -> None:
+    ccd_path, mol_dir = mini_ccd_and_mols
+    ctx_gen = Boltz2AffinityContextGenerator(metadata={"ccd_path": str(ccd_path), "mol_dir": str(mol_dir)}, crop=False)
+    ctx = ctx_gen(
+        {
+            "input_id": "smi",
+            "polymers": [
+                {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+                {"polymer_type": "smiles_ligand", "chain_id": ["B"], "sequence": smiles},
+            ],
+            "affinity_binder": "B",
+        }
+    )
+    assert ctx["affinity_mw"] == pytest.approx(expected, abs=1e-3)
+
+
+def test_affinity_mw_of_a_ccd_ligand_is_the_weight_of_its_mol_dir_molecule(
+    mini_ccd_and_mols: tuple[Path, Path],
+) -> None:
+    ccd_path, mol_dir = mini_ccd_and_mols
+    with open(mol_dir / "LIG.pkl", "rb") as f:
+        expected = compute_affinity_mw(pickle.load(f))
+    ctx_gen = Boltz2AffinityContextGenerator(metadata={"ccd_path": str(ccd_path), "mol_dir": str(mol_dir)}, crop=False)
+    ctx = ctx_gen(
+        {
+            "input_id": "ccd",
+            "polymers": [
+                {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+                {"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "LIG"},
+            ],
+            "affinity_binder": "B",
+        }
+    )
+    assert ctx["affinity_mw"] == pytest.approx(expected, abs=1e-3)
+
+
+def test_affinity_context_applies_pocket_and_bond_constraints(mini_ccd_and_mols: tuple[Path, Path]) -> None:
+    """The affinity trunk is conditioned on the request's constraints, as OSS Boltz-2 does."""
+    from bionemo_ir.data.schemas import BondConstraint, PocketConstraint
+    from bionemo_ir.models.boltz2_affinity.components.featurizer import process_affinity_token_features
+    from bionemo_ir.models.boltz2_affinity.const import Structure as AffinityStructure
+    from bionemo_ir.models.boltz2_affinity.const import Token as AffinityToken
+    from bionemo_ir.models.boltz2_affinity.const import TokenBond as AffinityTokenBond
+
+    ccd_path, mol_dir = mini_ccd_and_mols
+    ctx_gen = Boltz2AffinityContextGenerator(metadata={"ccd_path": str(ccd_path), "mol_dir": str(mol_dir)}, crop=False)
+    ctx = ctx_gen(
+        {
+            "input_id": "con",
+            "polymers": [
+                {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+                {"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "LIG"},
+            ],
+            "affinity_binder": "B",
+            "constraints": [
+                dict(PocketConstraint("B", [["A", 2]], force=True)),
+                dict(BondConstraint(["A", 1, "N"], ["B", 1, "C1"])),
+            ],
+        }
+    )
+    options = ctx["inference_options"]
+    assert options["pocket_constraints"][0]["force"] is False  # the affinity run never steers
+    tokens = [AffinityToken.from_dict(t) for t in ctx["tokens"]]
+    bonds = [AffinityTokenBond.from_dict(b) for b in ctx["token_bonds"]]
+    feats = process_affinity_token_features(
+        tokens,
+        bonds,
+        AffinityStructure.from_dict(ctx["structure"]),
+        pocket_constraints=options["pocket_constraints"],
+    )
+    assert (feats["contact_conditioning"].argmax(-1) == contact_conditioning_info["BINDER>POCKET"]).any()
+    assert any(int(b["type"]) == bond_type_ids["COVALENT"] for b in ctx["structure"]["bonds"])
+
+
+def test_scoring_request_constraints_reach_the_affinity_parsed_input() -> None:
+    from bionemo_ir.data.schemas import PocketConstraint
+    from bionemo_ir.models.boltz2_affinity.components.featurizer import _normalize_to_parsed
+
+    request = ScoringRequest(
+        input_id="r",
+        polymers=[
+            {
+                "polymer_type": "protein",
+                "chain_id": ["A"],
+                "sequence": "AAAS",
+                "modifications": [{"ccd": "SEP", "position": 4}],
+                "cyclic": True,
+            },
+            {"polymer_type": "smiles_ligand", "chain_id": ["B"], "sequence": "CCO"},
+        ],
+        constraints=[dict(PocketConstraint("B", [["A", 2]]))],
+        options={"binder": "B"},
+    )
+    parsed = _normalize_to_parsed(request)
+    assert parsed["constraints"][0]["binder"] == "B"
+    assert parsed["polymers"][0]["modifications"] == [{"ccd": "SEP", "position": 4}]
+    assert parsed["polymers"][0]["cyclic"] is True
+
+
+def test_parsed_request_keeps_and_merges_top_level_constraints() -> None:
+    from bionemo_ir.data.schemas import ContactConstraint, PocketConstraint
+    from bionemo_ir.models.boltz2_affinity.components.featurizer import _normalize_to_parsed
+
+    polymers = [{"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAS"}]
+    pocket = dict(PocketConstraint("B", [["A", 2]]))
+    contact = dict(ContactConstraint(["A", 1], ["A", 3]))
+    parsed = _normalize_to_parsed(
+        {"parsed": {"polymers": polymers, "constraints": [pocket]}, "constraints": [contact, pocket]}
+    )
+    assert [c["constraint_type"] for c in parsed["constraints"]] == ["pocket", "contact"]
+    # Only top-level constraints: they still reach a request that already carries ``parsed``.
+    parsed = _normalize_to_parsed({"parsed": {"polymers": polymers}, "constraints": [pocket]})
+    assert [c["constraint_type"] for c in parsed["constraints"]] == ["pocket"]
+
+
+def test_affinity_crop_that_drops_a_constraint_site_is_rejected(mini_ccd_and_mols: tuple[Path, Path]) -> None:
+    from bionemo_ir.data.schemas import PocketConstraint
+
+    ccd_path, mol_dir = mini_ccd_and_mols
+    ctx_gen = Boltz2AffinityContextGenerator(
+        metadata={"ccd_path": str(ccd_path), "mol_dir": str(mol_dir)}, crop=True, max_tokens=4
+    )
+    request = {
+        "input_id": "crop",
+        "polymers": [
+            {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+            {"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "LIG"},
+        ],
+        "affinity_binder": "B",
+        "constraints": [dict(PocketConstraint("B", [["A", 2]]))],
+    }
+    with pytest.raises(ValueError, match="dropped pocket constraint sites"):
+        ctx_gen(request)
+
+
+def test_affinity_crop_checks_both_endpoints_of_every_requested_bond(mini_ccd_and_mols: tuple[Path, Path]) -> None:
+    """A bond-only request must retain every requested bond even when the crop drops other atoms."""
+    from bionemo_ir.data.schemas import BondConstraint
+
+    ccd_path, mol_dir = mini_ccd_and_mols
+    ctx_gen = Boltz2AffinityContextGenerator(ccd_path=ccd_path, mol_dir=mol_dir, max_tokens=8)
+    # The crop keeps the four tokens of A and the four ligand atoms of B, dropping chain C.
+    request = {
+        "polymers": [
+            {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+            {"polymer_type": "protein", "chain_id": ["C"], "sequence": "AAAA"},
+            {"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "LIG"},
+        ],
+        "affinity_binder": "B",
+    }
+    retained = BondConstraint(["A", 2, "CA"], ["B", "C1"])
+    ctx = ctx_gen({**request, "constraints": [retained]})
+    assert any(b["type"] == bond_type_ids["COVALENT"] + 1 for b in ctx["token_bonds"])
+
+    for atom1, atom2 in [(["C", 1, "N"], ["B", "C2"]), (["B", "C2"], ["C", 1, "N"])]:
+        with pytest.raises(ValueError, match="dropped bond constraint"):
+            ctx_gen({**request, "constraints": [retained, BondConstraint(atom1, atom2)]})
+
+
+def test_affinity_crop_that_drops_the_pocket_binder_chain_is_rejected(mini_ccd_and_mols: tuple[Path, Path]) -> None:
+    from bionemo_ir.data.schemas import PocketConstraint
+
+    ccd_path, mol_dir = mini_ccd_and_mols
+    ctx_gen = Boltz2AffinityContextGenerator(
+        metadata={"ccd_path": str(ccd_path), "mol_dir": str(mol_dir)}, crop=True, max_tokens=8
+    )
+    request = {
+        "input_id": "binder",
+        "polymers": [
+            {"polymer_type": "protein", "chain_id": ["A"], "sequence": "AAAA"},
+            {"polymer_type": "protein", "chain_id": ["C"], "sequence": "AAAA"},
+            {"polymer_type": "ccd_ligand", "chain_id": ["B"], "sequence": "LIG"},
+        ],
+        "affinity_binder": "B",
+        # The pocket sits on chain A, which the crop keeps, but its binder, chain C, does not fit.
+        "constraints": [dict(PocketConstraint("C", [["A", 2]]))],
+    }
+    with pytest.raises(ValueError, match="dropped the pocket binder chain"):
+        ctx_gen(request)

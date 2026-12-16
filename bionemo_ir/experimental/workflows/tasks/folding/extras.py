@@ -25,10 +25,11 @@ from __future__ import annotations
 import inspect
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import numpy as np
+from pydantic_core import to_json
 
 from bionemo_ir.data.schemas import FoldingOutput
 
@@ -38,7 +39,7 @@ EXTRAS_PAYLOAD_KEY = "extras"
 EXTRAS_COLUMN = "__extras__"
 
 _FIELDS = frozenset(inspect.signature(FoldingOutput.__init__).parameters) - {"self"}
-#: Keys the engine itself adds to an output, which are timings, not model results.
+#: Internal timings are not model results.
 _ENGINE_KEYS = frozenset({"model_inference_time"})
 
 
@@ -77,13 +78,29 @@ def _jsonable(value: Any) -> Any:
     raise TypeError(f"an extra of type {type(value).__name__} cannot be written as JSON")
 
 
-def extras_json(output: Any) -> str | None:
+def extras_json(output: Any, *, exclude: Collection[str] = ()) -> str | None:
     """Return the extras of ``output`` as a JSON string, at full precision, or ``None`` when it has none.
 
     Arrays become nested lists, and a NaN stays ``NaN``, as in the writer's ``scores``.
+
+    Args:
+        output: A folding output with optional model-specific fields.
+        exclude: Extra fields already delivered separately, for instance as files.
 
     Raises:
         TypeError: An extra is not a number, string, list, mapping, array or tensor.
     """
     extras = output_extras(output)
-    return json.dumps(extras, default=_jsonable) if extras else None
+    for key in exclude:
+        extras.pop(key, None)
+    if not extras:
+        return None
+
+    # Use Pydantic's native number encoder for large pair matrices. Converting to Python
+    # numbers first preserves the exact float32 values, including non-finite scores.
+    def encode(value: Any) -> str:
+        if isinstance(value, np.ndarray) and value.ndim >= 2 and value.dtype.kind in "iuf":
+            return to_json(value.tolist(), inf_nan_mode="constants").decode()
+        return json.dumps(value, default=_jsonable)
+
+    return "{" + ", ".join(f"{json.dumps(key)}: {encode(value)}" for key, value in extras.items()) + "}"

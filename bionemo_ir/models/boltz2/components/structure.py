@@ -510,6 +510,10 @@ def _parse_modified_residue(name: str, ref_mol, gemmi_res, res_idx: int) -> dict
     }
 
 
+AFFINITY_MW_PROP = "_boltz_affinity_mw"
+"""Molecule property that holds the molecular weight OSS Boltz-2 feeds its affinity correction."""
+
+
 def _build_smiles_mol(smiles: str, name: str):
     """Build an RDKit Mol from SMILES with canonical atom names + 3D conformer.
 
@@ -517,7 +521,7 @@ def _build_smiles_mol(smiles: str, name: str):
     canonical rank, assign stereo, set per-atom names, embed 3D, then remove Hs.
     """
     from rdkit import Chem
-    from rdkit.Chem import AllChem
+    from rdkit.Chem import AllChem, Descriptors
 
     mol = Chem.MolFromSmiles(smiles)
     if mol is None:
@@ -557,6 +561,10 @@ def _build_smiles_mol(smiles: str, name: str):
     conformer = mol.GetConformer(conf_id)
     conformer.SetProp("name", "Computed")
     mol_no_h = Chem.RemoveHs(mol, sanitize=False)
+    # OSS reads the affinity molecular weight off this molecule right here, before anything refreshes its implicit
+    # hydrogens: heavy atoms only. Later passes (the per-residue constraints) refresh them and ``MolWt`` then counts
+    # them too, so keep the value OSS sees.
+    mol_no_h.SetDoubleProp(AFFINITY_MW_PROP, float(Descriptors.MolWt(mol_no_h)))
     # ``RemoveHs(sanitize=False)`` strips the ``_CIPRank`` properties that
     # ``compute_chiral_atom_constraints`` and ``compute_stereo_bond_constraints``
     # require. Re-run stereo assignment on the heavy-atom-only mol so chiral
@@ -568,6 +576,7 @@ def _build_smiles_mol(smiles: str, name: str):
 def build_structure_from_input(
     input_parsed: dict,
     ccd: dict,
+    drop_leaving_atoms: bool = True,
 ) -> tuple[Structure, dict[str, Any], dict[str, list[dict]]]:
     """Build a Structure from InputParsed and CCD.
 
@@ -576,6 +585,7 @@ def build_structure_from_input(
     Args:
         input_parsed: Parsed input dict containing ``"polymers"`` list.
         ccd: CCD dictionary mapping residue names to RDKit molecules.
+        drop_leaving_atoms: Remove atoms marked as leaving groups from modified polymer residues.
 
     Returns:
         Tuple of (Structure, extra_mols, constraints). ``extra_mols`` maps
@@ -661,25 +671,44 @@ def build_structure_from_input(
         if polymer_type in _POLYMER_TYPES:
             mol_type = chain_type_ids[polymer_type.upper()]
             seq_tokens = _seq_to_tokens(polymer_type, sequence)
+            # A modification replaces the residue at its one-based position, as OSS ``_parse_chains`` does.
+            for mod in poly.get("modifications") or []:
+                seq_tokens[int(mod["position"]) - 1] = mod["ccd"]
             residues_atoms_bonds = []
             for res_name in seq_tokens:
-                res_atoms = parsed_polymer_cache.get(res_name)
-                if res_atoms is None:
-                    res_atoms = preparsed_polymers.get(res_name)
+                # OSS maps selenomethionine to methionine, and parses any component that is not one of the
+                # standard tokens as a ligand-like residue: its own atoms, the unknown token, one token per atom.
+                res_corrected = "MET" if res_name == "MSE" else res_name
+                if res_corrected in token_ids:
+                    res_atoms = parsed_polymer_cache.get(res_corrected)
                     if res_atoms is None:
-                        res_atoms = _parse_polymer_residue(res_name, ccd)
-                    parsed_polymer_cache[res_name] = res_atoms
-                residues_atoms_bonds.append(
-                    (
-                        res_name,
-                        res_atoms,
-                        [],
-                        _empty_constraints,
-                        True,
-                        token_ids.get(res_name, token_ids[_unk_for(polymer_type)]),
-                        res_to_center_atom_id.get(res_name, 0),
-                        res_to_disto_atom_id.get(res_name, 0),
+                        res_atoms = preparsed_polymers.get(res_corrected)
+                        if res_atoms is None:
+                            res_atoms = _parse_polymer_residue(res_corrected, ccd)
+                        parsed_polymer_cache[res_corrected] = res_atoms
+                    residues_atoms_bonds.append(
+                        (
+                            res_corrected,
+                            res_atoms,
+                            [],
+                            _empty_constraints,
+                            True,
+                            token_ids[res_corrected],
+                            res_to_center_atom_id.get(res_corrected, 0),
+                            res_to_disto_atom_id.get(res_corrected, 0),
+                        )
                     )
+                    continue
+                ref_mol = ccd.get(res_corrected)
+                if ref_mol is None:
+                    raise ValueError(
+                        f"CCD missing modified residue component: {res_corrected!r} in polymer {entity_id}"
+                    )
+                atoms, bonds, residue_constraints = _parse_ccd_ligand_residue(
+                    ref_mol, drop_leaving_atoms=drop_leaving_atoms
+                )
+                residues_atoms_bonds.append(
+                    (res_corrected, atoms, bonds, residue_constraints, False, unk_token_ids["PROTEIN"], 0, 0)
                 )
         elif polymer_type in _LIGAND_TYPES:
             unk_prot_id = unk_token_ids["PROTEIN"]
@@ -816,7 +845,7 @@ def build_structure_from_input(
                     atom_num=chain_atom_count,
                     res_idx=chain_res_start,
                     res_num=chain_res_count,
-                    cyclic_period=0,
+                    cyclic_period=chain_res_count if poly.get("cyclic") else 0,
                 )
             )
             chain_idx += 1

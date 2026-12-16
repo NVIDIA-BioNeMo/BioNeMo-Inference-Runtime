@@ -33,6 +33,8 @@ _AFFINITY_SCORE_KEYS = (
     "affinity_pred_value2",
     "affinity_probability_binary2",
 )
+# pIC50 from the predicted log10(IC50 in uM): ``(6 - y) * 1.364``, the Boltz-2 paper's conversion (kcal/mol scale).
+_PIC50_SLOPE = 1.364
 _CONFIDENCE_SCORE_KEYS = (
     "confidence_score",
     "ptm",
@@ -87,6 +89,8 @@ def _to_scalar_dict(output: dict[str, Any]) -> dict[str, float]:
         val = float(next(host)) if isinstance(raw, torch.Tensor) else float(raw)
         if math.isfinite(val):
             scores[key] = val
+    if "affinity_pred_value" in scores:
+        scores["affinity_pic50"] = (6.0 - scores["affinity_pred_value"]) * _PIC50_SLOPE
     return scores
 
 

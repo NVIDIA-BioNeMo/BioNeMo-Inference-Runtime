@@ -30,12 +30,11 @@ from typing import Any
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.data.path import resolve_input_path
 from bionemo_ir.data.schemas.basic import InputParsed
-from bionemo_ir.data.utils import load_component_mol
-from bionemo_ir.experimental.workflows.components import ContextGeneratorBase
 from bionemo_ir.logger import logger
-from bionemo_ir.models.boltz2.components.feature_context import Boltz2ContextGenerator, _load_ccd
-from bionemo_ir.models.boltz2.components.structure import build_structure_from_input
-from bionemo_ir.models.boltz2_affinity.const import Token, canonical_tokens
+from bionemo_ir.models.boltz2.components.constraints import apply_bond_constraints, resolve_contact_options, token_site
+from bionemo_ir.models.boltz2.components.feature_context import Boltz2ContextGenerator
+from bionemo_ir.models.boltz2.components.structure import AFFINITY_MW_PROP, build_structure_from_input
+from bionemo_ir.models.boltz2_affinity.const import Token
 
 from .cropper import AffinityCropper
 from .ligand import compute_affinity_mw, standardize_smiles, validate_affinity_ligand_mol
@@ -119,6 +118,26 @@ def _remap_cropped_constraints(
     return remapped
 
 
+def _check_constraint_sites_survive(tokens: list[Token], inference_options: dict[str, list[dict]]) -> None:
+    """Reject a request whose pocket or contact site the crop dropped, rather than run it unconstrained."""
+    kept = {token_site(t) for t in tokens}
+    kept_chains = {t.asym_id for t in tokens}
+    for pocket in inference_options.get("pocket_constraints", ()):
+        if int(pocket["binder"]) not in kept_chains:
+            raise ValueError(
+                f"the affinity crop dropped the pocket binder chain {pocket['binder']}; raise max_tokens or max_atoms"
+            )
+        lost = [tuple(site) for site in pocket["contacts"] if tuple(site) not in kept]
+        if lost:
+            raise ValueError(f"the affinity crop dropped pocket constraint sites {lost}; raise max_tokens or max_atoms")
+    for contact in inference_options.get("contact_constraints", ()):
+        lost = [tuple(contact[k]) for k in ("token1", "token2") if tuple(contact[k]) not in kept]
+        if lost:
+            raise ValueError(
+                f"the affinity crop dropped contact constraint sites {lost}; raise max_tokens or max_atoms"
+            )
+
+
 def _cropped_atom_index_map(tokens: list[Token]) -> dict[int, int]:
     mapping: dict[int, int] = {}
     cursor = 0
@@ -129,7 +148,7 @@ def _cropped_atom_index_map(tokens: list[Token]) -> dict[int, int]:
     return mapping
 
 
-class Boltz2AffinityContextGenerator(ContextGeneratorBase):
+class Boltz2AffinityContextGenerator(Boltz2ContextGenerator):
     """Context generator for Boltz-2 Affinity prediction and scoring."""
 
     def __init__(
@@ -146,13 +165,11 @@ class Boltz2AffinityContextGenerator(ContextGeneratorBase):
         input_root: str | Path | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(config)
-        meta = metadata or {}
-        ccd = ccd_path or meta.get("ccd_path")
-        mol = mol_dir or meta.get("mol_dir")
+        # Affinity uses the full alignment independently of the folding depth limit.
+        meta = dict(metadata or {})
+        meta.pop("max_msa_seqs", None)
+        super().__init__(config=config, metadata=meta, ccd_path=ccd_path, mol_dir=mol_dir)
         root = input_root if input_root is not None else meta.get("input_root")
-        self._ccd_path = Path(ccd) if ccd else None
-        self._mol_dir = Path(mol) if mol else None
         self._input_root = None if root is None else Path(root).expanduser().resolve()
         self._crop = bool(crop)
         self._cropper = AffinityCropper(
@@ -161,31 +178,6 @@ class Boltz2AffinityContextGenerator(ContextGeneratorBase):
         )
         self._max_tokens = max_tokens
         self._max_atoms = max_atoms
-        self._required_kwargs = ["parsed"]
-        self._ccd: dict[str, Any] | None = None
-        self._helper = Boltz2ContextGenerator(
-            config=config,
-            metadata=metadata,
-            ccd_path=self._ccd_path,
-            mol_dir=self._mol_dir,
-        )
-
-    @property
-    def required_kwargs(self) -> list[str]:
-        return self._required_kwargs
-
-    @required_kwargs.setter
-    def required_kwargs(self, value: list[str]) -> None:
-        self._required_kwargs = value
-
-    def prepare(self) -> None:
-        if self._ccd_path is not None:
-            self._get_ccd()
-
-    def _get_ccd(self) -> dict[str, Any]:
-        if self._ccd is None:
-            self._ccd = _load_ccd(self._ccd_path)
-        return self._ccd
 
     def __call__(self, parsed: InputParsed | Mapping[str, Any]) -> dict[str, Any]:
         if self._ccd_path is None or not self._ccd_path.exists():
@@ -240,24 +232,35 @@ class Boltz2AffinityContextGenerator(ContextGeneratorBase):
 
         binder_chain_name = _resolve_affinity_binder(polymers, binder)
 
-        # Standardize SMILES on the affinity binder ligand before building Structure.
-        for poly in polymers:
-            if binder_chain_name in _chain_ids_of(poly):
-                ptype = (poly.get("polymer_type") or "protein").lower()
-                if ptype == "smiles_ligand":
-                    poly["sequence"] = standardize_smiles(str(poly.get("sequence") or ""))
+        affinity_poly = next(poly for poly in polymers if binder_chain_name in _chain_ids_of(poly))
+        is_smiles = affinity_poly["polymer_type"].lower() == "smiles_ligand"
+        ccd = ChainMap(self._load_ccd_ligands(working), self._get_ccd())
+        if is_smiles:
+            affinity_poly["sequence"] = standardize_smiles(str(affinity_poly.get("sequence") or ""))
+        else:
+            code = str(affinity_poly["sequence"])
+            ref_mol = ccd.get(code)
+            if ref_mol is None:
+                raise ValueError(f"CCD missing affinity ligand component: {code!r}")
+            # Structure building can change implicit hydrogens. Read the binder weight first.
+            affinity_mw = compute_affinity_mw(ref_mol)
+            binder_mol = Chem.RemoveHs(ref_mol, sanitize=False)
 
-        # CCD ligands come from ``mol_dir`` (aromatic bond types, no explicit H), as in OSS Boltz-2.
-        # ``ccd.pkl`` holds kekulized mols with H; featurizing those shifts the affinity value.
-        ligand_mols: dict[str, Chem.Mol] = {}
-        for poly in polymers:
-            if (poly.get("polymer_type") or "").lower() == "ccd_ligand":
-                for code in str(poly.get("sequence") or "").split("_"):
-                    mol = load_component_mol(self._mol_dir, code) if code else None
-                    if mol is not None:
-                        ligand_mols[code] = mol
-        ccd = ChainMap(ligand_mols, self._get_ccd())
-        structure, extra_mols, constraints = build_structure_from_input({"polymers": polymers}, ccd)
+        structure, extra_mols, constraints = build_structure_from_input(
+            {"polymers": polymers},
+            ccd,
+            drop_leaving_atoms=self._drop_leaving_atoms,
+        )
+        # Request constraints condition the affinity trunk as they do the structure's (OSS keeps them in the record).
+        first_requested_bond = len(structure.bonds)
+        apply_bond_constraints(structure, working.get("constraints"))
+        inference_options = resolve_contact_options(structure, working.get("constraints"))
+        # The affinity run never steers, and a forced pair would name atoms by their uncropped index.
+        for option in (
+            *inference_options.get("pocket_constraints", ()),
+            *inference_options.get("contact_constraints", ()),
+        ):
+            option["force"] = False
 
         # Overlay real 3D coordinates (when present) prior to tokenization + AffinityCropper.
         overlay_count = overlay_structure_coordinates(structure, coord_map) if coord_map else 0
@@ -266,22 +269,11 @@ class Boltz2AffinityContextGenerator(ContextGeneratorBase):
         if affinity_chain is None:
             raise ValueError(f"Resolved binder chain {binder_chain_name!r} missing from built Structure")
 
-        # Validate ligand size and compute affinity_mw from the binder RDKit molecule.
-        affinity_poly = next(poly for poly in polymers if binder_chain_name in _chain_ids_of(poly))
-        affinity_ptype = (affinity_poly.get("polymer_type") or "").lower()
-        if affinity_ptype == "smiles_ligand":
+        if is_smiles:
             lig_res = structure.residues[affinity_chain.res_idx]
             binder_mol = extra_mols[lig_res.name]
-            mw_mol = binder_mol
-        else:
-            code = str(affinity_poly["sequence"])
-            ref_mol = ccd.get(code)
-            if ref_mol is None:
-                raise ValueError(f"CCD missing affinity ligand component: {code!r}")
-            binder_mol = Chem.RemoveHs(ref_mol, sanitize=False)
-            mw_mol = ref_mol
+            affinity_mw = binder_mol.GetDoubleProp(AFFINITY_MW_PROP)
         validate_affinity_ligand_mol(binder_mol, label=binder_chain_name)
-        affinity_mw = compute_affinity_mw(mw_mol)
 
         tokens, token_bonds = tokenize_affinity_structure(structure, affinity_chain.asym_id)
         if self._crop:
@@ -296,42 +288,23 @@ class Boltz2AffinityContextGenerator(ContextGeneratorBase):
                 max_tokens=self._max_tokens,
                 max_atoms=self._max_atoms,
             )
+            if inference_options:
+                _check_constraint_sites_survive(tokens, inference_options)
             old_atom_to_cropped = _cropped_atom_index_map(tokens)
+            for bond in structure.bonds[first_requested_bond:]:
+                for atom_idx in (bond.atom_1, bond.atom_2):
+                    if atom_idx not in old_atom_to_cropped:
+                        raise ValueError(
+                            f"The affinity crop dropped bond constraint atom {atom_idx}. Raise max_tokens or max_atoms."
+                        )
             constraints = _remap_cropped_constraints(constraints, old_atom_to_cropped)
 
-        # Load RDKit molecules only for residues surviving cropping + canonical amino acids/nucleotides.
-        mol_names = set(canonical_tokens)
-        extra_names = set(extra_mols.keys())
-        for t in tokens:
-            if t.res_name not in extra_names:
-                mol_names.add(t.res_name)
-        self._helper._ccd = ccd
-        molecules_bin = self._helper._get_molecules(mol_names)
-        missing = [n for n in mol_names if n not in molecules_bin]
-        if missing:
-            raise ValueError(f"Missing molecules in mol_dir: {missing}")
-        for name, mol in extra_mols.items():
-            molecules_bin[name] = mol.ToBinary(Chem.PropertyPickleOptions.AllProps)
+        molecules_bin = self._token_molecules(tokens, extra_mols)
+        msa_per_chain, paired_msa_per_chain = self._chain_msas(polymers)
 
-        msa_per_chain = []
-        paired_msa_per_chain = []
-        for poly in sorted(polymers, key=lambda p: p.get("_entity_id", 0)):
-            chain_ids = _chain_ids_of(poly)
-            ptype = (poly.get("polymer_type") or "protein").lower()
-            if ptype == "protein":
-                msa_entry = self._helper._load_msa_entry(poly.get("msas"))
-                paired_entry = self._helper._load_msa_entry(poly.get("paired_msas"))
-            else:
-                msa_entry = None
-                paired_entry = None
-            for _ in chain_ids:
-                msa_per_chain.append(msa_entry)
-                paired_msa_per_chain.append(paired_entry)
-        if not msa_per_chain:
-            msa_per_chain = [None]
-            paired_msa_per_chain = [None]
-
+        row_options = {"inference_options": inference_options} if inference_options else {}
         return {
+            **row_options,
             "structure": structure.to_dict(),
             "tokens": [t.to_dict() for t in tokens],
             "token_bonds": [tb.to_dict() for tb in token_bonds],

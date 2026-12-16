@@ -40,6 +40,7 @@ class Boltz1ContextGenerator(Boltz2ContextGenerator):
     """
 
     _ligands_from_mol_dir = False
+    _supports_request_constraints = False
 
     def __init__(
         self,

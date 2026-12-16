@@ -50,11 +50,13 @@ from bionemo_ir.experimental.workflows.components import ContextGeneratorBase
 # isort: off
 from bionemo_ir.models.boltz2.const import (
     Atom,
+    Token,
     canonical_tokens,
     dna_letter_to_token,
     prot_letter_to_token,
     rna_letter_to_token,
 )
+from .constraints import apply_bond_constraints, resolve_contact_options
 from .structure import _parse_polymer_residue, build_structure_from_input
 from .tokenizer_logic import tokenize_structure
 
@@ -214,15 +216,6 @@ class _LazyPolymerCCD(Mapping[str, Any]):
         return self._ensure_full().get(key, default)
 
 
-def _load_molecules(mol_dir: str | Path, names: list[str]) -> dict[str, Any]:
-    out = {}
-    for name in names:
-        mol = load_component_mol(mol_dir, name)
-        if mol is not None:
-            out[name] = mol
-    return out
-
-
 class Boltz2ContextGenerator(ContextGeneratorBase):
     """Generate Boltz2 feature dict from InputParsed using CCD and mols/.
 
@@ -238,6 +231,7 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
     """
 
     _ligands_from_mol_dir: bool = True
+    _supports_request_constraints: bool = True
 
     def __init__(
         self,
@@ -245,17 +239,24 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
         metadata: dict[str, Any] | None = None,
         ccd_path: str | Path | None = None,
         mol_dir: str | Path | None = None,
+        drop_leaving_atoms: bool | None = None,
+        max_msa_seqs: int | None = None,
         **kwargs: Any,
     ):
         super().__init__(config)
         meta = metadata or {}
+        chosen = drop_leaving_atoms if drop_leaving_atoms is not None else meta.get("drop_leaving_atoms", True)
+        self._drop_leaving_atoms = bool(chosen)
+        depth = max_msa_seqs if max_msa_seqs is not None else meta.get("max_msa_seqs")
+        self._max_msa_seqs = None if depth is None else int(depth)
+        if self._max_msa_seqs is not None and self._max_msa_seqs < 1:
+            raise ValueError(f"max_msa_seqs must be a positive integer or None, got {depth!r}")
         ccd = ccd_path or meta.get("ccd_path")
         mol = mol_dir or meta.get("mol_dir")
         self._ccd_path = Path(ccd) if ccd else None
         self._mol_dir = Path(mol) if mol else None
         self._required_kwargs = ["parsed"]
-        self._ccd: dict[str, Any] | None = None
-        self._molecules_cache: dict[str, Any] = {}
+        self._ccd: Mapping[str, Any] | None = None
         self._molecules_binary_cache: dict[str, bytes] = {}
 
     @property
@@ -283,31 +284,36 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
                 self._ccd = _load_ccd(self._ccd_path)
         return self._ccd
 
-    def _load_ccd_ligands(self, parsed: InputParsed) -> dict[str, Any]:
-        """Load the ``ccd_ligand`` components of ``parsed`` from ``mol_dir``; absent codes are skipped."""
-        codes = {
-            code
-            for poly in parsed.get("polymers") or []
-            if (poly.get("polymer_type") or "").lower() == "ccd_ligand"
-            for code in str(poly.get("sequence") or "").split("_")
-            if code
-        }
-        return _load_molecules(self._mol_dir, sorted(codes))
+    def _component_bytes(self, names: set[str]) -> dict[str, bytes]:
+        """Read each component once and cache a pristine binary copy across requests."""
+        cache = self._molecules_binary_cache
+        for name in names - cache.keys():
+            mol = load_component_mol(self._mol_dir, name)
+            if mol is not None:
+                cache[name] = self._serialize_mol(mol)
+        return {name: cache[name] for name in names if name in cache}
 
-    def _get_molecules(self, names: set[str]) -> dict[str, bytes]:
-        """Return binary-serialized molecules, loading uncached ones from mol_dir and falling back to ccd."""
-        missing = names - self._molecules_cache.keys()
-        if missing:
-            loaded = _load_molecules(self._mol_dir, list(missing))
-            self._molecules_cache.update(loaded)
-            for k, v in loaded.items():
-                self._molecules_binary_cache[k] = self._serialize_mol(v)
-        result = {k: self._molecules_binary_cache[k] for k in names if k in self._molecules_binary_cache}
-        if self._ccd is not None:
-            for k in names - result.keys():
-                if k in self._ccd:
-                    result[k] = self._serialize_mol(self._ccd[k])
-        return result
+    def _load_ccd_ligands(self, parsed: Mapping[str, Any]) -> dict[str, Chem.Mol]:
+        """Give structure building its own mutable copies of ligands and modified residues."""
+        codes = set()
+        for poly in parsed.get("polymers") or []:
+            if (poly.get("polymer_type") or "").lower() == "ccd_ligand":
+                codes.update(code for code in str(poly.get("sequence") or "").split("_") if code)
+            codes.update(str(mod["ccd"]) for mod in poly.get("modifications") or [])
+        return {name: Chem.Mol(data) for name, data in self._component_bytes(codes).items()}
+
+    def _token_molecules(self, tokens: list[Token], extra_mols: Mapping[str, Chem.Mol]) -> dict[str, bytes]:
+        """Collect canonical and retained components, including request-specific SMILES molecules."""
+        names = set(canonical_tokens) | {token.res_name for token in tokens if token.res_name not in extra_mols}
+        molecules = self._component_bytes(names)
+        for name in names - molecules.keys():
+            mol = self._get_ccd().get(name)
+            if mol is not None:
+                molecules[name] = self._serialize_mol(mol)
+        if missing := names - molecules.keys():
+            raise ValueError(f"Missing molecules in mol_dir: {sorted(missing)}")
+        molecules.update({name: self._serialize_mol(mol) for name, mol in extra_mols.items()})
+        return molecules
 
     @staticmethod
     def _serialize_mol(mol) -> bytes:
@@ -324,49 +330,19 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
         ccd = self._get_ccd()
         if self._ligands_from_mol_dir:
             ccd = ChainMap(self._load_ccd_ligands(parsed), ccd)
-        structure, extra_mols, constraints = build_structure_from_input(parsed, ccd)
+        structure, extra_mols, constraints = build_structure_from_input(
+            parsed, ccd, drop_leaving_atoms=self._drop_leaving_atoms
+        )
+        # Request constraints: bonds join the structure before tokenization; pockets and contacts reach the
+        # token featurizer as ``inference_options``.
+        inference_options = {}
+        if self._supports_request_constraints and (requested := parsed.get("constraints")):
+            apply_bond_constraints(structure, requested)
+            inference_options = resolve_contact_options(structure, requested)
         tokens, token_bonds = tokenize_structure(structure)
 
-        # CCD-backed mol names (canonical tokens + per-residue ligand codes).
-        mol_names = set(canonical_tokens)
-        extra_names = set(extra_mols.keys())
-        for t in tokens:
-            if t.res_name not in extra_names:
-                mol_names.add(t.res_name)
-        molecules_bin = self._get_molecules(mol_names)
-        missing = [n for n in mol_names if n not in molecules_bin]
-        if missing:
-            raise ValueError(f"Missing molecules in mol_dir: {missing}")
-
-        # Merge SMILES-derived mols (serialised same way as disk-loaded ones).
-        for name, mol in extra_mols.items():
-            molecules_bin[name] = self._serialize_mol(mol)
-
-        msa_per_chain = []
-        paired_msa_per_chain = []
-        # Iterate in the SAME entity-grouped order build_structure_from_input uses
-        # (it set ``_entity_id`` on each polymer above), so these per-chain MSA
-        # lists line up positionally with the reordered chains that
-        # process_msa_features indexes — otherwise interleaved homo-oligomers
-        # (e.g. 1a3n A,C,B,D) would pick up the wrong MSA rows.
-        for poly in sorted(parsed.get("polymers") or [], key=lambda p: p.get("_entity_id", 0)):
-            chain_ids = poly.get("chain_id") or ["_"]
-            n_chains_in_poly = len(chain_ids) if isinstance(chain_ids, list) else 1
-            ptype = (poly.get("polymer_type") or "protein").lower()
-            # Only protein chains carry MSAs in Boltz2; for nucleic acids /
-            # ligands fall through to the gap-only "single-sequence" path.
-            if ptype == "protein":
-                msa_entry = self._load_msa_entry(poly.get("msas"))
-                paired_entry = self._load_msa_entry(poly.get("paired_msas"))
-            else:
-                msa_entry = None
-                paired_entry = None
-            for _ in range(n_chains_in_poly):
-                msa_per_chain.append(msa_entry)
-                paired_msa_per_chain.append(paired_entry)
-        if not msa_per_chain:
-            msa_per_chain = [None]
-            paired_msa_per_chain = [None]
+        molecules_bin = self._token_molecules(tokens, extra_mols)
+        msa_per_chain, paired_msa_per_chain = self._chain_msas(parsed["polymers"])
 
         # Thread structural templates into the row for the template feature
         # generator. One entry per PROTEIN polymer that carries templates
@@ -404,6 +380,8 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
             "paired_msa_per_chain": paired_msa_per_chain,
             "residue_constraints": constraints,
         }
+        if inference_options:
+            row["inference_options"] = inference_options
         if templates_row:
             row["templates"] = templates_row
             # mol_dir lets the template generator load CCD components for
@@ -411,6 +389,34 @@ class Boltz2ContextGenerator(ContextGeneratorBase):
             if self._mol_dir is not None:
                 row["mol_dir"] = str(self._mol_dir)
         return row
+
+    def _chain_msas(self, polymers: list[dict]) -> tuple[list, list]:
+        """Match the entity order used by structure building, including interleaved copies of a chain."""
+        msas, paired = [], []
+        for poly in sorted(polymers, key=lambda p: p.get("_entity_id", 0)):
+            ids = poly.get("chain_id") or ["A"]
+            copies = len(ids) if isinstance(ids, list | tuple) else 1
+            msa = pair = None
+            if (poly.get("polymer_type") or "protein").lower() == "protein":
+                msa = self._limit_depth(self._load_msa_entry(poly.get("msas")))
+                pair = self._limit_depth(self._load_msa_entry(poly.get("paired_msas")))
+            msas.extend([msa] * copies)
+            paired.extend([pair] * copies)
+        return msas or [None], paired or [None]
+
+    def _limit_depth(self, msa: Any | None) -> Any | None:
+        """Limit the input alignment before featurization, counting the query as the first row."""
+        depth = self._max_msa_seqs
+        if msa is None or depth is None:
+            return msa
+        sequences = msa.get("sequences")
+        if sequences is None or len(sequences) <= depth:
+            return msa
+        limited = dict(msa)
+        for key in ("sequences", "raw", "descriptions"):
+            if limited.get(key) is not None:
+                limited[key] = limited[key][:depth]
+        return limited
 
     @staticmethod
     def _load_msa_entry(msas: list | None):

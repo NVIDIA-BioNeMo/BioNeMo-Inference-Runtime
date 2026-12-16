@@ -28,6 +28,7 @@ from bionemo_ir._torch.utils import pad_dim
 from bionemo_ir.data.features.atom import encode_atom_name_chars
 from bionemo_ir.data.features.msa import a3m_columns, map_code_points, msa_profile
 from bionemo_ir.data.features.rng import _python_rng, _torch_generator
+from bionemo_ir.models.boltz2.components.constraints import token_site
 from bionemo_ir.models.boltz2.const import (
     Structure,
     Token,
@@ -42,7 +43,9 @@ from bionemo_ir.models.boltz2.const import (
     ref_atoms,
     token_ids,
     tokens,
+    unk_token_ids,
 )
+from bionemo_ir.models.boltz2.const import tokens as _TOKEN_NAMES  # ``tokens`` is a parameter name below
 
 
 def _center_random_augmentation(
@@ -289,6 +292,42 @@ class AtomNameChars(NamedTuple):
         return cls(*encode_atom_name_chars(name, strip=True))
 
 
+def _contact_conditioning(
+    tokens: list[Token],
+    conditioning: np.ndarray,
+    threshold: np.ndarray,
+    pocket_constraints: list[dict] | None,
+    contact_constraints: list[dict] | None,
+) -> None:
+    """Fill unpadded views of the output buffers. Pockets match all tokens, contacts only the first per site."""
+    cc_info = contact_conditioning_info
+    conditioning.fill(cc_info["UNSELECTED"])
+    sites = [token_site(token) for token in tokens]
+    if pocket_constraints:
+        asym = np.asarray([t.asym_id for t in tokens])
+        for pocket in pocket_constraints:
+            binder = asym == int(pocket["binder"])
+            contacts = {(int(a), int(i)) for a, i in pocket["contacts"]}
+            for idx, site in enumerate(sites):
+                if site in contacts:
+                    conditioning[binder, idx] = cc_info["BINDER>POCKET"]
+                    conditioning[idx, binder] = cc_info["POCKET>BINDER"]
+                    threshold[binder, idx] = threshold[idx, binder] = pocket["max_distance"]
+
+    if contact_constraints:
+        first = {}
+        for idx, site in enumerate(sites):
+            first.setdefault(site, idx)
+        for contact in contact_constraints:
+            i, j = (first.get(tuple(map(int, contact[key]))) for key in ("token1", "token2"))
+            if i is not None and j is not None:
+                conditioning[i, j] = conditioning[j, i] = cc_info["CONTACT"]
+                threshold[i, j] = threshold[j, i] = contact["max_distance"]
+
+    if np.all(conditioning == cc_info["UNSELECTED"]):
+        conditioning.fill(cc_info["UNSPECIFIED"])
+
+
 def process_token_features(
     tokens: list[Token],
     token_bonds: list[TokenBond],
@@ -296,8 +335,23 @@ def process_token_features(
     override_method: str | None = None,
     max_tokens: int | None = None,
     compact: bool = False,
+    pocket_constraints: list[dict] | None = None,
+    contact_constraints: list[dict] | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Build token-level feature tensors."""
+    """Build token-level feature tensors.
+
+    Args:
+        tokens: Tokens in feature order, with their original structure indices.
+        token_bonds: Bonds between tokens identified by their original token indices.
+        structure: Source structure. The tokens already carry the indices needed here.
+        override_method: Experimental method to encode. Defaults to X-ray diffraction.
+        max_tokens: Padded token count. Defaults to the number of tokens.
+        compact: Store contact classes as indices and bond types as unsigned bytes.
+        pocket_constraints: Resolved binder chain IDs and contact sites from
+            :func:`bionemo_ir.models.boltz2.components.constraints.resolve_contact_options`. Each site pairs an
+            ``asym_id`` with a zero-based residue index within the chain or a global ligand atom index.
+        contact_constraints: Pairs of resolved sites using the same index convention, with their distance limits.
+    """
     n = len(tokens)
     num_tok = max_tokens if max_tokens is not None else n
     pad_len = (num_tok - n) if max_tokens is not None and n < max_tokens else 0
@@ -336,13 +390,26 @@ def process_token_features(
             bonds_type[i2, i1] = tb.type
     bonds = bonds.unsqueeze(-1)
 
-    if compact:
-        contact_conditioning_idx = torch.zeros((num_tok, num_tok), dtype=torch.uint8)
-        contact_conditioning_idx[:n, :n] = contact_conditioning_info["UNSPECIFIED"]
-    else:
-        contact_conditioning = torch.zeros((num_tok, num_tok, len(contact_conditioning_info)), dtype=torch.long)
-        contact_conditioning[:n, :n, contact_conditioning_info["UNSPECIFIED"]] = 1
     contact_threshold = torch.zeros((num_tok, num_tok), dtype=torch.float32)
+    constrained = bool(pocket_constraints or contact_constraints)
+    if compact or constrained:
+        contact_conditioning_idx = torch.zeros((num_tok, num_tok), dtype=torch.uint8)
+        if constrained:
+            _contact_conditioning(
+                tokens,
+                contact_conditioning_idx[:n, :n].numpy(),
+                contact_threshold[:n, :n].numpy(),
+                pocket_constraints,
+                contact_constraints,
+            )
+        else:
+            contact_conditioning_idx[:n, :n] = contact_conditioning_info["UNSPECIFIED"]
+    if not compact:
+        contact_conditioning = torch.zeros((num_tok, num_tok, len(contact_conditioning_info)), dtype=torch.long)
+        if constrained:
+            contact_conditioning[:n, :n].scatter_(-1, contact_conditioning_idx[:n, :n, None].long(), 1)
+        else:
+            contact_conditioning[:n, :n, contact_conditioning_info["UNSPECIFIED"]] = 1
 
     if pad_len > 0:
         token_index = pad_dim(token_index.unsqueeze(0), 1, pad_len).squeeze(0)
@@ -557,7 +624,10 @@ def process_atom_features(
             )
             coord_data_list.append(token_coords)
 
-        if token.atom_num >= 3 and ref_atom_names is not None and ref_atom_names[:3] == ["N", "CA", "C"]:
+        if token.atom_num < 3 or _TOKEN_NAMES[token.res_type] in ("PAD", "UNK", "-"):
+            # OSS gives a token with no frame the first atom of itself three times, and the frame is masked out.
+            frame_data.append([start, start, start])
+        elif ref_atom_names is not None and ref_atom_names[:3] == ["N", "CA", "C"]:
             frame_data.append([start, start + 1, start + 2])
         elif token.atom_num >= 3 and ref_atom_names is not None and mol_type in na_mol_types:
             try:
@@ -567,6 +637,12 @@ def process_atom_features(
                 frame_data.append([start + idx_c1, start + idx_c3, start + idx_c4])
             except ValueError:
                 frame_data.append([token.center_idx, token.center_idx, token.center_idx])
+        elif mol_type == prot_mol_type or mol_type in na_mol_types:
+            # A modified residue: OSS looks the frame atoms up by name in the residue, takes the first match, and
+            # the first atom of the residue for a name it does not find. The protein triple is (CA, N, C).
+            wanted = ("CA", "N", "C") if mol_type == prot_mol_type else ("C1'", "C3'", "C4'")
+            names = [a.name for a in token_atoms]
+            frame_data.append([start + (names.index(n) if n in names else 0) for n in wanted])
         else:
             frame_data.append([token.center_idx, token.center_idx, token.center_idx])
         resolved_frame_data.append(
@@ -765,8 +841,13 @@ def _msa_from_parsed(
     default_query: list[int] | None = None,
     visited: set[str] | None = None,
     limit: int | None = None,
+    first_row_is_query: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, list[str]]:
     """Build (msa, deletion, paired, keys) from MSAParsed.
+
+    ``first_row_is_query``: row 0 of the alignment is the query, as OSS ``parse_a3m`` takes it whatever its letters,
+    and the canonical query row built from ``default_query`` replaces it. Without a ``default_query`` there is no
+    canonical row, so every row is kept. ``False`` keeps row 0 unless its letters equal the canonical query.
 
     The output always starts with a canonical query row built from
     ``default_query`` (the chain's residue token ids) and then appends
@@ -807,6 +888,10 @@ def _msa_from_parsed(
         return _empty()
     raw_val = msa_parsed.get("raw")
     raw_list = raw_val if raw_val is not None else msa_parsed["sequences"]
+    if default_query is not None and first_row_is_query:
+        # The canonical query row above replaces row 0, so a query with a modified residue (whose token is not the
+        # letter in the file) is not kept twice.
+        raw_list = raw_list[1:]
 
     def _residue(char: str) -> int:
         return token_ids.get(prot_letter_to_token.get(char.upper(), "UNK"), token_ids["UNK"])
@@ -896,6 +981,16 @@ def _unkable_letter(token_id: int) -> str:
     return _TOKEN_TO_ONE.get(int(token_id), "X").upper()
 
 
+def _query_token(token: Token) -> int:
+    """The residue type of a token in the query row of its MSA.
+
+    OSS builds the row from the residues of the structure, whose type is the unknown protein token for a modified
+    residue. The token's own ``res_type`` is the unknown token of the chain's molecule type, which differs for RNA
+    and DNA.
+    """
+    return token.res_type if not token.modified else unk_token_ids["PROTEIN"]
+
+
 def process_msa_features(
     tokens: list[Token],
     msa_parsed_per_chain: list[Any | None] | None = None,
@@ -915,10 +1010,10 @@ def process_msa_features(
     num_chains = max((t.asym_id for t in tokens), default=-1) + 1
     chain_tokens: list[list[int]] = [[] for _ in range(num_chains)]
     for t in tokens:
-        chain_tokens[t.asym_id].append(t.res_type)
+        chain_tokens[t.asym_id].append(_query_token(t))
 
     if msa_parsed_per_chain is None or (hasattr(msa_parsed_per_chain, "__len__") and len(msa_parsed_per_chain) == 0):
-        default_q = [t.res_type for t in tokens] if num_chains > 0 else None
+        default_q = [_query_token(t) for t in tokens] if num_chains > 0 else None
         msa, deletion, paired, _ = _msa_from_parsed(None, num_residues, prot_letter_to_token, default_query=default_q)
     else:
         residues_per_chain = [len(c) for c in chain_tokens]
@@ -1318,10 +1413,69 @@ def process_chain_feature_constraints(
     }
 
 
-def process_contact_feature_constraints() -> dict[str, torch.Tensor]:
+def process_contact_feature_constraints(
+    tokens: list[Token] | None = None,
+    structure: Structure | None = None,
+    pocket_constraints: list[dict] | None = None,
+    contact_constraints: list[dict] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Atom-pair features of the contact potential for the pocket and contact constraints with ``force``.
+
+    A forced pocket pairs every binder atom with the atoms of each pocket token. A forced contact pairs the atoms
+    of its two tokens. The returned pair indices refer to the original structure's global atom order. Each group
+    of pairs shares a union index, and every pair has its negation mask set. Unforced constraints add no pairs.
+
+    Args:
+        tokens: Tokens with resolved structure sites and global atom ranges. Without tokens the pair list is empty.
+        structure: Source structure used to look up binder atom ranges. Required only for forced pockets.
+        pocket_constraints: Resolved binder ``asym_id`` values and pocket sites. Each site pairs an ``asym_id`` with
+            a zero-based residue index within the chain or a global ligand atom index.
+        contact_constraints: Pairs of resolved sites with a distance limit. Only entries with ``force=True`` apply.
+    """
+    pair_index: list[torch.Tensor] = []
+    union_index: list[torch.Tensor] = []
+    thresholds: list[torch.Tensor] = []
+
+    def add(rows: range, cols: range, max_distance: float) -> None:
+        pairs = torch.cartesian_prod(torch.arange(rows.start, rows.stop), torch.arange(cols.start, cols.stop)).T
+        pair_index.append(pairs)
+        union_index.append(torch.full((pairs.shape[1],), len(union_index), dtype=torch.long))
+        thresholds.append(torch.full((pairs.shape[1],), max_distance, dtype=torch.float32))
+
+    for pocket in pocket_constraints or []:
+        if not pocket["force"] or structure is None or tokens is None:
+            continue
+        binder_chain = structure.chains[int(pocket["binder"])]
+        binder_atoms = range(binder_chain.atom_idx, binder_chain.atom_idx + binder_chain.atom_num)
+        sites = {(int(a), int(i)) for a, i in pocket["contacts"]}
+        for token in tokens:
+            if token_site(token) in sites:
+                add(binder_atoms, range(token.atom_idx, token.atom_idx + token.atom_num), pocket["max_distance"])
+
+    for contact in contact_constraints or []:
+        if not contact["force"] or tokens is None:
+            continue
+        site1, site2 = (tuple(int(v) for v in contact[k]) for k in ("token1", "token2"))
+        token1 = next((t for t in tokens if token_site(t) == site1), None)
+        token2 = next((t for t in tokens if token_site(t) == site2), None)
+        if token1 is not None and token2 is not None:
+            add(
+                range(token1.atom_idx, token1.atom_idx + token1.atom_num),
+                range(token2.atom_idx, token2.atom_idx + token2.atom_num),
+                contact["max_distance"],
+            )
+
+    if not pair_index:
+        return {
+            "contact_pair_index": torch.empty((2, 0), dtype=torch.long),
+            "contact_union_index": torch.empty(0, dtype=torch.long),
+            "contact_negation_mask": torch.empty(0, dtype=torch.bool),
+            "contact_thresholds": torch.empty(0, dtype=torch.float32),
+        }
+    union = torch.cat(union_index)
     return {
-        "contact_pair_index": torch.empty((2, 0), dtype=torch.long),
-        "contact_union_index": torch.empty(0, dtype=torch.long),
-        "contact_negation_mask": torch.empty(0, dtype=torch.bool),
-        "contact_thresholds": torch.empty(0, dtype=torch.float32),
+        "contact_pair_index": torch.cat(pair_index, dim=1),
+        "contact_union_index": union,
+        "contact_negation_mask": torch.ones_like(union, dtype=torch.bool),
+        "contact_thresholds": torch.cat(thresholds),
     }

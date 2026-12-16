@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -116,3 +118,55 @@ def test_samples_order_breaks_ties_low_and_puts_nan_scores_last(scores: list[flo
     assert payload_equal(records[0], postprocessor(batch, output))
     for record, index in zip(records, order, strict=True):
         assert payload_equal(record, postprocessor(batch, _only(output, index)))
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_af3_ranking_uses_protenix_clash_and_optional_gpde(compact: bool) -> None:
+    batch, output = _sampled_inputs([0.9, 0.7, 0.3], batched=True)
+    for i, summary in enumerate(output["summary_confidence"]):
+        summary.update(ptm=0.5, iptm=0.8, has_clash=float(i == 0))
+        if not compact:
+            summary["gpde"] = torch.tensor(2.0 + i)
+    native = PostProcessor()(batch, output)
+    assert "sample_index" not in native
+    af3 = PostProcessor({"ranking": "af3"})
+    records = af3.samples(batch, output)
+    assert payload_equal(af3(batch, output), records[0])
+    assert [r["sample_index"] for r in records] == [1, 2, 0]
+    assert [r["ranking_score"] for r in records] == pytest.approx([0.74, 0.74, -99.26])
+    assert [r["has_clash"] for r in records] == [0, 0, 1]
+    if compact:
+        assert all(math.isnan(r["gpde"]) for r in records)
+    else:
+        assert [r["gpde"] for r in records] == [3, 4, 2]
+    assert output["summary_confidence"][0]["ranking_score"] == pytest.approx(0.9)
+
+
+def test_af3_monomer_uses_ptm_without_overwriting_native_iptm() -> None:
+    batch, output = _sampled_inputs([0.8, 0.5])
+    batch["asym_id"].zero_()
+    output["summary_confidence"][0].update(ptm=0.25, iptm=0.0)
+    output["summary_confidence"][1].update(ptm=0.75, iptm=0.0)
+    assert PostProcessor()(batch, output)["ptm"] == 0.25
+    best = PostProcessor({"ranking": "af3"})(batch, output)
+    assert best["sample_index"] == 1
+    assert best["ranking_score"] == 0.75
+    assert best["iptm"] == 0.0
+
+
+def test_af3_decodes_only_the_first_winner_on_a_plddt_tie() -> None:
+    batch, output = _sampled_inputs([0.9, 0.5, 0.3])
+    # Averaging over atoms would favor sample 0. The fallback weights each token equally.
+    batch["atom_to_token_idx"] = torch.tensor([[0, 0, 1, 2]])
+    for i, summary in enumerate(output["summary_confidence"]):
+        summary["ptm"] = _NAN
+        output["full_data"][i]["atom_plddt"] = torch.tensor([0.9, 0.9, 0.1, 0.1] if i == 0 else [0.1, 0.1, 0.7, 0.7])
+    processor = PostProcessor({"ranking": "af3"})
+    with patch.object(processor, "_record", wraps=processor._record) as decode:
+        best = processor(batch, output)
+        decode.assert_called_once_with(batch, output, 1)
+        decode.reset_mock()
+        records = processor.samples(batch, output)
+        assert decode.call_count == 3
+    assert [record["sample_index"] for record in records] == [1, 2, 0]
+    assert payload_equal(best, records[0])

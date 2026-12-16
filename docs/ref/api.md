@@ -456,7 +456,9 @@ retain their existing behavior.
 - OpenFold3 streams PAE projections and skips PDE, distogram, and resolved
   heads. Batched confidence configurations retain raw outputs. Per-sample
   compact inference preserves coordinate-dtype quantization and pLDDT-based
-  sample selection.
+  sample selection. [AF3 ranking](#af3-sample-ranking) works with compact
+  outputs, but its `gpde` needs `compact_confidence=False` because it reads the
+  PDE and distogram heads.
 - Protenix drops trunk archives, skips unused distogram, PDE, and resolved
   heads, and omits unused chain summaries while keeping pLDDT, PAE, global
   pTM/ipTM, and clash checks for sample ranking.
@@ -476,7 +478,7 @@ confidence values.
 | `accelerated_configs`  | `dict[str, AcceleratedConfig]` applied by `model.optimize(...)` at engine construction                                        |
 | `profile_inference`    | If `True`, CUDA-sync around the forward and attach `model_inference_time` (seconds) on the row. Useful on serial; skip on Ray |
 | `device`               | `DeviceConfig` (default `"auto"` → CUDA if available)                                                                         |
-| `postprocessor_config` | Optional post-processor Pydantic config                                                                                       |
+| `postprocessor_config` | Postprocessor options as a dictionary or Pydantic config                                                                      |
 
 Stage configs (`ParserStageConfig`, `TokenizerStageConfig`,
 `FeatureGeneratorStageConfig`, `EngineStageConfig`, `WriterStageConfig`) all
@@ -502,6 +504,52 @@ is rejected by `FoldingStagesSpec`. The optional `collector` stage
 (`CollectorStageConfig`) runs only when `WorkflowConfig.collectors` has enabled
 entries and `stages.collector` is not disabled. Refer to
 [Fill MSAs and Templates with Collectors][collectors].
+
+### AF3 sample ranking
+
+OpenFold3 ranks by mean per-atom pLDDT by default. Boltz-1 and Boltz-2 use
+their native `confidence_score`. Protenix uses the `ranking_score` from its
+confidence head, including any configured weights.
+
+To apply the same AF3 scoring rule to any of these models, pass
+`ranking="af3"` through the folding engine. For example, this configuration
+returns all Boltz-2 samples in ranked order with their metrics.
+
+```python
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec
+
+engine = FoldingEngineSpec(
+    model_source="boltz-2",
+    runtime_args={"diffusion_samples": 3},
+    engine_kwargs={"postprocessor_config": {"ranking": "af3"}},
+    all_samples=True,
+    keep_extras=True,
+)
+```
+
+The score is `0.8 * ipTM + 0.2 * pTM - 100 * has_clash`. It omits the
+disorder term. A single chain or an unavailable ipTM uses pTM alone.
+A zero ipTM for a complex remains valid.
+
+Samples with finite AF3 scores rank first, even after a clash penalty.
+If the AF3 score is missing, samples with a finite mean per-token pLDDT
+rank next. Clash-free samples lead this group, and higher pLDDT wins
+among samples with the same clash status. Samples with neither value
+rank last. Ties keep the original sample order.
+
+With `keep_extras=True`, candidates expose the finite values of
+`sample_index`, `ranking_score`, `has_clash`, and `gpde`. The zero-based
+`sample_index` identifies the original diffusion sample. The contact-weighted
+distance error (`gpde`) is a diagnostic and does not affect ordering.
+Each model retains its own contact definition and molecule masks.
+
+- Boltz uses `complex_pde`, which excludes padded and self pairs. Both
+  confidence modes retain it along with `confidence_score`.
+- OpenFold3 and Protenix require `compact_confidence=False` for gPDE.
+  Compact records carry NaN, so the candidate metrics omit `gpde`.
+- Protenix reuses its clash flag. It includes mixed chains that contain
+  polymer atoms. OpenFold3 and Boltz require every present atom in a
+  chain to belong to a polymer.
 
 ### Runtime Args
 

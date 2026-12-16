@@ -327,3 +327,26 @@ def test_extras_json_handles_non_dict_mappings() -> None:
 
     encoded = extras_json({"ptm": 0.8, "nested": MappingProxyType({"a": 1})})
     assert encoded is not None and json.loads(encoded) == {"nested": {"a": 1}}
+
+
+@pytest.mark.parametrize("model", ["openfold3", "boltz-1", "boltz-2", "protenix-v2"])
+def test_a_folding_engine_spec_hands_the_ranking_to_the_postprocessor(model: str) -> None:
+    from bionemo_ir.configs.base import EngineConfig
+    from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec
+    from bionemo_ir.registry import get_postprocessor
+
+    spec = FoldingEngineSpec(
+        model_source=model,
+        compact_confidence=False,
+        all_samples=True,
+        keep_extras=True,
+        engine_kwargs={"postprocessor_config": {"ranking": "af3"}},
+    )
+    kwargs = spec.folding_engine_kwargs()
+    config = EngineConfig(name=model, model=None, postprocessor=kwargs["postprocessor_config"])
+
+    processor = get_postprocessor(model)
+    with pytest.raises(ValueError, match="ranking"):
+        processor({"ranking": "unknown"})
+    assert processor(config.postprocessor).config.ranking == "af3"
+    assert kwargs["all_samples"] and kwargs["keep_extras"]

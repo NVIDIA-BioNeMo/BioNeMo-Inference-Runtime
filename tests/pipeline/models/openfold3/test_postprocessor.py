@@ -15,17 +15,20 @@
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
+from bionemo_ir._torch.utils.ranking import compute_gpde
+from bionemo_ir.configs.base import PostProcessorConfig as BasePostProcessorConfig
 from bionemo_ir.data.writers.cif_writer import CIFWriter
 from bionemo_ir.experimental.workflows.conformance import payload_equal
 from bionemo_ir.models.openfold3.components.common import encode_atom_name_chars_one_hot
 from bionemo_ir.models.openfold3.components.feature_collators import OpenFold3FinalFeatureCollator
-from bionemo_ir.models.openfold3.components.postprocessor import PostProcessor
+from bionemo_ir.models.openfold3.components.postprocessor import PostProcessor, PostProcessorConfig
 from bionemo_ir.models.openfold3.const import NUM_RESTYPE_CLASSES, UNK_IDX
 from tests.common.test_utils.synthetic_folding_outputs import of3_mappings
 
@@ -227,3 +230,191 @@ def test_samples_without_a_plddt_head_keep_the_sample_order() -> None:
     assert payload_equal(records[0], postprocessor(batch, headless))
     for index, record in enumerate(records):
         assert payload_equal(record, postprocessor(batch, _only(headless, index)))
+
+
+# --- AF3 ranking ---------------------------------------------------------------------------------------------------
+
+
+def _af3_inputs(
+    ptm: list[float], iptm: list[float], bins: list[int] | None = None, clash: list[bool] | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Compact-confidence inputs whose pTM and ipTM are given, over two protein chains of two atoms each.
+
+    ``clash[i]`` puts the atoms of sample ``i`` on top of one another, so that its two chains clash.
+    """
+    bins = bins or [25] * len(ptm)
+    batch, output = _sampled_inputs(bins)
+    batch["is_protein"] = torch.ones(1, 4, dtype=torch.int32)
+    output["ptm"] = torch.tensor([ptm])
+    output["iptm"] = torch.tensor([iptm])
+    positions = torch.arange(4, dtype=torch.float32)[:, None].repeat(1, 3) * 10  # 17 A apart
+    output["atom_positions_predicted"] = positions.expand(1, len(ptm), 4, 3).clone()
+    for index, clashes in enumerate(clash or [False] * len(ptm)):
+        if clashes:
+            output["atom_positions_predicted"][0, index] = 0.0
+    return batch, output
+
+
+def _af3(**fields: Any) -> PostProcessor:
+    return PostProcessor(config=PostProcessorConfig(ranking="af3", **fields))
+
+
+def test_af3_ranking_orders_samples_by_ranking_score_not_plddt() -> None:
+    # mean pLDDT ranks 0 > 1 > 2 (bins 40, 30, 20), the AF3 score ranks 2 > 1 > 0.
+    batch, output = _af3_inputs(ptm=[0.5, 0.6, 0.7], iptm=[0.1, 0.5, 0.9], bins=[40, 30, 20])
+
+    plddt_first = PostProcessor(config=None).samples(batch, output)
+    records = _af3().samples(batch, output)
+
+    assert all("ranking_score" not in r for r in plddt_first)  # the default adds no extras
+    assert [float(np.mean(r["plddt"])) for r in plddt_first] == sorted(
+        (float(np.mean(r["plddt"])) for r in plddt_first), reverse=True
+    )
+    assert [r["sample_index"] for r in records] == [2, 1, 0]
+    expected = [0.8 * i + 0.2 * p for p, i in ((0.7, 0.9), (0.6, 0.5), (0.5, 0.1))]
+    np.testing.assert_allclose([r["ranking_score"] for r in records], expected, rtol=1e-6)
+    assert payload_equal(records[0], _af3()(batch, output))
+    for record in records:
+        assert record["has_clash"] == 0.0
+        assert np.isnan(record["gpde"])  # compact outputs carry no PDE head
+        assert record["ptm"] == pytest.approx(float(output["ptm"][0, record["sample_index"]]))
+
+
+def test_af3_ranking_uses_each_frame_mask_and_breaks_ties_by_sample_index() -> None:
+    batch, output = _sampled_inputs([35, 25, 15], confidence="logits")
+    # All samples predict the same best alignment at token zero. Only sample zero lacks that frame.
+    output["pae_logits"].zero_()
+    output["pae_logits"][:, :, 0, :, 0] = 20
+    output["valid_frame_mask"][0, 0, 0] = 0
+
+    records = _af3().samples(batch, output)
+
+    assert [r["sample_index"] for r in records] == [1, 2, 0]
+    for name in ("ptm", "iptm", "ranking_score"):
+        assert records[0][name] == records[1][name] > records[2][name]
+
+
+def test_af3_ignores_padding_indices_when_checking_clashes() -> None:
+    batch, output = _af3_inputs(ptm=[0.5], iptm=[0.5], clash=[True])
+    batch["atom_mask"][0, -1] = 0
+    batch["atom_to_token_index"][0, -1] = 99
+
+    assert _af3()(batch, output)["has_clash"] == 1.0
+
+
+def test_af3_clash_penalty_outranks_a_better_ipTM() -> None:
+    batch, output = _af3_inputs(ptm=[0.9, 0.5], iptm=[0.95, 0.4], clash=[True, False])
+
+    records = _af3().samples(batch, output)
+
+    assert [r["sample_index"] for r in records] == [1, 0]
+    assert [r["has_clash"] for r in records] == [0.0, 1.0]
+    assert records[1]["ranking_score"] == pytest.approx(0.8 * 0.95 + 0.2 * 0.9 - 100.0)
+
+
+def test_af3_finite_scores_rank_ahead_of_nan_even_after_a_clash_penalty() -> None:
+    batch, output = _af3_inputs(
+        ptm=[0.4, 0.6, float("nan")], iptm=[float("nan")] * 3, bins=[10, 20, 45], clash=[True, False, False]
+    )
+
+    records = _af3().samples(batch, output)
+
+    assert [r["sample_index"] for r in records] == [1, 0, 2]
+    assert records[0]["ranking_score"] == pytest.approx(0.6)
+    assert records[1]["ranking_score"] == pytest.approx(0.4 - 100.0)
+    assert np.isnan(records[2]["ranking_score"])
+    assert _af3()(batch, output)["sample_index"] == 1
+
+
+def test_af3_gpde_reads_pde_and_distogram_logits_when_present() -> None:
+    batch, output = _af3_inputs(ptm=[0.5, 0.6], iptm=[0.5, 0.6])
+    generator = torch.Generator().manual_seed(1)
+    output["pde_logits"] = torch.randn(1, 2, 4, 4, 64, generator=generator)
+    output["distogram_logits"] = torch.randn(1, 1, 4, 4, 32, generator=generator)
+
+    with patch("bionemo_ir._torch.utils.ranking._ROW_BLOCK", 2), patch("torch.softmax", wraps=torch.softmax) as softmax:
+        records = _af3().samples(batch, output)
+
+    # Each two-row distogram block is reduced once, irrespective of sample count.
+    assert [call.args[0].shape[0] for call in softmax.call_args_list if call.args[0].shape[-1] == 32] == [2, 2]
+
+    assert all(np.isfinite(r["gpde"]) for r in records)
+    for record in records:
+        pde = output["pde_logits"][0, record["sample_index"]]
+        assert record["gpde"] == pytest.approx(compute_gpde(pde, output["distogram_logits"][0, 0]))
+
+
+def test_af3_is_selected_by_a_dict_config_and_rejects_unknown_rankings() -> None:
+    batch, output = _af3_inputs(ptm=[0.1, 0.9], iptm=[0.1, 0.9])
+
+    assert PostProcessor(config={"ranking": "af3"})(batch, output)["sample_index"] == 1
+    assert PostProcessor(config=BasePostProcessorConfig(ranking="af3"))(batch, output)["sample_index"] == 1
+    with pytest.raises(ValueError, match="ranking"):
+        PostProcessor(config={"ranking": "magic"})
+
+
+def test_af3_single_sample_without_a_sample_axis_is_scored() -> None:
+    batch, output = _af3_inputs(ptm=[0.5], iptm=[0.5])
+    flat = {key: value[:, 0] for key, value in output.items()}
+
+    (record,) = _af3().samples(batch, flat)
+
+    assert record["sample_index"] == 0
+    assert record["ranking_score"] == pytest.approx(0.5)
+
+
+def test_af3_scores_reach_the_candidates_of_a_folding_engine_that_keeps_samples_and_extras() -> None:
+    """``all_samples`` + ``keep_extras`` give every sample best first, with its AF3 scores as metrics."""
+    from types import SimpleNamespace
+
+    from bionemo_ir.experimental.workflows.tasks.folding.engine import FoldingEngine, _FoldingState
+
+    batch, output = _af3_inputs(ptm=[0.5, 0.6, 0.7], iptm=[0.1, 0.5, 0.9], clash=[False, False, True])
+    engine = FoldingEngine.__new__(FoldingEngine)
+    engine.config = SimpleNamespace(all_samples=True, keep_extras=True)
+
+    candidates = engine.readout({"__record_id": "r"}, _FoldingState(_af3().samples(batch, output), None))
+
+    assert [c.candidate_id for c in candidates] == ["r_0", "r_1", "r_2"]
+    assert [c.metrics["sample_index"] for c in candidates] == [1, 0, 2]
+    assert [c.metrics["has_clash"] for c in candidates] == [0.0, 0.0, 1.0]
+    assert candidates[0].metrics["ranking_score"] == pytest.approx(0.8 * 0.5 + 0.2 * 0.6)
+    assert "gpde" not in candidates[0].metrics  # NaN is not a finite scalar
+
+
+def test_af3_nan_scores_prefer_no_clash_then_higher_plddt_and_preserve_ties() -> None:
+    batch, output = _af3_inputs(
+        ptm=[float("nan")] * 5, iptm=[0.5] * 5, bins=[10, 20, 30, 45, 30], clash=[False, False, False, True, False]
+    )
+    output["plddt_logits"][0, 0] = float("nan")  # No usable confidence, even as a fallback.
+
+    records = _af3().samples(batch, output)
+
+    assert [r["sample_index"] for r in records] == [2, 4, 1, 3, 0]
+    assert all(np.isnan(r["ranking_score"]) for r in records)
+    assert _af3()(batch, output)["sample_index"] == 2
+
+
+@pytest.mark.parametrize(("has_plddt", "order"), [(False, [0, 1]), (True, [1, 0])])
+def test_af3_distinguishes_display_plddt_from_a_prediction_of_50(has_plddt: bool, order: list[int]) -> None:
+    batch, output = _af3_inputs(ptm=[float("nan")] * 2, iptm=[0.5] * 2, clash=[True, False])
+    if has_plddt:
+        output["plddt_logits"].zero_()  # Uniform probabilities give a mean of 50.
+    else:
+        del output["plddt_logits"]
+
+    records = _af3().samples(batch, output)
+
+    assert [r["sample_index"] for r in records] == order
+    assert _af3()(batch, output)["sample_index"] == order[0]
+    for record in records:
+        assert record["has_plddt"] is has_plddt
+        np.testing.assert_allclose(record["plddt"], 50.0)
+        np.testing.assert_allclose(record["b_factors"], 50.0 * record["atom_mask"])
+
+
+def test_af3_config_rejects_unknown_fields() -> None:
+    with pytest.raises(ValueError, match="rankng"):
+        PostProcessor(config={"rankng": "af3"})
+    with pytest.raises(ValueError, match="rankng"):
+        PostProcessorConfig(rankng="af3")

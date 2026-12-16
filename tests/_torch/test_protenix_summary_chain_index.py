@@ -94,9 +94,10 @@ def test_chain_index_lists_equal_the_boolean_masks():
             assert torch.equal(index.pair_atoms(a, b), (atom_mask | (atom_asym == b)).nonzero().flatten())
 
 
-def test_summary_on_irregular_chains_matches_oss():
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_summary_on_irregular_chains_matches_oss(device_name: str) -> None:
     """Non-contiguous asym ids, a frameless polymer chain, a ligand chain and clashing chains, against OSS."""
-    if not torch.cuda.is_available():
+    if device_name == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     # The OSS reference needs the Protenix submodule; the boolean-mask test above does not.
     from tests.common.test_utils.protenix.ref_layers_from_oss import (
@@ -106,7 +107,7 @@ def test_summary_on_irregular_chains_matches_oss():
 
     os.environ["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "0"
     os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
-    device = torch.device("cuda")
+    device = torch.device(device_name)
     s = _irregular_structure(device, seed=1)
     generator = s["generator"]
     n_token, n_atom, n_sample = s["asym_id"].numel(), s["atom_to_token_idx"].numel(), 2

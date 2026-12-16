@@ -15,6 +15,7 @@
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -28,6 +29,7 @@ from bionemo_ir.models.boltz1.components.feature_collators import Boltz1FinalFea
 from bionemo_ir.models.boltz2.components.feature_collators import Boltz2FinalFeatureCollator
 from bionemo_ir.models.boltz2.components.postprocessor import PostProcessor, _extract_pair_matrix
 from bionemo_ir.models.boltz2.const import chain_type_ids, token_ids, tokens
+from bionemo_ir.registry import get_postprocessor
 
 _NAN = float("nan")
 
@@ -240,3 +242,66 @@ def test_samples_order_breaks_ties_low_and_puts_nan_scores_last(scores: list[flo
 
     assert [record["best_sample_idx"] for record in records] == order
     assert payload_equal(records[0], postprocessor(batch, output))
+
+
+@pytest.mark.parametrize("model", ["boltz-1", "boltz-2"])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_af3_ranking_keeps_boltz_scores_and_penalizes_clashes(model: str, indexed: bool) -> None:
+    batch, output = _sampled_inputs([0.9, 0.3, 0.7])
+    batch["asym_id"] = torch.tensor([[2, 2, 5, 5]])
+    batch["mol_type"].fill_(chain_type_ids["PROTEIN"])
+    if indexed:
+        del batch["atom_to_token"]
+        batch["atom_to_token_idx"] = torch.tensor([[0, 1, 2, 99]])
+        output["masks"][0, -1] = 0
+    output["coords"].zero_()
+    output["coords"][0, 1:, 2:] = 10
+    output["ptm"] = torch.tensor([[0.9, 0.5, 0.5]])
+    output["iptm"] = torch.tensor([[0.9, 0.6, 0.6]])
+    output["complex_pde"] = torch.tensor([[4.0, 2.0, 3.0]])
+    processor = get_postprocessor(model)
+    native = processor()(batch, output)
+    assert native["best_sample_idx"] == 0
+    assert "ranking_score" not in native
+
+    af3 = processor({"ranking": "af3"})
+    ranked = af3.samples(batch, output)
+    assert payload_equal(ranked[0], af3(batch, output))
+    assert [r["sample_index"] for r in ranked] == [1, 2, 0]
+    assert [r["best_sample_idx"] for r in ranked] == [1, 2, 0]
+    assert [r["has_clash"] for r in ranked] == [0, 0, 1]
+    assert [r["ranking_score"] for r in ranked] == pytest.approx([0.58, 0.58, -99.1])
+    assert [r["confidence_score"] for r in ranked] == pytest.approx([0.3, 0.7, 0.9])
+    assert [r["gpde"] for r in ranked] == [2.0, 3.0, 4.0]
+
+
+def test_af3_distinguishes_a_boltz_monomer_from_a_zero_iptm_complex() -> None:
+    batch, output = _sampled_inputs([0.8, 0.2])
+    output["ptm"] = torch.tensor([[0.4, 0.7]])
+    output["iptm"] = torch.zeros(1, 2)
+    output["coords"].zero_()
+    batch["mol_type"].fill_(chain_type_ids["PROTEIN"])
+    af3 = PostProcessor({"ranking": "af3"})
+    assert af3(batch, output)["ranking_score"] == pytest.approx(0.7)
+
+    # The second chain is a ligand. It contributes an interface but cannot cause a polymer clash.
+    batch["asym_id"][0, 2:] = 3
+    batch["mol_type"][0, 2:] = chain_type_ids["NONPOLYMER"]
+    best = af3(batch, output)
+    assert best["ranking_score"] == pytest.approx(0.14)
+    assert best["has_clash"] == 0
+
+
+def test_af3_decodes_only_the_first_winner_on_a_plddt_tie() -> None:
+    batch, output = _sampled_inputs([0.9, 0.5, 0.3])
+    output["ptm"].fill_(float("nan"))
+    output["plddt"][0] = torch.tensor([[60.0] * 4, [80.0] * 4, [80.0] * 4])
+    processor = PostProcessor({"ranking": "af3"})
+    with patch.object(processor, "_record", wraps=processor._record) as decode:
+        best = processor(batch, output)
+        decode.assert_called_once_with(batch, output, 1)
+        decode.reset_mock()
+        records = processor.samples(batch, output)
+        assert decode.call_count == 3
+    assert [record["sample_index"] for record in records] == [1, 2, 0]
+    assert payload_equal(best, records[0])

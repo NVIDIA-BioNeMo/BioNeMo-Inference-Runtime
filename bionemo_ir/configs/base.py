@@ -14,10 +14,10 @@
 # limitations under the License.
 
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 import torch
-from pydantic import BaseModel, Field, SkipValidation, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SkipValidation, model_validator
 
 from bionemo_ir.utils import str_dtype_to_torch, torch_dtype_to_str
 from bionemo_ir.version import __version__
@@ -206,6 +206,26 @@ class PostProcessorConfig(BaseModel):
     class Config:
         extra = "allow"
         arbitrary_types_allowed = True
+
+
+class FoldingRankingConfig(PostProcessorConfig):
+    """Choose between native and AF3 ranking for folding postprocessors."""
+
+    model_config = ConfigDict(extra="forbid")
+    ranking: Literal["native", "af3"] = Field(
+        default="native", description="Select by the model's own confidence or the AF3 score without disorder."
+    )
+
+    @classmethod
+    def from_config(cls, config: BaseModel | dict[str, object] | None) -> Self:
+        """Normalize the options passed directly or through the engine.
+
+        Args:
+            config: A postprocessor config, a dictionary of options, or None for the model defaults.
+        """
+        if isinstance(config, BaseModel) and not isinstance(config, cls):
+            config = config.model_dump()
+        return cls.model_validate({} if config is None else config)
 
 
 Device = Literal["auto", "cuda", "cpu"]

@@ -21,12 +21,15 @@ variable per-token layout into the shared writer atom-type scheme
 ``CIFWriter``) work without modification.
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
 import torch
 from pydantic import BaseModel
 
+from bionemo_ir._torch.utils.ranking import best_af3, compute_has_clash, rank_af3
+from bionemo_ir.configs.base import FoldingRankingConfig as PostProcessorConfig
 from bionemo_ir.data.features.atom import (
     NUM_FOLDING_ATOM_TYPES,
     decode_atom_name_chars,
@@ -70,15 +73,11 @@ _EXTRA_SCORE_KEYS = (
 )
 
 
-class PostProcessorConfig(BaseModel):
-    """Configuration for the Boltz2 postprocessor."""
-
-
 class PostProcessor(PostProcessorBase):
     """Convert raw Boltz2 model output into :class:`FoldingOutput`.
 
     The processor:
-    1. Selects the best diffusion sample by ``confidence_score``.
+    1. Selects by native ``confidence_score`` or by the requested AF3 score.
     2. Decodes atom names from ``ref_atom_name_chars`` in the batch.
     3. Remaps flat atom coordinates into the shared writer atom-type layout
        using the decoded names so that ``PDBWriter`` / ``CIFWriter`` work
@@ -91,16 +90,36 @@ class PostProcessor(PostProcessorBase):
     index into the raw samples.
     """
 
-    def __init__(self, config: BaseModel | None = None) -> None:
-        super().__init__(config)
-        if self.config is None:
-            self.config = PostProcessorConfig()
+    def __init__(self, config: BaseModel | dict[str, object] | None = None) -> None:
+        """Configure sample selection for Boltz-1 and Boltz-2.
+
+        Args:
+            config: A Pydantic model, a dictionary of options, or None. By default, Boltz ranks by
+                its native ``confidence_score``. Set ``ranking="af3"`` to use AF3 scoring.
+        """
+        super().__init__(PostProcessorConfig.from_config(config))
 
     def __call__(
         self,
         batch: dict[str, Any],
         output: dict[str, Any],
     ) -> FoldingOutput:
+        if self.config.ranking == "af3":
+            chains = _chain_indices(batch, output)
+            count = output["coords"].shape[1]
+            # Transfer the scalar scores for all samples in one host copy.
+            raw = [_best_sample_score(output.get(key), i) for i in range(count) for key in ("ptm", "iptm")]
+            values = iter(_to_floats(raw))
+            scores = (
+                {"chain_indices": chains, "ptm": next(values), "iptm": next(values), "has_clash": clash}
+                for clash in _af3_clashes(batch, output, chains)
+            )
+            best = best_af3(scores, fallback_plddt=lambda i: _sample_plddt(output, i, len(chains)))
+            result = self._record(batch, output, best["sample_index"])
+            for key in ("sample_index", "ranking_score", "has_clash"):
+                result[key] = best[key]
+            return result
+
         # --- Best sample selection ----------------------------------------------
         conf_score = _cpu(output["confidence_score"])  # (B, S)
         best_idx = int(conf_score[0].argmax())
@@ -111,15 +130,21 @@ class PostProcessor(PostProcessorBase):
         batch: dict[str, Any],
         output: dict[str, Any],
     ) -> list[FoldingOutput]:
-        """Return the :class:`FoldingOutput` of every diffusion sample, best ``confidence_score`` first.
+        """Return all samples best first, preserving the native confidence score in either mode."""
+        if self.config.ranking == "af3":
+            return rank_af3(self._af3_records(batch, output))
 
-        ``samples(batch, output)[0]`` is ``self(batch, output)``. The others follow by ``confidence_score``,
-        highest first, ties to the lower sample index and NaN scores last. Each record decodes its own sample.
-        """
         conf_score = _cpu(output["confidence_score"])  # (B, S)
         best_idx = int(conf_score[0].argmax())
         order = self.rank_samples(best_idx, conf_score[0].tolist())
         return [self._record(batch, output, index) for index in order]
+
+    def _af3_records(self, batch: dict, output: dict) -> Iterator[FoldingOutput]:
+        chains = _chain_indices(batch, output)
+        for index, clash in enumerate(_af3_clashes(batch, output, chains)):
+            record = self._record(batch, output, index)
+            record["has_clash"] = clash
+            yield record
 
     def _record(
         self,
@@ -147,10 +172,7 @@ class PostProcessor(PostProcessorBase):
         best_coords_flat = _cpu(coords[0, best_idx]).numpy()  # (N_atoms_pad, 3)
 
         # --- Atom-to-token mapping ----------------------------------------------
-        if "atom_to_token" in batch:
-            token_per_atom = one_hot_indices(torch.as_tensor(batch["atom_to_token"])[0])  # (N_atoms_pad,)
-        else:
-            token_per_atom = _cpu(torch.as_tensor(batch["atom_to_token_idx"])[0]).numpy().astype(np.int64)
+        token_per_atom = _token_per_atom(batch)
 
         # --- Decode atom names --------------------------------------------------
         raw_atom_names = batch.get("ref_atom_name_chars")
@@ -204,17 +226,10 @@ class PostProcessor(PostProcessorBase):
             residue_names = [
                 _BOLTZ_RES_NAMES[i] if 0 <= i < len(_BOLTZ_RES_NAMES) else "UNK" for i in residue_types_raw.tolist()
             ]
-        if "mol_type" in batch:
-            boltz_mol_types = _cpu(batch["mol_type"])[0].numpy()[:n_tokens].astype(np.int64)
-            # Clamp out-of-range values (defensive — should not happen) before
-            # indexing the remap table.
-            boltz_mol_types = np.clip(boltz_mol_types, 0, len(_BOLTZ_TO_FOLDING_MOL_TYPE) - 1)
-            mol_types_out = _BOLTZ_TO_FOLDING_MOL_TYPE[boltz_mol_types].astype(np.int64)
-        else:
-            mol_types_out = None
+        mol_types_out = _mol_types(batch, n_tokens)
 
         # --- Per-token confidence (best sample) ---------------------------------
-        plddt = _cpu(output["plddt"])[0, best_idx].numpy()[:n_tokens]
+        plddt = _sample_plddt(output, best_idx, n_tokens)
 
         b_factors = np.repeat(plddt[:, None], NUM_ATOM_TYPES, axis=-1) * atom_mask_out
 
@@ -260,6 +275,9 @@ class PostProcessor(PostProcessorBase):
         result["best_sample_idx"] = best_idx
         result["pair_chains_iptm"] = pair_chains_iptm
 
+        if self.config.ranking == "af3":
+            # Both Boltz heads already computed contact-weighted PDE using their own pair mask.
+            result["gpde"] = scores["complex_pde"]
         return result
 
 
@@ -273,6 +291,42 @@ def _cpu(t: Any) -> torch.Tensor:
     if isinstance(t, torch.Tensor):
         return t.cpu()
     return torch.as_tensor(t)
+
+
+def _token_per_atom(batch: dict) -> np.ndarray:
+    if "atom_to_token" in batch:
+        return one_hot_indices(torch.as_tensor(batch["atom_to_token"])[0])
+    return _cpu(torch.as_tensor(batch["atom_to_token_idx"])[0]).numpy().astype(np.int64)
+
+
+def _mol_types(batch: dict, n_tokens: int) -> np.ndarray | None:
+    if "mol_type" not in batch:
+        return None
+    types = _cpu(batch["mol_type"])[0, :n_tokens].numpy().astype(np.int64)
+    return _BOLTZ_TO_FOLDING_MOL_TYPE[np.clip(types, 0, len(_BOLTZ_TO_FOLDING_MOL_TYPE) - 1)]
+
+
+def _chain_indices(batch: dict, output: dict) -> np.ndarray:
+    n_tokens = int(_cpu(output["token_masks"])[0].bool().sum())
+    return _cpu(batch["asym_id"])[0, :n_tokens].numpy().astype(np.int64)
+
+
+def _af3_clashes(batch: dict, output: dict, chains: np.ndarray) -> Iterator[float]:
+    """Check raw coordinates using the same unpadded topology for every sample."""
+    mol_types = _mol_types(batch, len(chains))
+    if mol_types is None:
+        raise ValueError("Boltz AF3 ranking requires mol_type to exclude non-polymer chains")
+    mask = _cpu(output["masks"])[0]
+    # Padded atoms may point outside the unpadded token arrays.
+    owner = np.where(mask.bool().numpy(), _token_per_atom(batch), 0)
+    chain_of_atom = torch.from_numpy(chains[owner])
+    polymer = torch.from_numpy(mol_types[owner] != MOL_TYPE_LIGAND)
+    for coords in torch.as_tensor(output["coords"])[0]:
+        yield compute_has_clash(coords, mask, chain_of_atom, polymer)
+
+
+def _sample_plddt(output: dict, index: int, n_tokens: int) -> np.ndarray:
+    return _cpu(torch.as_tensor(output["plddt"])[0, index, :n_tokens]).numpy()
 
 
 def _best_sample_score(value: Any, best_idx: int) -> Any:

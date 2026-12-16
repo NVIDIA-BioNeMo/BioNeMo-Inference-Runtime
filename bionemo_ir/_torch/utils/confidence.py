@@ -21,6 +21,22 @@ import torch
 from .auto_chunk import iter_chunks
 
 
+def bin_centers(bin_min: float, bin_max: float, n_bins: int) -> torch.Tensor:
+    """Return the FP32 midpoints of equal-width bins spanning both bounds.
+
+    The 64 bins of a 0–32 Å error head have centers 0.25, 0.75, …, 31.75 Å.
+    Using the endpoints as centers would bias the predicted expectation.
+
+    Args:
+        bin_min: Lower edge of the first bin.
+        bin_max: Upper edge of the last bin.
+        n_bins: Number of bins.
+    """
+    width = (bin_max - bin_min) / n_bins
+    boundaries = torch.linspace(bin_min, bin_max, n_bins + 1, dtype=torch.float32)
+    return boundaries[:-1] + 0.5 * width
+
+
 def compact_inference(enabled: bool, tensor: torch.Tensor) -> bool:
     """Allow compact outputs outside CUDA graph capture."""
     return enabled and (not tensor.is_cuda or not torch.cuda.is_current_stream_capturing())

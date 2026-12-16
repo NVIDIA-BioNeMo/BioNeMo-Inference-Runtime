@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import torch
 
 from bionemo_ir._torch.utils import iter_chunks
+from bionemo_ir._torch.utils.confidence import bin_centers
 
 __all__ = [
     "PAE_BIN_MAX",
@@ -52,24 +53,6 @@ PAE_BIN_MAX = 32.0
 # and 64 bins these give 18 CPU rows and 302 CUDA rows; the whole matrix is
 # 734 MiB.
 PAE_BLOCK_BYTES = {"cpu": 8 << 20, "cuda": 128 << 20}
-
-
-def bin_centers(bin_min: float, bin_max: float, n_bins: int) -> torch.Tensor:
-    """Midpoints of ``n_bins`` equal-width bins spanning ``[bin_min, bin_max]``.
-
-    A binned head predicts a distribution over bins, so its expectation weights
-    each bin by that bin's midpoint: 0.25, 0.75, ... 31.75 A for the 64-bin PAE
-    head and 0.01, 0.03, ... 0.99 for the 50-bin pLDDT head. Mirrors upstream
-    ``openfold3/core/metrics/confidence.py::get_bin_centers``.
-
-    ``torch.linspace(bin_min, bin_max, n_bins)`` returns bin *boundaries*
-    instead, starting on the bottom edge and ending on the top one. That
-    stretches the grid by ``n_bins / (n_bins - 1)``, so it misplaces every
-    weight and biases the expectation it feeds.
-    """
-    width = (bin_max - bin_min) / n_bins
-    boundaries = torch.linspace(bin_min, bin_max, n_bins + 1, dtype=torch.float32)
-    return boundaries[:-1] + 0.5 * width
 
 
 def tm_d0(n_tokens: int) -> float:

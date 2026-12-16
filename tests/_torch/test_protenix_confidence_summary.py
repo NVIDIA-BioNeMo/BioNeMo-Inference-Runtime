@@ -81,12 +81,13 @@ def _make_case(sc: Scenario, device: torch.device) -> dict:
     }
 
 
-def test_protenix_confidence_summary():
-    if not torch.cuda.is_available():
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_protenix_confidence_summary(device_name: str) -> None:
+    if device_name == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA required")
     os.environ["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] = "0"
     os.environ["NVIDIA_TF32_OVERRIDE"] = "0"
-    device = torch.device("cuda")
+    device = torch.device(device_name)
     sc = Scenario()
     c = _make_case(sc, device)
     n_recycle = 3

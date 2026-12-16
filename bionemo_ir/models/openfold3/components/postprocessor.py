@@ -19,13 +19,18 @@ Atom coordinates are remapped from OF3's variable per-token layout into
 the standard 37-atom-type scheme so downstream writers work correctly.
 """
 
-from typing import Any
+import math
+from collections.abc import Iterator
+from typing import Any, Literal
 
 import numpy as np
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from bionemo_ir._torch.modules.openfold3.utils.confidence import bin_centers, reduce_pae_logits
+from bionemo_ir._torch.modules.openfold3.utils.confidence import reduce_pae_logits
+from bionemo_ir._torch.utils.confidence import bin_centers
+from bionemo_ir._torch.utils.ranking import best_af3, compute_gpde_per_sample, compute_has_clash, rank_af3
+from bionemo_ir.configs.base import FoldingRankingConfig
 from bionemo_ir.data.features.atom import (
     NUM_FOLDING_ATOM_TYPES,
     decode_atom_name_chars,
@@ -35,50 +40,41 @@ from bionemo_ir.data.features.atom import (
 )
 from bionemo_ir.data.schemas import FoldingOutput
 from bionemo_ir.experimental.workflows.components import PostProcessorBase
+from bionemo_ir.logger import logger
 
 NUM_ATOM_TYPES = NUM_FOLDING_ATOM_TYPES
 
 
-class PostProcessorConfig(BaseModel):
-    """Configuration for the OpenFold3 postprocessor."""
+class PostProcessorConfig(FoldingRankingConfig):
+    """Choose the score used to rank OpenFold3 diffusion samples."""
+
+    ranking: Literal["plddt", "af3"] = Field(
+        default="plddt", description="Rank samples by mean per-atom pLDDT or by the AF3 score without disorder."
+    )
 
 
 class PostProcessor(PostProcessorBase):
-    """Convert raw OpenFold3 model output into FoldingOutput.
+    """Decode OpenFold3 predictions into the shared atom layout and rank the samples.
 
-    The processor:
-    1. Extracts atom positions from the model output (selects best sample
-       by mean pLDDT if multiple diffusion samples are present).
-    2. Computes confidence scores (pLDDT, pTM, ipTM, PAE) from logits.
-    3. Remaps flat atom coordinates into the standard 37-atom-type layout.
-    4. Populates standard FoldingOutput fields.
-
-    ``__call__`` returns the best sample. :meth:`samples` returns every sample,
-    best mean pLDDT first.
+    ``__call__`` returns the best sample. :meth:`samples` returns all samples, best first.
     """
 
-    def __init__(self, config: BaseModel | None = None) -> None:
-        super().__init__(config)
-        if self.config is None:
-            self.config = PostProcessorConfig()
+    def __init__(self, config: BaseModel | dict[str, Any] | None = None) -> None:
+        """Validate the ranking option whether passed directly or through the engine config."""
+        super().__init__(PostProcessorConfig.from_config(config))
 
     def __call__(
         self,
         batch: dict[str, Any],
         output: dict[str, Any],
     ) -> FoldingOutput:
-        # --- Per-atom pLDDT ---
-        # Drives both the diffusion-sample choice and the reported pLDDT.
-        plddt_per_atom = _plddt_per_atom(output)
+        if self.config.ranking == "af3":
+            return best_af3(self._af3_records(batch, output))
 
-        # --- Diffusion-sample choice ---
-        # atom_positions_predicted: (B, S, N_atoms, 3) or (B, N_atoms, 3)
+        # The default only needs the winning sample's full confidence and structure.
+        plddt_per_atom = _plddt_per_atom(output)
         raw_pos = torch.as_tensor(output["atom_positions_predicted"])
-        if raw_pos.dim() == 4:
-            # Multiple diffusion samples — select best by mean pLDDT
-            best_idx = _select_best_sample(plddt_per_atom)
-        else:
-            best_idx = 0
+        best_idx = _select_best_sample(plddt_per_atom) if raw_pos.dim() == 4 else 0
         return self._record(batch, output, best_idx, plddt_per_atom)
 
     def samples(
@@ -86,12 +82,16 @@ class PostProcessor(PostProcessorBase):
         batch: dict[str, Any],
         output: dict[str, Any],
     ) -> list[FoldingOutput]:
-        """Return the :class:`FoldingOutput` of every diffusion sample, best mean pLDDT first.
+        """Return all samples best first, breaking ties by original index.
 
-        ``samples(batch, output)[0]`` is ``self(batch, output)``. The others follow by mean per-atom pLDDT,
-        highest first, ties to the lower sample index and NaN scores last. Positions without a sample axis hold
-        one sample. Each record decodes its own sample.
+        The default selects the same sample as ``__call__`` and orders the rest by mean per-atom pLDDT, NaNs last.
+        AF3 ranking follows :func:`~bionemo_ir._torch.utils.ranking.rank_af3`. Each AF3 record carries
+        ``sample_index``, ``ranking_score``, ``has_clash`` and ``gpde``. When ``has_plddt`` is false, the displayed
+        pLDDT of 50.0 is a placeholder. Compact outputs omit the heads needed for gPDE, so their ``gpde`` is NaN.
         """
+        if self.config.ranking == "af3":
+            return rank_af3(self._af3_records(batch, output))
+
         plddt_per_atom = _plddt_per_atom(output)
         raw_pos = torch.as_tensor(output["atom_positions_predicted"])
         if raw_pos.dim() != 4:
@@ -100,6 +100,18 @@ class PostProcessor(PostProcessorBase):
         scores = [0.0] * raw_pos.shape[1] if plddt_per_atom is None else plddt_per_atom.mean(dim=-1).tolist()
         order = self.rank_samples(best_idx, scores)
         return [self._record(batch, output, index, plddt_per_atom) for index in order]
+
+    def _af3_records(self, batch: dict, output: dict) -> Iterator[FoldingOutput]:
+        plddt_per_atom = _plddt_per_atom(output)
+        raw_pos = torch.as_tensor(output["atom_positions_predicted"])
+        count = raw_pos.shape[1] if raw_pos.dim() == 4 else 1
+        gpdes = None
+        for index in range(count):
+            record = self._record(batch, output, index, plddt_per_atom)
+            if gpdes is None:
+                gpdes = _gpde(output, count, len(record["chain_indices"]))
+            record["gpde"] = gpdes[index]
+            yield record
 
     def _record(
         self,
@@ -119,17 +131,8 @@ class PostProcessor(PostProcessorBase):
         n_tokens = int(token_mask.sum())
         atom_mask_bool = atom_mask.bool().numpy()
 
-        # --- Atom positions ---
-        # atom_positions_predicted: (B, S, N_atoms, 3) or (B, N_atoms, 3)
-        raw_pos = torch.as_tensor(output["atom_positions_predicted"])
-        if raw_pos.dim() == 4:
-            best_pos = raw_pos[0, best_idx]
-        elif raw_pos.dim() == 3:
-            best_pos = raw_pos[0]
-        else:
-            best_pos = raw_pos
-        # Copy only the chosen sample, not all of them
-        best_pos = best_pos.cpu().numpy()  # (N_atoms, 3)
+        positions = _select_sample(torch.as_tensor(output["atom_positions_predicted"]), best_idx, 2)
+        best_pos = positions.cpu().numpy()
 
         # --- Atom-to-token mapping ---
         atom_to_token = _cpu(batch["atom_to_token_index"]).squeeze(0).numpy()  # (N_atoms,)
@@ -228,6 +231,9 @@ class PostProcessor(PostProcessorBase):
             atom_elements=per_slot_elements,
         )
 
+        if self.config.ranking == "af3":
+            result["has_plddt"] = plddt_per_atom is not None
+            result["has_clash"] = _has_clash(batch, positions)
         return result
 
 
@@ -240,6 +246,38 @@ def _cpu(t: Any) -> torch.Tensor:
     if isinstance(t, torch.Tensor):
         return t.cpu()
     return torch.as_tensor(t)
+
+
+def _gpde(output: dict[str, Any], count: int, n_tokens: int) -> list[float]:
+    """Crop padding and reduce all samples against the request's shared distogram."""
+    pde_logits = output.get("pde_logits")
+    distogram_logits = output.get("distogram_logits")
+    if pde_logits is None or distogram_logits is None:
+        return [math.nan] * count
+    pde = torch.as_tensor(pde_logits)
+    # Only (B, S, N, N, bins) carries a sample axis. Otherwise the head is shared.
+    pde = pde[0, :count] if pde.ndim == 5 else _select_sample(pde, 0, 3).unsqueeze(0)
+    distogram = _select_sample(torch.as_tensor(distogram_logits), 0, 3)[:n_tokens, :n_tokens]
+    try:
+        values = compute_gpde_per_sample(pde[:, :n_tokens, :n_tokens], distogram)
+        return values * count if len(values) == 1 else values
+    except ValueError as error:
+        logger.warning(f"gPDE skipped: {error}")
+        return [math.nan] * count
+
+
+def _has_clash(batch: dict[str, Any], positions: torch.Tensor) -> float:
+    """Map token chain IDs and polymer flags to the sample's flat atoms."""
+    asym_id = torch.as_tensor(batch["asym_id"]).squeeze(0)
+    polymer = torch.zeros_like(asym_id, dtype=torch.bool)
+    for key in ("is_protein", "is_rna", "is_dna"):
+        if batch.get(key) is not None:
+            polymer |= torch.as_tensor(batch[key]).squeeze(0).bool()
+    atom_mask = torch.as_tensor(batch["atom_mask"], device=asym_id.device).squeeze(0).bool()
+    atom_to_token = torch.as_tensor(batch["atom_to_token_index"], device=asym_id.device).squeeze(0).long()
+    # Masked atoms can carry padding indices outside the token array.
+    atom_to_token = atom_to_token.masked_fill(~atom_mask, 0)
+    return compute_has_clash(positions, atom_mask, asym_id[atom_to_token], polymer[atom_to_token])
 
 
 def _select_sample(value: torch.Tensor, best_idx: int, trailing_ndim: int) -> torch.Tensor:

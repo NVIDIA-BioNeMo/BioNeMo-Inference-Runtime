@@ -33,6 +33,7 @@ from bionemo_ir._torch.layers.token_padding import (
 from bionemo_ir._torch.layers.triangle_nodes import set_trimul_token_padding
 from bionemo_ir._torch.utils import recursive_calling_load_weights
 from bionemo_ir._torch.utils.confidence import compact_inference, pair_expectations
+from bionemo_ir._torch.utils.ranking import contact_weighted_pde
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.models.boltz2.const import (
     bond_types,
@@ -307,14 +308,12 @@ class Boltz2ConfidenceHeads(nn.Module):
 
         token_pair_mask = token_pad_pair_mask * prob_contact
 
-        complex_pde = (pde * token_pair_mask).sum(dim=(2, 3)) / token_pair_mask.sum(dim=(2, 3))
+        complex_pde = contact_weighted_pde(pde, token_pair_mask)
 
         asym_id = repeat_with_multiplicity(feats["asym_id"], multiplicity)
 
         token_interface_pair_mask = token_pair_mask * (asym_id.unsqueeze(-1) != asym_id.unsqueeze(-2))
-        complex_ipde = (pde * token_interface_pair_mask).sum(dim=(2, 3)) / (
-            token_interface_pair_mask.sum(dim=(2, 3)) + 1e-5
-        )
+        complex_ipde = contact_weighted_pde(pde, token_interface_pair_mask, eps=1e-5)
 
         out_dict = {
             "pde": pde,
@@ -779,12 +778,10 @@ class Boltz1ConfidenceHeads(nn.Module):
         )
 
         token_pair_mask = token_pad_pair_mask * prob_contact
-        complex_pde = (pde * token_pair_mask).sum(dim=(-2, -1)) / token_pair_mask.sum(dim=(-2, -1))
+        complex_pde = contact_weighted_pde(pde, token_pair_mask)
         asym_id = repeat_with_multiplicity(asym_id, multiplicity)
         token_interface_pair_mask = token_pair_mask * (asym_id.unsqueeze(-1) != asym_id.unsqueeze(-2))
-        complex_ipde = (pde * token_interface_pair_mask).sum(dim=(-2, -1)) / (
-            token_interface_pair_mask.sum(dim=(-2, -1)) + 1e-5
-        )
+        complex_ipde = contact_weighted_pde(pde, token_interface_pair_mask, eps=1e-5)
 
         out_dict = {
             "pde": pde,

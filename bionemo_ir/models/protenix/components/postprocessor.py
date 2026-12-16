@@ -15,8 +15,14 @@
 
 """Select Protenix's highest-ranked candidate for the shared structure writers."""
 
-import numpy as np
+import math
+from collections.abc import Iterator
 
+import numpy as np
+from pydantic import BaseModel
+
+from bionemo_ir._torch.utils.ranking import best_af3, rank_af3
+from bionemo_ir.configs.base import FoldingRankingConfig as PostProcessorConfig
 from bionemo_ir.data.features.atom import (
     decode_atom_name_chars,
     decode_element_symbols,
@@ -48,24 +54,61 @@ INPUT_FEATURES = (
 class PostProcessor(PostProcessorBase):
     """Convert raw Protenix output into :class:`FoldingOutput`.
 
-    ``__call__`` returns the sample with the best ``ranking_score``. :meth:`samples` returns every sample,
-    best first.
+    The native path uses the confidence head's configured weights. Explicit AF3
+    ranking uses the shared weights and ranks a single chain on pTM.
     """
 
+    def __init__(self, config: BaseModel | dict[str, object] | None = None) -> None:
+        """Configure sample selection for Protenix.
+
+        Args:
+            config: A Pydantic model, a dictionary of options, or None. By default, Protenix uses
+                the confidence head's ``ranking_score``. Set ``ranking="af3"`` to use AF3 scoring.
+        """
+        super().__init__(PostProcessorConfig.from_config(config))
+
     def __call__(self, batch: dict, output: dict) -> FoldingOutput:
+        if self.config.ranking == "af3":
+            n = int(to_numpy(batch["token_mask"]).sum())
+            chains = to_numpy(batch["asym_id"]).reshape(-1)[:n]
+            scores = (
+                {
+                    "chain_indices": chains,
+                    "ptm": float(summary["ptm"]),
+                    "iptm": float(summary["iptm"]),
+                    "has_clash": float(summary["has_clash"]),
+                }
+                for summary in output["summary_confidence"]
+            )
+
+            def fallback_plddt(index: int) -> np.ndarray:
+                active = to_numpy(batch["atom_mask"]).reshape(-1).astype(bool)
+                ownership = to_numpy(batch["atom_to_token_idx"]).reshape(-1).astype(np.int64)
+                atom_plddt = to_numpy(output["full_data"][index]["atom_plddt"]) * 100
+                return _token_plddt(atom_plddt, active, ownership, n)
+
+            best = best_af3(scores, fallback_plddt=fallback_plddt)
+            result = self._record(batch, output, best["sample_index"])
+            result["sample_index"] = best["sample_index"]
+            result["ranking_score"] = best["ranking_score"]
+            return result
+
         summaries = output["summary_confidence"]
         best = max(range(len(summaries)), key=lambda i: float(summaries[i]["ranking_score"]))
         return self._record(batch, output, best)
 
     def samples(self, batch: dict, output: dict) -> list[FoldingOutput]:
-        """Return the :class:`FoldingOutput` of every sample, best ``ranking_score`` first.
+        """Return every sample best first, preserving the original order on ties."""
+        if self.config.ranking == "af3":
+            return rank_af3(self._af3_records(batch, output))
 
-        ``samples(batch, output)[0]`` is ``self(batch, output)``. The others follow by ``ranking_score``, highest
-        first, ties to the lower sample index and NaN scores last. Each record decodes its own sample.
-        """
         scores = [float(summary["ranking_score"]) for summary in output["summary_confidence"]]
         best = max(range(len(scores)), key=lambda i: scores[i])
         return [self._record(batch, output, index) for index in self.rank_samples(best, scores)]
+
+    def _af3_records(self, batch: dict, output: dict) -> Iterator[FoldingOutput]:
+        for index in range(len(output["summary_confidence"])):
+            yield self._record(batch, output, index)
 
     def _record(self, batch: dict, output: dict, best: int) -> FoldingOutput:
         """Decode sample ``best`` of the raw output into a :class:`FoldingOutput`."""
@@ -87,10 +130,8 @@ class PostProcessor(PostProcessorBase):
         b_factors = scatter_flat_atoms_to_folding_layout(
             np.repeat(atom_plddt[:, None], 3, axis=1), ownership, names, active, n
         ).positions[..., 0]
-        counts = np.bincount(ownership[active], minlength=n)
-        plddt = np.bincount(ownership[active], weights=atom_plddt[active], minlength=n) / np.maximum(counts, 1)
         pae = to_numpy(full[best]["token_pair_pae"])[:n, :n]
-        return FoldingOutput(
+        result = FoldingOutput(
             atom_positions=scattered.positions,
             atom_mask=scattered.mask,
             residue_types=one_hot_indices(batch["restype"][0])[:n],
@@ -99,7 +140,7 @@ class PostProcessor(PostProcessorBase):
             residue_names=list(batch["token_resnames"][:n]),
             mol_types=_FOLDING_MOL_TYPES[np.asarray(batch["token_mol_types"][:n], dtype=np.int64)],
             b_factors=b_factors,
-            plddt=plddt.astype(np.float32),
+            plddt=_token_plddt(atom_plddt, active, ownership, n),
             ptm=float(summaries[best]["ptm"]),
             iptm=float(summaries[best]["iptm"]),
             pae=pae,
@@ -107,3 +148,15 @@ class PostProcessor(PostProcessorBase):
             atom_names=scattered.names,
             atom_elements=scattered.elements,
         )
+        if self.config.ranking == "af3":
+            # Reuse Protenix's chain selection and its full or compact confidence summary.
+            result["has_clash"] = float(summaries[best]["has_clash"])
+            result["gpde"] = float(summaries[best].get("gpde", math.nan))
+        return result
+
+
+def _token_plddt(atom_plddt: np.ndarray, active: np.ndarray, ownership: np.ndarray, n: int) -> np.ndarray:
+    """Average active atoms within each token for both ranking and the decoded structure."""
+    counts = np.bincount(ownership[active], minlength=n)
+    totals = np.bincount(ownership[active], weights=atom_plddt[active], minlength=n)
+    return (totals / np.maximum(counts, 1)).astype(np.float32)

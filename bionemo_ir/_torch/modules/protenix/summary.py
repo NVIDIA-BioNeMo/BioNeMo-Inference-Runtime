@@ -32,6 +32,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from bionemo_ir._torch.utils.ranking import compute_ranking_score, contact_weighted_pde, polymer_chain_clashes
 from bionemo_ir.configs import BaseConfig
 
 
@@ -309,7 +310,7 @@ def calculate_chain_based_gpde(
     def _gpde(t1: torch.Tensor, t2: torch.Tensor) -> torch.Tensor:
         cp = contact_probs.index_select(-2, t1).index_select(-1, t2)
         pde = token_pair_pde.index_select(-2, t1).index_select(-1, t2)
-        return (pde * cp).sum(dim=(-1, -2)) / (cp.sum(dim=(-1, -2)) + eps)
+        return contact_weighted_pde(pde, cp, eps=eps)
 
     chain_gpde = torch.zeros(batch + (n_chain,), device=device)
     for a in range(n_chain):
@@ -348,26 +349,9 @@ def calculate_chain_based_plddt(atom_plddt: torch.Tensor, index: ChainIndex) -> 
 
 def calculate_clash(pred_coordinate: torch.Tensor, index: ChainIndex, threshold: float) -> torch.Tensor:
     """AF3 steric clash between polymer-chain pairs (ligand chains excluded)."""
-    n_sample = pred_coordinate.shape[0]
-    n_chain = index.n_chain
-    has_clash = torch.zeros(n_sample, n_chain, n_chain, device=pred_coordinate.device)
-    for s in range(n_sample):
-        for i in range(n_chain):
-            if not index.chain_is_polymer[i]:
-                continue
-            ci = pred_coordinate[s].index_select(0, index.chain_atoms(i))
-            for j in range(i + 1, n_chain):
-                if not index.chain_is_polymer[j]:
-                    continue
-                cj = pred_coordinate[s].index_select(0, index.chain_atoms(j))
-                total = (torch.cdist(ci, cj) < threshold).sum()
-                # OSS: total > 100 or total / min(n_i, n_j) > 0.5; for integer counts
-                # total / m > 0.5 exactly when 2 * total > m, so the flag stays on the device.
-                smaller = min(index.chain_atom_count[i], index.chain_atom_count[j])
-                flag = ((total > 100) | (2 * total > smaller)).float()
-                has_clash[s, i, j] = flag
-                has_clash[s, j, i] = flag
-    return has_clash.reshape(n_sample, -1).max(dim=-1).values
+    # Protenix includes a mixed chain when any of its atoms is polymeric.
+    chains = [index.chain_atoms(i) for i in range(index.n_chain) if index.chain_is_polymer[i]]
+    return polymer_chain_clashes(pred_coordinate, chains, threshold=threshold)
 
 
 class ProtenixConfidenceSummary(nn.Module):
@@ -466,11 +450,14 @@ class ProtenixConfidenceSummary(nn.Module):
         summary["iptm"] = calculate_iptm(pae_prob, chain_index.asym, everything, n_token, *pae_bins)
         summary["has_clash"] = calculate_clash(coordinate.unsqueeze(0), chain_index, cfg.af3_clash_threshold)[0]
         disorder = torch.zeros_like(summary["ptm"])
-        summary["ranking_score"] = (
-            cfg.iptm_weight * summary["iptm"]
-            + cfg.ptm_weight * summary["ptm"]
-            + cfg.disorder_weight * disorder
-            - cfg.clash_penalty * summary["has_clash"]
+        summary["ranking_score"] = compute_ranking_score(
+            summary["ptm"],
+            summary["iptm"],
+            summary["has_clash"],
+            ptm_weight=cfg.ptm_weight,
+            iptm_weight=cfg.iptm_weight,
+            clash_penalty=cfg.clash_penalty,
+            disorder_term=cfg.disorder_weight * disorder,
         )
 
         if compact_output:
@@ -481,7 +468,7 @@ class ProtenixConfidenceSummary(nn.Module):
             raise ValueError("Full confidence requires PDE logits and contact probabilities")
         token_pair_pde = logits_to_score(pde_logits.float(), *pde_bins)
         summary["plddt"] = atom_plddt.mean(dim=-1) * 100
-        summary["gpde"] = (token_pair_pde * contact_probs).sum(dim=[-1, -2]) / contact_probs.sum(dim=[-1, -2])
+        summary["gpde"] = contact_weighted_pde(token_pair_pde, contact_probs)
         summary.update(calculate_chain_based_gpde(token_pair_pde, contact_probs, chain_index))
         summary.update(calculate_chain_based_ptm(pae_prob, chain_index, *pae_bins))
         summary.update(calculate_chain_based_plddt(atom_plddt, chain_index))

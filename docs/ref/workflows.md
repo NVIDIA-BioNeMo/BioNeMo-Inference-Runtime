@@ -362,10 +362,12 @@ output.
 A postprocessor may set keys on the `FoldingOutput` it returns beyond the
 structure fields: a model's own score, the index of its diffusion sample, a
 nested table. Boltz-2 sets `confidence_score`, the `complex_*` scores,
-`pair_chains_iptm`, `pde` and `best_sample_idx` this way, and an OpenFold-3
-postprocessor can add gPDE and a ranking score. By default the runtime keeps the
-fixed confidences (`ptm`, `iptm`, `max_pae`, `plddt_mean`) and the scores the
-writer encodes, and drops these *extras*, so a caller never sees them.
+`pair_chains_iptm`, `pde` and `best_sample_idx` this way, and the OpenFold-3
+postprocessor adds `gpde`, `has_clash`, `ranking_score` and `sample_index` when
+configured with `postprocessor_config={"ranking": "af3"}`. By default the
+runtime keeps the fixed confidences (`ptm`, `iptm`, `max_pae`, `plddt_mean`)
+and the scores the writer encodes, and drops these *extras*, so a caller never
+sees them.
 
 `FoldingEngineSpec(keep_extras=True)` carries them to the caller without the
 runtime knowing a name. An extra is every key of the output that is not a

@@ -22,6 +22,10 @@ context. The plan's mode decides what the key means:
   order. This reproduces a reference implementation draw for draw, which parity gates need.
 - ``keyed`` returns a fresh context seeded from the root seed and the key. A result then depends on
   its key only, not on how tasks are ordered or batched, and one member can be replayed alone.
+- ``rfd4`` seeds the contexts of a beam search the way the RFD4 service does. A single pass draws from the root
+  seed, as ``compat`` does. A search gives every initial state, branch and lookahead rollout its own stream, named
+  by the beam rank, the branch and the step it starts or ends at. In ``compat`` mode, each branch and rollout
+  draws from the same generator, advancing it in call order.
 
 :data:`NULL_CONTEXT` is the context that draws nothing: an engine handed it keeps the randomness
 its input already carries, such as a request's own sampling seed.
@@ -37,7 +41,7 @@ import hashlib
 import random
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -45,6 +49,27 @@ import torch
 
 from bionemo_ir._torch.sampling.contracts import SamplingContext
 from bionemo_ir.experimental.workflows.contracts import RngContext
+
+_GOLDEN = 0x9E3779B97F4A7C15
+_MIX = 0xBF58476D1CE4E5B9
+_MASK = (1 << 63) - 1
+
+
+def derive_search_seed(parent: int, *parts: int) -> int:
+    """Mix ``parent`` with identity parts into a nonzero 63-bit seed, as the RFD4 service seeds its search streams.
+
+    The mix is a function of the parts, not of the order they are consumed in.
+
+    Args:
+        parent: Root search seed.
+        *parts: Nonnegative identity integers such as the beam rank, the branch and the step.
+    """
+    seed = int(parent) & _MASK
+    for part in parts:
+        seed ^= (int(part) + _GOLDEN) & _MASK
+        seed = (seed * _MIX) & _MASK
+        seed ^= seed >> 30
+    return seed if seed != 0 else 1
 
 
 def derive_seed(seed: int, key: Sequence[str | int]) -> int:
@@ -81,30 +106,35 @@ def derive_seed(seed: int, key: Sequence[str | int]) -> int:
 class RngPlan:
     """Where every random draw of a program run comes from.
 
-    Build one with :meth:`compat` or :meth:`keyed` rather than directly.
+    Build one with :meth:`for_seed`, :meth:`compat` or :meth:`keyed`.
 
     Attributes:
-        mode: ``compat`` (one shared context) or ``keyed`` (one context per key).
+        mode: ``compat`` (one shared context), ``keyed`` (one context per key) or ``rfd4`` (the RFD4 service's search
+            streams).
         seed: Root seed; in compat mode, the shared context's seed.
         device: Device of the generators that keyed mode creates.
         shared: The shared context in compat mode; ``None`` in keyed mode.
         prefix: Key prefix prepended in keyed mode (set by :meth:`scoped`).
+        steps: In ``rfd4`` mode, the steps a search starts at and its checkpoints, such as ``(0, 40, 60)``.
 
     Raises:
         ValueError: Invalid mode, compat mode without a shared context, or keyed mode with one.
     """
 
-    mode: Literal["compat", "keyed"]
+    mode: Literal["compat", "keyed", "rfd4"]
     seed: int
     device: torch.device = field(default_factory=lambda: torch.device("cpu"))
     shared: RngContext | None = None
     prefix: tuple[str | int, ...] = ()
+    steps: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.mode not in ("compat", "keyed"):
-            raise ValueError(f"RngPlan mode must be 'compat' or 'keyed', got {self.mode!r}")
+        if self.mode not in ("compat", "keyed", "rfd4"):
+            raise ValueError(f"RngPlan mode must be 'compat', 'keyed' or 'rfd4', got {self.mode!r}")
         if (self.mode == "compat") != (self.shared is not None):
             raise ValueError("compat mode needs a shared context and keyed mode takes none")
+        if self.mode != "rfd4" and self.steps:
+            raise ValueError("steps belong to the rfd4 mode")
 
     @classmethod
     def compat(cls, ctx: RngContext) -> RngPlan:
@@ -118,22 +148,40 @@ class RngPlan:
 
     @classmethod
     def for_seed(
-        cls, seed: int, mode: Literal["compat", "keyed"] = "keyed", device: torch.device | str = "cpu"
+        cls,
+        seed: int,
+        mode: Literal["compat", "keyed", "rfd4"] = "keyed",
+        device: torch.device | str = "cpu",
+        steps: Sequence[int] = (),
     ) -> RngPlan:
-        """Return the plan a request seed names: :meth:`keyed`, or :meth:`compat` over one context seeded with it.
+        """Return the random stream plan for a request seed.
 
         Args:
             seed: The request's seed.
-            mode: ``keyed`` gives every key its own stream; ``compat`` shares one stream, in the program's draw order.
+            mode: ``keyed`` isolates keys, ``compat`` shares one stream and ``rfd4`` seeds each search branch.
             device: Device of the generators.
+            steps: For ``rfd4``, the step a search starts at followed by its checkpoints.
         """
-        if mode == "keyed":
-            return cls.keyed(seed, device)
-        return cls.compat(SamplingContext.create(torch.device(device), seed=seed))
+        if mode == "compat":
+            if steps:
+                raise ValueError("steps belong to the rfd4 mode")
+            return cls.compat(SamplingContext.create(torch.device(device), seed=seed))
+        return cls(mode, seed, torch.device(device), steps=tuple(int(step) for step in steps))
+
+    def for_search(self, start: int, checkpoints: Sequence[int]) -> RngPlan:
+        """Bind step-based seeds to the intervals this search will actually run.
+
+        Args:
+            start: Initial step, including a resumed or partial start.
+            checkpoints: Remaining checkpoint steps in execution order.
+        """
+        if self.mode != "rfd4":
+            return self
+        return replace(self, steps=(start, *checkpoints))
 
     def scoped(self, *prefix: str | int) -> RngPlan:
         """Return a plan scoped by ``prefix`` in keyed mode, or ``self`` in compat mode."""
-        if self.shared is not None or not prefix:
+        if self.shared is not None or not prefix or self.mode == "rfd4":
             return self
         return RngPlan("keyed", self.seed, self.device, None, (*self.prefix, *prefix))
 
@@ -145,7 +193,29 @@ class RngPlan:
         """
         if self.shared is not None:
             return self.shared
+        if self.mode == "rfd4":
+            return SamplingContext.create(self.device, seed=self._rfd4_seed(key))
         return SamplingContext.create(self.device, seed=derive_seed(self.seed, (*self.prefix, *key)))
+
+    def _rfd4_seed(self, key: Sequence[str | int]) -> int:
+        """Return the seed of the stream ``key`` names under the RFD4 service's search seeding.
+
+        The keys are those of :class:`BeamSearch`: ``(task, "init", rank)``, ``(task, k, rank, branch)`` for the
+        advance of interval ``k`` and the same with ``"lookahead"`` appended for its rollout. A key of any other
+        shape uses ordinary keyed seeding, except for member zero of a single pass, which uses the root seed.
+        """
+        steps = self.steps
+        if len(key) == 3 and key[1] == "init" and isinstance(key[2], int):
+            return derive_search_seed(self.seed, 0, key[2])
+        if len(key) in (4, 5) and all(isinstance(part, int) for part in key[1:4]) and steps:
+            k, rank, branch = key[1:4]
+            if len(key) == 4 and k + 1 < len(steps):
+                return derive_search_seed(self.seed, 1, rank, branch, steps[k])
+            if len(key) == 5 and key[4] == "lookahead" and k + 1 < len(steps):
+                return derive_search_seed(self.seed, 2, rank, branch, steps[k + 1])
+        if len(key) == 2 and key[1] == 0:
+            return self.seed
+        return derive_seed(self.seed, key)
 
 
 class _NullContext(SamplingContext):

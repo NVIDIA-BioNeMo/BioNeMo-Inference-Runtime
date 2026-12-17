@@ -49,11 +49,21 @@ class SinglePass(Program):
         engine_name: Named engine slot to drive when multiple engines are supplied.
         metric: Metric to rank the candidates by, highest first; a candidate without it ranks last.
         keep: How many of the ranked candidates to keep; every candidate when ``None``. Needs ``metric``.
+        rows: Rows of the one state the run draws, each a candidate that shares the run's stream; ``None`` leaves the
+            count to the engine. More than one needs an engine that runs several rows in one state (``batched``).
     """
 
-    requires = Capabilities()
-
-    def __init__(self, engine_name: str | None = None, metric: str | None = None, keep: int | None = None) -> None:
+    def __init__(
+        self,
+        engine_name: str | None = None,
+        metric: str | None = None,
+        keep: int | None = None,
+        rows: int | None = None,
+    ) -> None:
+        if rows is not None and (isinstance(rows, bool) or rows < 1):
+            raise ValueError(f"rows must be a positive integer, got {rows!r}")
+        self.rows = rows
+        self.requires = Capabilities(batched=rows is not None and rows > 1)
         if keep is not None and metric is None:
             raise ValueError("keep needs a metric to rank by")
         if keep is not None and (isinstance(keep, bool) or keep < 1):
@@ -85,11 +95,10 @@ class SinglePass(Program):
         kept = keep_best(candidates, self.metric, selector, rng.context(task.task_id, "select"))
         return CandidateSet(task.task_id, kept, considered=len(candidates))
 
-    @staticmethod
-    def _rollout(task: Task, engine: Engine, rng: RngPlan) -> list[Candidate]:
+    def _rollout(self, task: Task, engine: Engine, rng: RngPlan) -> list[Candidate]:
         ctx = rng.context(task.task_id, 0)
         prepared = engine.prepare(task.batch)
         plan = engine.plan(task)
-        state = engine.init_state(prepared, InitMode("noise"), ctx)
+        state = engine.init_state(prepared, InitMode("noise", rows=self.rows), ctx)
         state = engine.advance(prepared, state, Segment(0, plan.num_steps), ctx)
         return assign_task(engine.readout(prepared, state), task)

@@ -388,10 +388,59 @@ columns from both sides before it joins that region back on
 no value for them and the comparison skips them. Its own log says what the
 reference is: `Did not map any unindexed regions to generated tokens`.
 
+## An unindexed motif placed on the design
+
+The section above restores a design without the insertion head's logits, so an
+unindexed motif stays unmapped. With the logits an inference run maps each
+unindexed token onto a generated one and moves the motif there. For the same
+cases, `<case>_insertion.npz` holds the structure upstream's export produces
+that way, compared against `restore_design` in `test_restore_insertion.py`.
+
+- `make_insertion_refs.py` writes `<case>_insertion.npz` with the restored
+  structure, `insertion_logits` and the mapping arrays `mapping_source` and
+  `mapping_target`.
+
+The logits are a seeded draw, saved in the reference, so both sides read the
+very same matrix. The decoded sample is the stand-in of
+`make_decoded_samples.py --designed GLN`: glutamine holds the motifs of the
+`mcsa` cases by name or by element, where the default glycine holds none beyond
+the backbone and upstream could only ever drop the mapping. It is rebuilt by
+the test and not committed, as the plain decoded sample is not.
+
+```bash
+python make_decoded_samples.py --designed GLN OUT <case>=<case>.cif.zst       # BioIR venv
+zstd -d <case>.cif.zst
+CLUSTER=local PROJECT_ROOT=<upstream> DATA_PATH=<any dir> PYTHONPATH=<upstream>/src \
+    python make_insertion_refs.py OUT <case>=<case>.cif                       # upstream venv
+```
+
+The cases are `mcsa37_no_ligand_m0110`, `mcsa37_m0110` and
+`mcsa1j79_unindexed_tip`, where upstream applies the mapping, and
+`motif_unindexed_1bcf`, whose 32 motifs no single residue holds, so upstream
+drops the mapping and the case pins that path. `mcsa1j79_unindexed_tip` is the
+input of the NIM's enzyme sample; its fixed coordinates sit one measured
+translation from restore's, which predates this comparison and is asserted
+rather than tolerated (`NOTES_RESTORE.md`).
+
 `pin_segment_lengths.py` runs in any environment with `zstandard`.
 `make_conditioned_refs.py` runs from the upstream tree with the interpreter of
 its environment, and decompressed inputs. Both are in this directory. The
 other tags are in `configs/datasets/val/` of the upstream tree.
+
+## Two sample requests of the RFD4 NIM
+
+`mcsa1j79_unindexed_tip` and `ss3wzs_sparse_masks` are the annotated mmCIF of
+`sample_requests/01_annotated_cif_enzyme.json` and
+`sample_requests/25_secondary_structure_conditioning.json` of the NIM
+(`rfd4-nim`, branch `1.1.0`), taken from the request's `file.content`
+verbatim and compressed. Their batches come from the commit above, with
+`make_conditioned_refs.py` and no tag, so they state what upstream builds from
+the input, not what the NIM sampler does with it. The first holds an unindexed
+aspartate that states its two tip atoms and no `CA`. The second states
+`_atomize`, `_mask_sequence_1_residue`, `_mask_n-terminus_1_residue` and
+`_mask_c-terminus_1_residue` as sparse integer categories. Upstream reads the
+integer `1` of a boolean annotation as false, so none of them marks an atom;
+the 37-atom ligand is atomized because no vocabulary names it.
 
 ## The file of a benchmark design
 
@@ -420,3 +469,43 @@ keeps the `_entry.author` the run stamped.
 `_entry.author` is the login of whoever ran it. The committed multi-chain file
 states `unknown_user` instead, which is the writer's own default; nothing else
 is edited.
+
+## Workflow comparisons
+
+`test_design_workflow_matches_upstream` runs the registered RFProteína
+workflow inline and pipelined with seed 11. It compares the batch the model
+receives, including the chain and molecule IDs, and the mmCIF the writer
+saves. The unconditional and partial cases replay the recorded predictions
+above. The other five use the fixed predictions from
+`make_decoded_samples.py` to test the data pipeline independently of model
+sampling.
+
+The motif, PPI, enzyme and RNA inputs are `motif_indexed_1qjg`,
+`ppi_bb_only_trka`, `mcsa37_m0110` and `pseudoknot_w05`. The enzyme case
+uses the export without insertion logits. The DNA input
+`dna_7m5w_structure_context.cif.zst` comes from
+`data/benchmarks/dna_binder/dna_binder_denovo_val/7m5w_structure_context.cif`
+at the public RFD4-Proteina revision
+`9b9177c3bcd083cb9f6d0d022e948e3169b86b93`. `pin_segment_lengths.py` fixes
+the segment lengths and preserves the legacy mask columns.
+
+The DNA batch and the four new `*_generated.cif.zst` files use the same
+upstream revision as the other reference batches, `3bb289f120f3`, with
+AtomWorks 3.0.4 and Biotite 1.6.0. The batch follows
+`make_conditioned_refs.py` without a metric tag. The files use the restored
+arrays described above and AtomWorks' `to_cif_file`. The comparison checks
+the block name and entry against the request ID and writer defaults. Only the
+coordinate values in `condition_coordinate_1_atom` and
+`annotation_coords-with-insertion_1_atom` use the existing absolute and
+relative tolerances of `1e-6`. The printed atom coordinates and all other
+columns must match exactly.
+
+A separate replay against the public revision `9b9177c3bcd0` used its
+centering and annotation conventions and accounted for the chain-centroid
+key rename described above. All seven cases matched on the printed atom
+coordinates. Three differences remain against that revision on both backends.
+The public code averages in float32, while BioIR uses float64. The largest
+absolute differences in the partial and DNA batches were `3.14e-6` and
+`1.03e-6`, respectively. For the fixed RNA predictions, no input atom
+names survive the substitution. The public exporter writes `.` in the
+per-atom source column, while BioIR retains the residue source labels.

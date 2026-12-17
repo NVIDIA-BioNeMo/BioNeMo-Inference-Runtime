@@ -176,8 +176,7 @@ def required_threshold_keys(thresholds: Mapping[str, ThresholdSpec]) -> set[str]
 def compute_reward(metrics: Mapping[str, float], terms: Mapping[str, RewardTerm]) -> float:
     """Aggregate ``metrics`` according to ``terms``, returning ``-inf`` when any nonzero term is invalid.
 
-    An empty mapping returns ``0.0`` (preserving input order on tie-breaking). Raw ``metrics`` are
-    never mutated.
+    An empty mapping returns ``0.0``. The selector breaks ties. Raw ``metrics`` are never mutated.
     """
     total = 0.0
     for key, term in terms.items():

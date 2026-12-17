@@ -976,7 +976,11 @@ def test_restore_refuses_a_residue_level_column_that_varies_within_a_residue(par
         restore_structure(decoded, batch, with_field(structure, atom_name=names))
 
 
-def test_postprocessor_restores_batched_rows_with_independent_owning_buffers(partial_run: tuple) -> None:
+@pytest.mark.parametrize("extras", [{}, {"insertion_logits": torch.empty(1, 100, 100)}])
+def test_postprocessor_restores_batched_rows_with_independent_owning_buffers(
+    partial_run: tuple,
+    extras: dict[str, torch.Tensor],
+) -> None:
     from bionemo_ir.models.rfproteina.components.restore import RFProteinaPostProcessor
 
     decoded, batch, structure = partial_run
@@ -1002,7 +1006,7 @@ def test_postprocessor_restores_batched_rows_with_independent_owning_buffers(par
         _FakeModel(),
         {"structure": structure, "features": batch},
         {"bb_ca": bb_ca, "local_latents": local_latents},
-        {},
+        extras,
     )
     assert "_batched_rows" in result
     rows = result["_batched_rows"]
@@ -1010,3 +1014,87 @@ def test_postprocessor_restores_batched_rows_with_independent_owning_buffers(par
     assert rows[0]["structure"] is not rows[1]["structure"]
     assert not np.shares_memory(rows[0]["coords_ca"], rows[1]["coords_ca"])
     assert np.allclose(rows[1]["coords_ca"] - rows[0]["coords_ca"], 1.0, atol=1e-4)
+
+
+def test_a_one_or_two_atom_motif_is_fitted_before_its_rmsd() -> None:
+    fixed = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]], dtype=torch.float64)
+    moved = fixed + torch.tensor([10.0, 0.0, 0.0], dtype=torch.float64)
+
+    assert restore_module._kabsch_rmsd(moved[:1], fixed[:1]) == pytest.approx(0.0, abs=1e-9)
+    assert restore_module._kabsch_rmsd(moved, fixed) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_sparse_insertion_scopes_and_coordinate_groups(partial_run: tuple) -> None:
+    """Only atom-level values are restricted to matched atoms, and disjoint groups coexist."""
+    design = restore_structure(*partial_run)
+    count = int(restore_module._token_starts(design)[1])
+    assert count > 2
+    sequence = "condition_sequence_1_residue"
+    probability = "condition_sequence-probability-ALA_1_residue"
+    hotspot = "condition_hotspot_1_atom"
+    group = "condition_CoordinateGroup_1_atom"
+    fixed = "condition_coordinate_1_atom"
+    design.annotations[sequence][:count] = "<M>"
+    design.annotations[group][:count] = -1
+    design.annotations[group][0] = 0
+    design.annotations[fixed][:count] = np.nan
+    design.annotations[fixed][0] = design.coord[0]
+    incoming = np.full((2, 3), np.nan)
+    incoming[1] = design.coord[1]
+    motif = restore_module._Motif(
+        names=design.atom_name[:2],
+        elements=design.element[:2],
+        coord=design.coord[:2],
+        values={
+            sequence: design.res_name[:2],
+            probability: np.full(2, 0.5),
+            hotspot: np.array([True, False]),
+            fixed: incoming,
+        },
+        group=np.array([-1, 0]),
+        index_group=1,
+        component="A1",
+        res_name=str(design.res_name[0]),
+        sequence_conditioned=True,
+        is_atomized=False,
+    )
+    placed = restore_module._place_motifs(design, [motif], {0: 0}).annotations
+    assert (placed[sequence][:count] == design.res_name[0]).all()
+    assert (placed[probability][:count] == 0.5).all()
+    assert placed[hotspot][0] and not placed[hotspot][1:count].any()
+    assert placed[group][:2].tolist() == [0, 0]
+
+    with pytest.raises(restore_module.ConditionConflictError, match="coordinate group"):
+        restore_module._place_motifs(design, [motif._replace(group=np.array([1, 0]))], {0: 0})
+    design.annotations[sequence][count - 1] = "XXX"
+    with pytest.raises(restore_module.ConditionConflictError, match=sequence):
+        restore_module._place_motifs(design, [motif], {0: 0})
+
+
+def test_metrics_only_measure_emitted_atoms() -> None:
+    """An in-context reference slot cannot contribute to either decoded-atom metric."""
+    coords = torch.zeros(1, 4, 1, 3)
+    coords[0, 0, 0, 0] = 10
+    coords[0, 3, 0, 0] = 10
+    atoms = {"coors": coords, "atom_mask": torch.ones(1, 4, 1, dtype=torch.bool)}
+    features = {
+        "condition_coordinate_1_atom": coords.clone(),
+        "token_type": torch.tensor([[0, 0, 3, 3]]),
+        "is_in_context_conditioning": torch.tensor([[False, True, False, False]]),
+        "supports_local_latent": torch.tensor([[True, False, False, False]]),
+    }
+    features["condition_coordinate_1_atom"][0, 1, 0, 0] = 50
+    metrics = restore_module.local_design_metrics(atoms, features, torch.ones(4, dtype=torch.bool))
+    assert metrics[restore_module.MOTIF_RMSD_KEY] == pytest.approx(0.0, abs=1e-6)
+    assert metrics[restore_module.LIGAND_CONTACT_KEY] == 0.5
+
+
+def test_contact_blocks_cover_both_axes_and_keep_the_strict_cutoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Include a match in the final block and a pair right at the cutoff."""
+    monkeypatch.setattr(restore_module, "_CONTACT_BLOCK", 2)
+    coords = torch.zeros(1, 6, 1, 3)
+    coords[0, :, 0, 0] = torch.tensor([0.0, 20.0, 40.0, 4.5, 60.0, 41.0])
+    atoms = {"coors": coords, "atom_mask": torch.ones(1, 6, 1, dtype=torch.bool)}
+    features = {"token_type": torch.tensor([[0, 0, 0, 3, 3, 3]])}
+    metrics = restore_module.local_design_metrics(atoms, features, torch.ones(6, dtype=torch.bool))
+    assert metrics[restore_module.LIGAND_CONTACT_KEY] == pytest.approx(1 / 3)

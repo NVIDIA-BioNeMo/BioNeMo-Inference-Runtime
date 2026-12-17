@@ -23,6 +23,7 @@ relaxed: every value is compared as the text the file holds.
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 from pathlib import Path
 
@@ -31,9 +32,10 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure
 from bionemo_ir.data.schemas import AnnotatedStructure
 from bionemo_ir.data.schemas.amino_acid_components import STANDARD_AMINO_ACIDS, standard_component
-from bionemo_ir.data.writers.design_cif import design_cif_text, write_design_cif
+from bionemo_ir.data.writers.design_cif import design_cif_text, legacy_design_annotations, write_design_cif
 from bionemo_ir.models.rfproteina.components.restore import decode_to_atoms, restore_structure
 from tests.experimental.design.fixtures import DATA, call, load_batch, load_trace, load_tree
 from tests.experimental.design.test_restore import (
@@ -187,6 +189,93 @@ def test_the_entry_carries_a_stamp_only_when_given(lysine: AnnotatedStructure) -
         design_cif_text(lysine, entry_id="x", author="Ada Lovelace", date="2026-11-17", time="01:02:03")
     )
     assert stamped["entry"] == {"id": ["x"], "author": ["Ada Lovelace"], "date": ["2026-11-17"], "time": ["01:02:03"]}
+
+
+def test_entity_categories_and_legacy_annotations_are_independent(
+    lysine: AnnotatedStructure,
+) -> None:
+    categories = parsed_categories(design_cif_text(legacy_design_annotations(lysine), include_entities=False))
+    assert not {"entity", "entity_poly", "entity_poly_seq"} & set(categories)
+    assert "annotation_src-component_1_atom" in categories["atom_site"]
+    assert "annotation_src-component_1_residue" not in categories["atom_site"]
+    assert "entity" in parsed_categories(design_cif_text(legacy_design_annotations(lysine)))
+    assert (
+        "annotation_src-component_1_residue"
+        in parsed_categories(design_cif_text(lysine, include_entities=False))["atom_site"]
+    )
+
+
+def test_legacy_writer_settings_still_select_both_options() -> None:
+    from bionemo_ir.experimental.workflows.tasks.design import DesignWriterStageConfig
+
+    assert DesignWriterStageConfig(layout="rfd4_nim") == DesignWriterStageConfig(
+        include_entities=False, legacy_annotations=True
+    )
+    assert DesignWriterStageConfig(layout="bioir") == DesignWriterStageConfig()
+
+
+def test_legacy_annotations_keep_explicit_entity_ids(lysine: AnnotatedStructure) -> None:
+    reference = with_annotation(lysine, "b_factor_absent", np.ones(lysine.n_atoms, dtype=bool))
+    ids = np.full(lysine.n_atoms, 7)
+    structure = with_annotation(lysine, "label_entity_id", ids)
+    assert np.array_equal(legacy_design_annotations(structure, reference).annotations["label_entity_id"], ids)
+
+
+def test_a_legacy_input_gets_its_default_conditions_written_out(lysine: AnnotatedStructure) -> None:
+    n = lysine.n_atoms
+    legacy = dataclasses.replace(
+        lysine,
+        annotations={
+            **lysine.annotations,
+            "mask_index_1_residue": np.full(n, True),
+            "mask_coordinate_1_atom": np.full(n, False),
+        },
+    )
+    sequence = "condition_sequence_1_residue"
+    plain = {
+        k: v
+        for k, v in lysine.annotations.items()
+        if k not in ("condition_index_1_residue", "condition_coordinate_1_atom")
+    }
+    stated = {**plain, sequence: np.full(n, "<M>")}
+    structure = dataclasses.replace(lysine, annotations=stated)
+
+    written = legacy_design_annotations(structure, legacy)
+    names = list(written.annotations)
+
+    assert names[names.index(sequence) + 1] == "condition_index_1_residue"
+    assert bool(written.annotations["condition_index_1_residue"].all())
+    assert np.isnan(written.annotations["condition_coordinate_1_atom"]).all()
+    # An input without the legacy masks states nothing extra.
+    assert "condition_index_1_residue" not in legacy_design_annotations(structure, lysine).annotations
+    assert "condition_coordinate_1_atom" not in legacy_design_annotations(structure, lysine).annotations
+
+
+def test_legacy_source_label_requires_a_retained_atom(lysine: AnnotatedStructure) -> None:
+    key = "annotation_src-component_1_residue"
+    legacy = "annotation_src-component_1_atom"
+    labelled = with_annotation(lysine, key, np.full(lysine.n_atoms, "A1"))
+    names = np.full(lysine.n_atoms, "NEW")
+    replaced = dataclasses.replace(labelled, atom_name=names)
+    assert set(legacy_design_annotations(replaced, labelled).annotations[legacy]) == {"."}
+
+    names[0] = lysine.atom_name[0]
+    assert set(legacy_design_annotations(replaced, labelled).annotations[legacy]) == {"A1"}
+    assert set(replaced.annotations[key]) == {"A1"}
+
+
+def test_a_realized_segment_label_reads_as_the_inputs_dot_with_legacy_annotations(lysine: AnnotatedStructure) -> None:
+    labels = np.array(["250-250"] * lysine.n_atoms)
+    labelled = dataclasses.replace(
+        lysine, annotations={**lysine.annotations, "annotation_src-component_1_residue": labels}
+    )
+    kept = dataclasses.replace(
+        labelled,
+        annotations={**labelled.annotations, "annotation_src-component_1_residue": np.array(["A17"] * lysine.n_atoms)},
+    )
+
+    assert set(legacy_design_annotations(labelled).annotations["annotation_src-component_1_atom"]) == {"."}
+    assert set(legacy_design_annotations(kept).annotations["annotation_src-component_1_atom"]) == {"A17"}
 
 
 @pytest.mark.parametrize("entry_id", ["", "two words", "tab\tbed"])
@@ -531,3 +620,45 @@ def test_values_that_need_quoting_read_back_unchanged(lysine: AnnotatedStructure
     text = design_cif_text(with_annotation(lysine, "note", column))
     assert parsed_categories(text)["atom_site"]["note"] == column.tolist()
     assert gemmi.cif.read_string(text).sole_block().name == "design"
+
+
+@pytest.mark.parametrize("include_entities", [True, False])
+def test_reread_file_keeps_an_absent_b_factor_column_absent(include_entities: bool) -> None:
+    text = read_zst(DATA / "mcsa37_m0110_generated.cif.zst")
+    structure = read_annotated_structure(text)
+    written = design_cif_text(structure, include_entities=include_entities)
+
+    assert parsed_categories(written)["atom_site"] == parsed_categories(text)["atom_site"]
+
+
+def test_reread_file_can_gain_explicit_b_factors() -> None:
+    structure = read_annotated_structure(DATA / "mcsa37_m0110_generated.cif.zst")
+    values = structure.b_factor.copy()
+    values[0] = 0.0
+    written = design_cif_text(dataclasses.replace(structure, b_factor=values))
+
+    site = parsed_categories(written)["atom_site"]
+    assert "b_factor_absent" not in site
+    assert site["B_iso_or_equiv"] == values.astype(str).tolist()
+
+
+def test_a_file_without_a_b_factor_column_has_none_written_with_legacy_annotations(lysine: AnnotatedStructure) -> None:
+    absent = np.ones(lysine.n_atoms, dtype=bool)
+    reference = dataclasses.replace(lysine, annotations={**lysine.annotations, "b_factor_absent": absent})
+
+    kept = parsed_categories(design_cif_text(legacy_design_annotations(lysine, lysine), include_entities=False))
+    dropped = parsed_categories(design_cif_text(legacy_design_annotations(lysine, reference), include_entities=False))
+
+    assert "B_iso_or_equiv" in kept["atom_site"]
+    assert "B_iso_or_equiv" not in dropped["atom_site"]
+
+
+def test_the_legacy_index_condition_is_written_without_a_sequence_condition(lysine: AnnotatedStructure) -> None:
+    n = lysine.n_atoms
+    legacy = dataclasses.replace(lysine, annotations={**lysine.annotations, "mask_index_1_residue": np.full(n, True)})
+    plain = {k: v for k, v in lysine.annotations.items() if k not in ("condition_index_1_residue",)}
+    structure = dataclasses.replace(lysine, annotations=plain)
+
+    written = legacy_design_annotations(structure, legacy)
+
+    assert bool(written.annotations["condition_index_1_residue"].all())

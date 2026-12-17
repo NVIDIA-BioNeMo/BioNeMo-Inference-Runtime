@@ -90,6 +90,8 @@ _REMOVED = (
     f"{_WORKFLOWS}.pipeline",
     f"{_WORKFLOWS}.specs",
     f"{_WORKFLOWS}.selectors",
+    f"{_WORKFLOWS}.tasks.design.rfd4_atomworks",
+    f"{_WORKFLOWS}.tasks.design.rfd4_metrics",
     f"{_FOLDING}.family",
     f"{_FOLDING}.processor",
     "bionemo_ir.models.boltz2_affinity.components.numerics",

@@ -657,3 +657,27 @@ def test_rounds_clears_stale_error_when_task_recovers_or_keeps_candidates() -> N
     assert len(by_id["recover"].candidates) == 1 and by_id["recover"].error is None
     assert len(by_id["keep_earlier"].candidates) == 1 and by_id["keep_earlier"].error is None
     assert by_id["always_fail"].candidates == [] and by_id["always_fail"].error == "second error"
+
+
+def test_single_pass_rows_draw_one_state_of_that_many_rows() -> None:
+    from tests.experimental.workflows.toy_engines import ToyBatchedEngine
+
+    engine = ToyBatchedEngine()
+    [result] = SinglePass(rows=3).run([Task("t0", {"members": 1})], engine, {}, _plan(5))
+
+    assert engine.calls.advance == [(0, engine.num_steps)]
+    assert len(result.candidates) == 3
+    assert SinglePass(rows=3).requires.batched and not SinglePass().requires.batched
+
+
+def test_partial_rows_and_single_pass_rows_are_validated() -> None:
+    from bionemo_ir.experimental.workflows import PartialSpec, SinglePassSpec
+
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="rows"):
+            SinglePass(rows=bad)
+        with pytest.raises(ValueError, match="rows"):
+            Partial(0.5, rows=bad)
+    assert SinglePassSpec(rows=4).build().rows == 4
+    assert PartialSpec(t=0.5, rows=2).build().rows == 2
+    assert Partial(0.5, rows=2).requires.batched

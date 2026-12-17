@@ -49,6 +49,7 @@ import pickle
 import re
 import zipfile
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -1291,12 +1292,38 @@ class _MetadataStub(dict):
         return _MetadataStub()
 
 
+class _ConfigNode(_MetadataStub):
+    """Inert record of an OmegaConf container or value node: it keeps its pickled state and runs no code."""
+
+    state: Any = None
+
+    def __setstate__(self, state: Any) -> None:
+        self.state = state
+
+
+#: OmegaConf classes whose pickled state holds the experiment config. They resolve to :class:`_ConfigNode`, so the
+#: data survives while no omegaconf code is imported or called.
+_CONFIG_GLOBALS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("omegaconf.dictconfig", "DictConfig"),
+        ("omegaconf.listconfig", "ListConfig"),
+        ("omegaconf.nodes", "AnyNode"),
+        ("omegaconf.nodes", "StringNode"),
+        ("omegaconf.nodes", "IntegerNode"),
+        ("omegaconf.nodes", "FloatNode"),
+        ("omegaconf.nodes", "BooleanNode"),
+    }
+)
+
+
 class _WeightsOnlyUnpickler(pickle.Unpickler):
-    """Resolve tensor-rebuilding globals only; stub the rest."""
+    """Resolve tensor-rebuilding globals only; keep config nodes inert; stub the rest."""
 
     def find_class(self, module: str, name: str) -> Any:
         if (module, name) in _WEIGHT_GLOBALS or (module == "torch" and name.endswith("Storage")):
             return getattr(importlib.import_module(module), name)
+        if (module, name) in _CONFIG_GLOBALS:
+            return _ConfigNode
         return _MetadataStub
 
 
@@ -1308,6 +1335,149 @@ class _RestrictedPickleModule:
     @staticmethod
     def load(file: io.IOBase, **kwargs: Any) -> Any:
         return _WeightsOnlyUnpickler(file, **kwargs).load()
+
+
+def _plain_config(node: Any) -> Any:
+    """Return the plain Python value an inert config node holds; anything unrecognised becomes ``None``."""
+    if isinstance(node, _ConfigNode):
+        content = node.state.get("_content") if isinstance(node.state, dict) else None
+        if isinstance(content, dict):
+            return {str(key): _plain_config(value) for key, value in content.items()}
+        if isinstance(content, list):
+            return [_plain_config(value) for value in content]
+        value = node.state.get("_val") if isinstance(node.state, dict) else None
+        return _plain_config(value) if isinstance(value, _ConfigNode) else value
+    if isinstance(node, _MetadataStub):
+        return None
+    if isinstance(node, dict):
+        return {str(key): _plain_config(value) for key, value in node.items()}
+    if isinstance(node, list | tuple):
+        return [_plain_config(value) for value in node]
+    return node if isinstance(node, int | float | str | bool | type(None)) else None
+
+
+@dataclass(frozen=True)
+class RFProteinaCheckpoint:
+    """A released checkpoint read without trusting it: its tensors and the experiment config it recorded.
+
+    Attributes:
+        state: The tensors of the state dictionary.
+        config: The recorded experiment config (``hyper_parameters.cfg_exp``) as plain data, empty when the file
+            records none. It holds the settings the checkpoint was trained with: ``nn``, ``product_flowmatcher``
+            and, for an adapted flow checkpoint, ``lora``.
+    """
+
+    state: Mapping[str, torch.Tensor]
+    config: Mapping[str, Any]
+
+
+#: Reference-noise settings a flow checkpoint records per modality, under the names the reference config uses.
+_REFERENCE_LAW_KEYS = (
+    "zero_com_noise",
+    "stochastic_centering_mode",
+    "stochastic_centering_scale",
+    "stochastic_centering_scope",
+    "stochastic_centering_group_keys",
+)
+
+
+def rfproteina_lora_options(
+    config: Mapping[str, Any], source: str = "checkpoint", *, alpha_override: float | None = None
+) -> dict[str, Any] | None:
+    """Return the ``merge_rfproteina_lora`` options a checkpoint's recorded ``lora`` block states.
+
+    The adapter tensors do not record ``lora_alpha``, so the checkpoint's own config is the only source that cannot
+    be wrong for a different adapter.
+
+    Args:
+        config: Plain checkpoint configuration.
+        source: Checkpoint identifier used in validation errors.
+        alpha_override: Explicit scale to use even if the recorded scale is missing.
+
+    Returns:
+        ``{"lora_alpha", "use_rslora"}``, or ``None`` when the config records no adapter.
+
+    Raises:
+        ValueError: The block has no numeric ``lora_alpha``, or the adapter is DoRA, which cannot be folded.
+    """
+    lora = config.get("lora")
+    if not isinstance(lora, Mapping):
+        return None
+    alpha = lora.get("lora_alpha") if alpha_override is None else alpha_override
+    if alpha is None:
+        raise ValueError(f"{source} records a lora block without lora_alpha; its adapters cannot be scaled")
+    if lora.get("use_dora"):
+        raise ValueError(f"{source}: DoRA adapters cannot be merged")
+    try:
+        scale = float(alpha)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{source}: lora.lora_alpha must resolve to a number, got {alpha!r}") from error
+    return {"lora_alpha": scale, "use_rslora": bool(lora.get("use_rslora", False))}
+
+
+def rfproteina_reference_laws(config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return the reference-noise laws of the recorded ``product_flowmatcher``, keyed by modality.
+
+    The result feeds ``simulation_config_from_sampler(reference_by_mode=...)``, so a run starts from the noise the
+    checkpoint was trained to start from. A config without the block gives an empty mapping, which leaves the
+    released defaults in place.
+
+    Args:
+        config: Plain checkpoint configuration containing the optional flow settings.
+    """
+    flow = config.get("product_flowmatcher")
+    if not isinstance(flow, Mapping):
+        return {}
+    laws: dict[str, dict[str, Any]] = {}
+    for mode in ("bb_ca", "local_latents"):
+        recorded = flow.get(mode)
+        if isinstance(recorded, Mapping):
+            laws[mode] = {
+                key: tuple(recorded[key]) if key.endswith("_keys") else recorded[key]
+                for key in _REFERENCE_LAW_KEYS
+                if key in recorded
+            }
+    return laws
+
+
+def _read_restricted(checkpoint: str | Path) -> Any:
+    return torch.load(
+        str(checkpoint),
+        map_location="cpu",
+        mmap=zipfile.is_zipfile(checkpoint),  # A legacy, non-zip file cannot be mapped.
+        weights_only=False,  # Guarded by _RestrictedPickleModule, not by torch.
+        pickle_module=_RestrictedPickleModule,
+    )
+
+
+def read_rfproteina_checkpoint(checkpoint: str | Path) -> RFProteinaCheckpoint:
+    """Read a released Lightning checkpoint: its tensors and the experiment config it recorded.
+
+    The file is parsed as :func:`load_rfproteina_checkpoint_state` parses it, so no global the file names is imported
+    or called. Only OmegaConf's config containers are kept, as inert records, and flattened into plain data.
+
+    Args:
+        checkpoint: Path to the native checkpoint file.
+
+    Raises:
+        TypeError: The file holds no state dictionary of tensors.
+    """
+    loaded = _read_restricted(checkpoint)
+    tensors = _state_tensors(loaded)
+    hyper = loaded.get("hyper_parameters") if isinstance(loaded, Mapping) else None
+    cfg_exp = hyper.get("cfg_exp") if isinstance(hyper, Mapping) else None
+    config = _plain_config(cfg_exp)
+    return RFProteinaCheckpoint(state=tensors, config=config if isinstance(config, dict) else {})
+
+
+def _state_tensors(loaded: Any) -> dict[str, torch.Tensor]:
+    state = loaded.get("state_dict", loaded) if isinstance(loaded, Mapping) else loaded
+    if not isinstance(state, Mapping):
+        raise TypeError("RFProteína checkpoint does not contain a state dictionary")
+    tensors = {key: value for key, value in state.items() if torch.is_tensor(value)}
+    if not tensors:
+        raise TypeError("RFProteína checkpoint state dictionary holds no tensors")
+    return tensors
 
 
 def load_rfproteina_checkpoint_state(checkpoint: str | Path | Mapping[str, torch.Tensor]) -> Mapping[str, torch.Tensor]:
@@ -1331,20 +1501,7 @@ def load_rfproteina_checkpoint_state(checkpoint: str | Path | Mapping[str, torch
     """
     if isinstance(checkpoint, Mapping):
         return checkpoint.get("state_dict", checkpoint) if "state_dict" in checkpoint else checkpoint
-    loaded = torch.load(
-        str(checkpoint),
-        map_location="cpu",
-        mmap=zipfile.is_zipfile(checkpoint),  # A legacy, non-zip file cannot be mapped.
-        weights_only=False,  # Guarded by _RestrictedPickleModule, not by torch.
-        pickle_module=_RestrictedPickleModule,
-    )
-    state = loaded.get("state_dict", loaded) if isinstance(loaded, Mapping) else loaded
-    if not isinstance(state, Mapping):
-        raise TypeError("RFProteína checkpoint does not contain a state dictionary")
-    tensors = {key: value for key, value in state.items() if torch.is_tensor(value)}
-    if not tensors:
-        raise TypeError("RFProteína checkpoint state dictionary holds no tensors")
-    return tensors
+    return _state_tensors(_read_restricted(checkpoint))
 
 
 def _load_state_folding_lora(

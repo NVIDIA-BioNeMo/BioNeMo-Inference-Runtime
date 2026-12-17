@@ -48,13 +48,15 @@ class Partial(Program):
     Args:
         t: Corruption time in ``[0, 1]``.
         members: Designs drawn per task. More than one needs an engine with ``context_rng``.
+        rows: Rows of the state each member holds, drawn from the member's stream, so a service that runs its replicates
+            in one batch is reproduced. ``None`` leaves the count to the engine. More than one needs ``batched``.
         engine_name: Named engine slot to drive when multiple engines are supplied.
 
     Raises:
         ValueError: ``t`` outside ``[0, 1]`` or fewer than one member.
     """
 
-    def __init__(self, t: float, members: int = 1, engine_name: str | None = None) -> None:
+    def __init__(self, t: float, members: int = 1, engine_name: str | None = None, rows: int | None = None) -> None:
         if not 0.0 <= t <= 1.0:
             raise ValueError(f"t must lie in [0, 1], got {t}")
         if members < 1:
@@ -62,7 +64,10 @@ class Partial(Program):
         self.t = t
         self.members = members
         self.engine_name = engine_name
-        self.requires = Capabilities(partial=True, context_rng=members > 1)
+        if rows is not None and (isinstance(rows, bool) or rows < 1):
+            raise ValueError(f"rows must be a positive integer, got {rows!r}")
+        self.rows = rows
+        self.requires = Capabilities(partial=True, context_rng=members > 1, batched=rows is not None and rows > 1)
 
     def run(
         self, tasks: Sequence[Task], engines: EngineInput, scorers: Mapping[str, Scorer], rng: RngPlan
@@ -84,7 +89,7 @@ class Partial(Program):
         candidates: list[Candidate] = []
         for member in range(self.members):
             ctx = rng.context(task.task_id, member)
-            state = engine.init_state(prepared, InitMode("corrupt", t=snapped_t), ctx)
+            state = engine.init_state(prepared, InitMode("corrupt", t=snapped_t, rows=self.rows), ctx)
             state = engine.advance(prepared, state, Segment(start, plan.num_steps), ctx)
             provenance = {"member": member, "t": self.t, "start_step": start}
             candidates += lineage(task, str(member), engine.readout(prepared, state), provenance)

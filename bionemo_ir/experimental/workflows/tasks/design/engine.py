@@ -110,8 +110,12 @@ class GenerativeModel(Protocol):
         """
         ...
 
-    def encode_state(self, batch: Mapping[str, Any], generator: torch.Generator | None) -> Any:
-        """Return the input encoded into a clean state, which a partial run corrupts to its start time."""
+    def encode_state(self, batch: Mapping[str, Any], generator: torch.Generator | None, rows: int | None = None) -> Any:
+        """Encode the input for partial corruption.
+
+        As with ``sample_reference``, batched models accept an explicit row count. A deterministic
+        encoder can return one clean row for the engine to broadcast before corruption.
+        """
         ...
 
     def corrupt(
@@ -408,8 +412,10 @@ class DesignEngine(GenerativeEngine):
             if not isinstance(mode.given, DesignState):
                 raise ValueError("InitMode('given') needs a state this engine produced")
             return mode.given
+        if mode.rows is not None and mode.rows > 1 and not self.capabilities.batched:
+            raise TypeError("multiple rows require a batched design engine")
+        rows = {"rows": mode.rows} if mode.rows is not None and self.capabilities.batched else {}
         if mode.kind == "noise":
-            rows = {} if mode.rows is None else {"rows": mode.rows}
             return DesignState(value=self.model.sample_reference(prepared, generator, **rows), step=0)
         if mode.kind == "corrupt":
             if not self.capabilities.partial:
@@ -420,7 +426,7 @@ class DesignEngine(GenerativeEngine):
             step = plan.step_at(mode.t)
             if step >= plan.num_steps:
                 raise ValueError(f"t={mode.t} corrupts to the clean state, which leaves no step to integrate")
-            clean = self.model.encode_state(prepared, generator)
+            clean = self.model.encode_state(prepared, generator, **rows)
             if mode.rows is not None and mode.rows > 1 and _leading_rows(clean) == 1:
                 clean = _select(clean, [0] * mode.rows)
             value = self.model.corrupt(prepared, clean, step, self.model.schedule(), generator)

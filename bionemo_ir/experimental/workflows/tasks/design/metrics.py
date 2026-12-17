@@ -38,9 +38,10 @@ from bionemo_ir.data.schemas.amino_acid_components import (
     dictionary_component,
     standard_component,
 )
-from bionemo_ir.data.schemas.design import AnnotatedStructure, residue_starts
+from bionemo_ir.data.schemas.design import AnnotatedStructure, numeric_annotation, residue_starts
 from bionemo_ir.experimental.workflows.candidates import Candidate
 from bionemo_ir.experimental.workflows.providers import MetricsProvider, register_metrics_provider
+from bionemo_ir.experimental.workflows.tasks.design import condition_metrics
 
 with pipeline_extra():
     from biotite.structure import (
@@ -51,6 +52,7 @@ with pipeline_extra():
         annotate_sse,
         connect_via_distances,
         connect_via_residue_names,
+        filter_amino_acids,
         rmsd,
         superimpose,
     )
@@ -288,44 +290,6 @@ def _atom_array_residue_starts(array: AtomArray) -> np.ndarray:
     return residue_starts(array.chain_id, array.res_id, array.ins_code, array.res_name)
 
 
-def _coordinate_conditioned_mask(structure: AnnotatedStructure) -> np.ndarray:
-    """Boolean mask of atoms pinned to input coordinates by annotations."""
-    pinned = np.zeros(structure.n_atoms, dtype=bool)
-    coords_cond = structure.annotations.get("condition_coordinate_1_atom")
-    if coords_cond is not None and coords_cond.shape[0] == structure.n_atoms:
-        pinned |= np.isfinite(coords_cond).all(axis=-1) if coords_cond.ndim == 2 else np.isfinite(coords_cond)
-    group_cond = structure.annotations.get("condition_CoordinateGroup_1_atom")
-    if group_cond is not None and group_cond.shape[0] == structure.n_atoms and group_cond.dtype.kind in "iu":
-        pinned |= group_cond >= 0
-    return pinned
-
-
-def _sequence_conditioned_mask(structure: AnnotatedStructure) -> np.ndarray:
-    """Boolean mask of atoms whose residue sequence is fixed by annotations."""
-    seq_cond = structure.annotations.get("condition_sequence_1_residue")
-    if seq_cond is None or seq_cond.shape[0] != structure.n_atoms:
-        return np.zeros(structure.n_atoms, dtype=bool)
-    values = np.asarray(seq_cond, dtype=str)
-    return (values != MASKED) & (values != "") & (values != "?") & (values != ".")
-
-
-def _formal_charge_array(structure: AnnotatedStructure) -> np.ndarray:
-    """Per-atom integer formal charges from annotations, defaulting to zero."""
-    for key in ("pdbx_formal_charge", "charge"):
-        col = structure.annotations.get(key)
-        if col is not None and col.shape[0] == structure.n_atoms:
-            if col.dtype.kind in "iu":
-                return np.asarray(col, dtype=np.int64)
-            out = np.zeros(structure.n_atoms, dtype=np.int64)
-            for idx, val in enumerate(col.tolist()):
-                try:
-                    out[idx] = int(val)
-                except (TypeError, ValueError):
-                    pass
-            return out
-    return np.zeros(structure.n_atoms, dtype=np.int64)
-
-
 def _bond_type_code(order: str, aromatic: bool) -> int:
     key = order.strip().upper()
     if aromatic:
@@ -441,6 +405,16 @@ def _infer_distance_bonds(sub: AtomArray, *, offset: int = 0) -> np.ndarray:
     return np.column_stack([finite_idx[inferred[:, 0]], finite_idx[inferred[:, 1]], inferred[:, 2]]).astype(np.uint32)
 
 
+def _protein_annotation(name: str, values: np.ndarray) -> np.ndarray:
+    """Read a protein flag, an mmCIF polymer type, or the corresponding AtomWorks ChainType."""
+    if name == "is_protein":
+        if values.dtype.kind == "b":
+            return values
+        return np.isin(np.char.lower(values.astype(str)), ("true", "1"))
+    # AtomWorks enumerates cyclic pseudo-peptide, D-polypeptide and L-polypeptide as 0, 5 and 6.
+    return np.isin(values.astype(str), ("cyclic-pseudo-peptide", "polypeptide(D)", "polypeptide(L)", "0", "5", "6"))
+
+
 def to_atom_array(structure: AnnotatedStructure, *, include_bonds: bool = True) -> AtomArray:
     """Convert an :class:`AnnotatedStructure` to a Biotite ``AtomArray``, optionally with covalent bonds."""
     n_atoms = structure.n_atoms
@@ -453,9 +427,16 @@ def to_atom_array(structure: AnnotatedStructure, *, include_bonds: bool = True) 
     array.element = np.asarray(structure.element, dtype=str)
     array.coord = np.asarray(structure.coord, dtype=np.float32)
     array.hetero = np.asarray(structure.hetero, dtype=bool)
-    array.set_annotation("_is_crd_conditioned", _coordinate_conditioned_mask(structure))
-    array.set_annotation("_is_seq_conditioned", _sequence_conditioned_mask(structure))
-    array.set_annotation("_formal_charge", _formal_charge_array(structure))
+    array.set_annotation("_is_crd_conditioned", condition_metrics.coordinate_conditioned_mask(structure))
+    array.set_annotation(
+        "_is_absolute_crd_conditioned", condition_metrics.coordinate_conditioned_mask(structure, absolute_only=True)
+    )
+    for name in ("is_protein", "chain_type"):
+        if name in structure.annotations:
+            array.set_annotation("is_protein", _protein_annotation(name, structure.annotations[name]))
+            break
+    array.set_annotation("_is_seq_conditioned", condition_metrics.sequence_conditioned_mask(structure))
+    array.set_annotation("_formal_charge", structure.formal_charges())
     if not include_bonds:
         return array
 
@@ -626,7 +607,12 @@ def _bond_length_metrics(atom_array: AtomArray) -> dict[str, float]:
     bad = (dists > thresholds) & ~has_nan
 
     same_chain = atom_array.chain_id[a1] == atom_array.chain_id[a2]
-    same_res = same_chain & (atom_array.res_id[a1] == atom_array.res_id[a2])
+    same_res = (
+        same_chain
+        & (atom_array.res_id[a1] == atom_array.res_id[a2])
+        & (atom_array.ins_code[a1] == atom_array.ins_code[a2])
+        & (atom_array.res_name[a1] == atom_array.res_name[a2])
+    )
     between_within = ~same_res & same_chain
     between_chain = ~same_chain
 
@@ -666,11 +652,18 @@ def _clash_metrics(atom_array: AtomArray, threshold: float = 1.5) -> dict[str, f
     valid = (j_flat >= 0) & (i_rep < j_flat)
     i_idx, j_idx = i_rep[valid], j_flat[valid]
 
-    is_crd = (
-        atom_array.get_annotation("_is_crd_conditioned")
-        if "_is_crd_conditioned" in atom_array.get_annotation_categories()
-        else np.zeros(n_atoms, dtype=bool)
-    )
+    # Only two absolute positions fix a pair's separation. An internal group can move relative to another.
+    columns = atom_array.get_annotation_categories()
+    if "_is_absolute_crd_conditioned" in columns:
+        is_crd = atom_array.get_annotation("_is_absolute_crd_conditioned")
+    elif "condition_coordinate_1_atom" in columns:
+        is_crd = condition_metrics.coordinate_conditioned_mask(
+            condition_metrics.annotation_view(atom_array), absolute_only=True
+        )
+    elif "_is_crd_conditioned" in columns:
+        is_crd = atom_array.get_annotation("_is_crd_conditioned")
+    else:
+        is_crd = np.zeros(n_atoms, dtype=bool)
     keep = ~np.isin(i_idx * n_atoms + j_idx, bonded_keys) & ~(is_crd[i_idx] & is_crd[j_idx])
     i_idx, j_idx = i_idx[keep], j_idx[keep]
     pair_dists = (
@@ -679,8 +672,14 @@ def _clash_metrics(atom_array: AtomArray, threshold: float = 1.5) -> dict[str, f
     is_poly_i = ~atom_array.hetero[i_idx]
     is_poly_j = ~atom_array.hetero[j_idx]
     both_poly = is_poly_i & is_poly_j
+    both_ligand = ~is_poly_i & ~is_poly_j
     same_chain = atom_array.chain_id[i_idx] == atom_array.chain_id[j_idx]
-    same_res = same_chain & (atom_array.res_id[i_idx] == atom_array.res_id[j_idx])
+    same_res = (
+        same_chain
+        & (atom_array.res_id[i_idx] == atom_array.res_id[j_idx])
+        & (atom_array.ins_code[i_idx] == atom_array.ins_code[j_idx])
+        & (atom_array.res_name[i_idx] == atom_array.res_name[j_idx])
+    )
 
     def _frac(mask: np.ndarray) -> float:
         min_d = np.full(n_atoms, np.inf)
@@ -694,6 +693,9 @@ def _clash_metrics(atom_array: AtomArray, threshold: float = 1.5) -> dict[str, f
         f"frac_atoms_clashing_{key}": _frac(np.ones(len(i_idx), dtype=bool)),
         f"frac_atoms_clashing_intra_residue_polymer_{key}": _frac(same_res & both_poly),
         f"frac_atoms_clashing_inter_residue_polymer_polymer_{key}": _frac(~same_res & both_poly),
+        f"frac_atoms_clashing_intra_residue_ligand_{key}": _frac(same_res & both_ligand),
+        f"frac_atoms_clashing_inter_residue_polymer_ligand_{key}": _frac(~same_res & (is_poly_i ^ is_poly_j)),
+        f"frac_atoms_clashing_inter_residue_ligand_ligand_{key}": _frac(~same_res & both_ligand),
     }
     if _has_multiple_chains(atom_array.chain_id):
         out[f"frac_atoms_clashing_inter_chain_{key}"] = _frac(~same_chain)
@@ -727,10 +729,24 @@ def _chain_of_interest(atom_array: AtomArray) -> str:
     if len(candidates) == 1:
         return candidates[0]
     cats = set(atom_array.get_annotation_categories())
-    for annotation in ("_is_seq_conditioned", "_is_crd_conditioned"):
-        if annotation not in cats:
+    annotated = None
+    for annotation, sources, derive in (
+        ("_is_seq_conditioned", ("condition_sequence_1_residue",), condition_metrics.sequence_conditioned_mask),
+        (
+            "_is_crd_conditioned",
+            ("condition_coordinate_1_atom", "condition_CoordinateGroup_1_atom"),
+            condition_metrics.coordinate_conditioned_mask,
+        ),
+    ):
+        if annotation in cats:
+            cond = np.asarray(atom_array.get_annotation(annotation), dtype=bool)
+        elif not cats.isdisjoint(sources):
+            # Native arrays can expose only the public conditions. Leave their annotations and bonds intact.
+            if annotated is None:
+                annotated = condition_metrics.annotation_view(atom_array)
+            cond = derive(annotated)
+        else:
             continue
-        cond = np.asarray(atom_array.get_annotation(annotation), dtype=bool)
         frac = {cid: float(cond[chain_ids == cid].mean()) for cid in candidates}
         lowest = min(frac.values())
         candidates = [cid for cid in candidates if frac[cid] == lowest]
@@ -1111,9 +1127,23 @@ def _interchain_interaction_metrics(atom_array: AtomArray) -> dict[str, float]:
     }
 
 
+def _sse_symbols(atom_array: AtomArray) -> np.ndarray:
+    """Return the P-SEA symbol of each residue: ``a``, ``b`` or ``c``, and ``""`` for a residue that is no peptide.
+
+    Biotite 1.x returns these symbols. Biotite 2.x returns ``PSeaElement`` integers instead, which never equal a
+    symbol, so every helix would read as a loop.
+    """
+    codes = annotate_sse(atom_array)
+    if np.issubdtype(codes.dtype, np.integer):
+        from biotite.structure import PSeaElement
+
+        return np.asarray(PSeaElement.to_symbols(codes), dtype="U1")
+    return codes
+
+
 def _sse_metrics(atom_array: AtomArray) -> dict[str, float]:
     try:
-        codes = annotate_sse(atom_array)
+        codes = _sse_symbols(atom_array)
     except Exception:
         return {}
     valid = codes[codes != ""]
@@ -1127,6 +1157,62 @@ def _sse_metrics(atom_array: AtomArray) -> dict[str, float]:
         "loop_fraction": float(np.sum(valid == "c") / n_valid),
         "num_ss_elements": float(elements),
     }
+
+
+_SSE_KEYS = ("helix_fraction", "sheet_fraction", "loop_fraction", "num_ss_elements")
+
+
+def _chain_of_interest_sse(
+    structure: AnnotatedStructure | AtomArray, measured: Mapping[str, float] | None
+) -> dict[str, float]:
+    """Reuse whole-structure secondary structure for single chains."""
+    chains = structure.chain_id
+    multiple = len(chains) > 0 and np.any(chains != chains[0])
+    if multiple or measured is None:
+        atoms = _as_atom_array(structure, include_bonds=False)
+        measured = _sse_metrics(atoms[chains == _chain_of_interest(atoms)] if multiple else atoms)
+    return {f"sse_distribution.{key}_coi": measured[key] for key in _SSE_KEYS if key in measured}
+
+
+_SECONDARY_STRUCTURE = "condition_secondary-structure_1_residue"
+#: The state of the secondary-structure condition that each P-SEA symbol stands for: helix, sheet and loop.
+_SSE_STATES = {"a": 1, "b": 2, "c": 3}
+
+
+def _sse_accuracy(structure: AnnotatedStructure, atom_array: AtomArray) -> dict[str, float]:
+    """Return how often the design has the secondary structure its secondary-structure condition states.
+
+    The comparison is per atom, over the atoms whose condition is set and whose residue P-SEA assigns a state: the
+    overall share that agrees, the share of each state's atoms that kept the state, and how many atoms were compared.
+    A recall of a state that no compared atom asks for has no value and is left out. Reports nothing when the
+    structure states no secondary-structure condition.
+    """
+    wanted = numeric_annotation(structure.annotations.get(_SECONDARY_STRUCTURE), missing=0)
+    if wanted is None or wanted.shape != (atom_array.array_length(),):
+        return {}
+    conditioned = wanted != 0
+    if not conditioned.any():
+        return {}
+    try:
+        symbols = _sse_symbols(atom_array)
+        starts = _atom_array_residue_starts(atom_array)
+        per_atom = np.repeat(symbols, np.diff(np.r_[starts, atom_array.array_length()]))
+    except Exception:
+        return {}
+    valid = conditioned & (per_atom != "")
+    if not valid.any():
+        return {}
+    got = np.array([_SSE_STATES.get(symbol, 0) for symbol in per_atom[valid]])
+    wanted = wanted[valid]
+    out = {
+        "sse_accuracy.overall_accuracy": float((got == wanted).mean()),
+        "sse_accuracy.n_conditioned_atoms": float(valid.sum()),
+    }
+    for name, state in (("helix", 1), ("sheet", 2), ("loop", 3)):
+        asked = wanted == state
+        if asked.any():
+            out[f"sse_accuracy.{name}_recall"] = float((got[asked] == state).mean())
+    return out
 
 
 def _protruding_helix(
@@ -1147,7 +1233,7 @@ def _protruding_helix(
         chain_idx = all_idx[ca.chain_id == chain_id]
         chain = ca[chain_idx]
         try:
-            helical = annotate_sse(chain) == "a"
+            helical = _sse_symbols(chain) == "a"
         except Exception:
             continue
         breaks = np.flatnonzero((helical[1:] != helical[:-1]) | (np.diff(chain.res_id) != 1)) + 1
@@ -1191,11 +1277,14 @@ def _composition_metrics(atom_array: AtomArray) -> dict[str, float]:
     return out
 
 
-def _protein_ca_subset(atom_array: AtomArray) -> AtomArray:
-    mask = (~atom_array.hetero) & (atom_array.atom_name == "CA")
-    if not mask.any():
-        return atom_array[atom_array.atom_name == "CA"]
-    return atom_array[mask]
+def _protein_mask(atom_array: AtomArray) -> np.ndarray:
+    """Match the reference's chain-level protein selection, including modified residues on those chains."""
+    columns = atom_array.get_annotation_categories()
+    for name in ("is_protein", "chain_type"):
+        if name in columns:
+            return _protein_annotation(name, atom_array.get_annotation(name))
+    protein_chains = np.unique(atom_array.chain_id[filter_amino_acids(atom_array)])
+    return np.isin(atom_array.chain_id, protein_chains)
 
 
 def _common_atom_coords(
@@ -1277,6 +1366,20 @@ def _motif_rmsd_metrics(
     return out
 
 
+def _aligned_ca_rmsd(fixed: np.ndarray, mobile: np.ndarray) -> float:
+    """Preserve the reference's float32 Kabsch reduction and translation order across Biotite versions."""
+    # Biotite 2 uses a matrix product for the covariance and fuses the two translations.
+    # Both reorder operations enough to change the result on nearly identical coordinates.
+    origin = fixed.mean(axis=0)
+    centered = mobile - mobile.mean(axis=0)
+    covariance = np.sum((fixed - origin)[:, :, None] * centered[:, None, :], axis=0)
+    left, _, right = np.linalg.svd(covariance)
+    if np.linalg.det(left) * np.linalg.det(right) < 0:
+        left[:, -1] *= -1
+    aligned = ((left @ right) @ centered.T).T + origin
+    return float(rmsd(fixed, aligned))
+
+
 def _reference_comparison_metrics(
     structure: AtomArray,
     reference: AtomArray,
@@ -1295,37 +1398,32 @@ def _reference_comparison_metrics(
         out.update(_motif_rmsd_metrics(structure, out_starts, out_stops, reference, ref_starts, ref_stops))
         return out
 
-    if len(ref_starts) == len(out_starts):
-        pred_names = structure.res_name[out_starts].astype(str)
-        ref_names = reference.res_name[ref_starts].astype(str)
-        if not np.any(pred_names == MASKED) and not np.any(pred_names == "UNK"):
-            out["sequence_identity_to_input"] = float(np.mean(pred_names == ref_names))
+    pred_protein = _protein_mask(structure)
+    ref_protein = _protein_mask(reference)
+    pred_names = structure.res_name[out_starts[pred_protein[out_starts]]]
+    ref_names = reference.res_name[ref_starts[ref_protein[ref_starts]]]
+    if len(pred_names) == len(ref_names) and len(pred_names) > 0:
+        out["sequence_identity_to_input"] = float(np.mean(pred_names == ref_names))
 
-    pred_ca = _protein_ca_subset(structure)
-    ref_ca = _protein_ca_subset(reference)
-    if len(pred_ca) == len(ref_ca) and len(pred_ca) > 0:
-        p_coords = np.asarray(pred_ca.coord, dtype=np.float64)
-        r_coords = np.asarray(ref_ca.coord, dtype=np.float64)
+    p_coords = structure.coord[pred_protein & (structure.atom_name == "CA")]
+    r_coords = reference.coord[ref_protein & (reference.atom_name == "CA")]
+    if len(p_coords) == len(r_coords) and len(p_coords) > 0:
         valid = np.isfinite(p_coords).all(axis=-1) & np.isfinite(r_coords).all(axis=-1)
         if valid.sum() >= 3:
-            aligned = _superimposed(r_coords[valid], p_coords[valid])
-            out["ca_rmsd_to_input"] = float(rmsd(r_coords[valid], aligned))
+            out["ca_rmsd_to_input"] = _aligned_ca_rmsd(r_coords[valid], p_coords[valid])
     return out
 
 
-#: Designs remembered per process. A search scores a few hundred candidates, and each is looked up again
-#: once, when its row is built, so this holds a whole search with room to spare.
+#: Keep each cache large enough for a scorer and the result adapter to share a full batch.
 _MEASURED_CAPACITY = 1024
 
 
 class _MeasuredStructures:
     """Metrics of the designs this process has already measured, found again by their structures' identity.
 
-    A design is measured when a scorer first scores it and again when its row is built, and both calls hand
-    the suite the very same objects, so the second measurement repeats the first. Reusing the first answer is
-    exact because a structure is not changed after it is built. It is also safe: an entry holds weak
-    references, so it never keeps a structure alive, and a new structure that reuses a freed object's address
-    is not mistaken for the old one, because the weak reference no longer points at it.
+    A scorer and the result adapter can request different subsets of a design's metrics. The key
+    (structure, None) holds only structural metrics. Each (structure, reference) key holds only
+    that comparison. Weak references check identity without keeping the inputs alive.
     """
 
     def __init__(self, capacity: int) -> None:
@@ -1359,7 +1457,9 @@ class _MeasuredStructures:
                 del self._entries[next(iter(self._entries))]
 
 
+# Comparisons should never evict the more expensive structural measurements.
 _MEASURED = _MeasuredStructures(_MEASURED_CAPACITY)
+_COMPARISONS = _MeasuredStructures(_MEASURED_CAPACITY)
 
 
 def compute_design_metrics(
@@ -1375,29 +1475,44 @@ def compute_design_metrics(
     carries conditioned motif residues alongside masked scaffold positions, computes
     ``motif_ca_rmsd``, ``motif_backbone_rmsd``, and ``motif_allatom_rmsd``.
 
-    An :class:`AnnotatedStructure` that this process has already measured against the same reference object
-    returns its earlier metrics instead of being measured again, so a design that a scorer scored is not
-    measured a second time when its row is built. The result is always a new dict. A Biotite
-    :class:`AtomArray` is mutable and is measured every time.
+    Reuse structural metrics for the same :class:`AnnotatedStructure` even when the scorer and
+    result adapter request different references. Comparisons are specific to both input objects.
+    The result is always a new dict. A mutable Biotite :class:`AtomArray` is measured every time.
     """
-    remember = isinstance(structure, AnnotatedStructure) and (
-        reference is None or isinstance(reference, AnnotatedStructure)
-    )
-    if remember:
-        known = _MEASURED.get(structure, reference)
-        if known is not None:
-            return known
-    metrics = _measure(structure, reference)
-    if remember:
-        _MEASURED.put(structure, reference, metrics)
+    metrics = _MEASURED.get(structure, None) if isinstance(structure, AnnotatedStructure) else None
+    atoms = None
+    if metrics is None:
+        atoms = _as_atom_array(structure)
+        metrics = _measure(atoms)
+        if isinstance(structure, AnnotatedStructure):
+            _MEASURED.put(structure, None, metrics)
+    if reference is not None:
+        metrics.update(_compare_to_reference(structure, reference, atoms=atoms))
     return metrics
 
 
-def _measure(
+def _compare_to_reference(
     structure: AnnotatedStructure | AtomArray,
-    reference: AnnotatedStructure | AtomArray | None,
+    reference: AnnotatedStructure | AtomArray,
+    *,
+    atoms: AtomArray | None = None,
 ) -> dict[str, float]:
-    atom_array = _as_atom_array(structure)
+    """Reuse the structural pass's array when available. Comparisons alone need no bonds."""
+    remember = isinstance(structure, AnnotatedStructure) and isinstance(reference, AnnotatedStructure)
+    if remember:
+        known = _COMPARISONS.get(structure, reference)
+        if known is not None:
+            return known
+    if atoms is None:
+        atoms = _as_atom_array(structure, include_bonds=False)
+    raw = _reference_comparison_metrics(atoms, _as_atom_array(reference, include_bonds=False))
+    metrics = {key: value for key, value in raw.items() if math.isfinite(value)}
+    if remember:
+        _COMPARISONS.put(structure, reference, metrics)
+    return metrics
+
+
+def _measure(atom_array: AtomArray) -> dict[str, float]:
     raw: dict[str, float] = {}
     raw.update(compute_ca_geometry_metrics(atom_array))
     raw.update(_bond_length_metrics(atom_array))
@@ -1406,8 +1521,6 @@ def _measure(
     raw.update(_sse_metrics(atom_array))
     raw["protruding_helix.present"] = _protruding_helix(atom_array)
     raw.update(_composition_metrics(atom_array))
-    if reference is not None:
-        raw.update(_reference_comparison_metrics(atom_array, _as_atom_array(reference, include_bonds=False)))
     return {k: float(v) for k, v in raw.items() if isinstance(v, int | float) and math.isfinite(float(v))}
 
 
@@ -1490,26 +1603,131 @@ def design_refolding_metrics(candidate: Candidate, response: OracleResponse) -> 
     return extra
 
 
+_DEFAULT_FAMILIES = frozenset({"structure", "reference"})
+_CONDITION_FAMILIES = frozenset({"sequence", "secondary_structure", "hotspot", "centroid"})
+_ATOMWORKS_FAMILIES = frozenset({"interchain_interactions", "rasa"})
+_FAMILIES = _DEFAULT_FAMILIES | _CONDITION_FAMILIES | _ATOMWORKS_FAMILIES | {"local"}
+
+
+def _atomworks_metrics(structure: AnnotatedStructure | AtomArray, families: frozenset[str]) -> dict[str, float]:
+    """Adapt the design once for the requested optional AtomWorks measurements."""
+    from bionemo_ir.data.tools import atomworks_metrics
+
+    if not atomworks_metrics.atomworks_available():
+        return {}
+    interactions = "interchain_interactions" in families
+    atoms = _as_atom_array(structure, include_bonds=interactions)
+    if isinstance(structure, AnnotatedStructure):
+        for name, value in structure.annotations.items():
+            if name.startswith("condition_") and value.ndim == 1:
+                atoms.set_annotation(name, value)
+    out: dict[str, float] = {}
+    if interactions:
+        out.update(atomworks_metrics.interchain_interaction_metrics(atoms, chain=_chain_of_interest(atoms)))
+    if "rasa" in families:
+        out.update(atomworks_metrics.rasa_adherence_metrics(atoms))
+    return out
+
+
 @register_metrics_provider("design")
 class DesignMetricsProvider(MetricsProvider):
-    """Built-in model-agnostic :class:`MetricsProvider` for structural and C-alpha design metrics."""
+    """Measure selected design metric families for any model through the workflow provider API."""
 
     name = "design"
 
+    def __init__(
+        self,
+        *,
+        families: Sequence[str] | None = None,
+        structure_metric_names: Mapping[str, str] | None = None,
+    ) -> None:
+        """Configure the measurements shared by every request.
+
+        Args:
+            families: Select structure and reference by default. Other choices are sequence,
+                secondary_structure, hotspot, centroid, interchain_interactions, rasa and local.
+                An empty sequence selects no measurements.
+            structure_metric_names: Optional mapping from structural and reference metric keys to
+                output names. When supplied, only mapped keys from these families are published.
+        """
+        self.families = _DEFAULT_FAMILIES if families is None else frozenset(families)
+        if unknown := self.families - _FAMILIES:
+            raise ValueError(f"unknown design metric families {sorted(unknown)}")
+        self._allow_ca_only = "structure" in self.families and self.families <= _DEFAULT_FAMILIES
+        self.structure_metric_names = None if structure_metric_names is None else dict(structure_metric_names)
+
+    def _publish_structure(self, measured: dict[str, float]) -> dict[str, float]:
+        if self.structure_metric_names is None:
+            return measured
+        return {name: measured[key] for key, name in self.structure_metric_names.items() if key in measured}
+
+    def measure(
+        self,
+        structure: AnnotatedStructure | AtomArray,
+        reference: AnnotatedStructure | AtomArray | None = None,
+        *,
+        local: Mapping[str, float] | None = None,
+    ) -> dict[str, float]:
+        """Measure one design using the same selection as a workflow request.
+
+        Args:
+            structure: Design to measure.
+            reference: Optional input structure for comparisons.
+            local: Metrics already computed by the model. Finite values take precedence when selected.
+
+        Returns:
+            Selected measurements with unavailable values omitted.
+        """
+        families = self.families
+        measured = None
+        if "structure" in families:
+            measured = compute_design_metrics(structure, reference if "reference" in families else None)
+            out = self._publish_structure(measured)
+        elif "reference" in families and reference is not None:
+            out = self._publish_structure(_compare_to_reference(structure, reference))
+        else:
+            out = {}
+
+        if not families.isdisjoint(_CONDITION_FAMILIES):
+            annotated = condition_metrics.annotation_view(structure)
+            if "secondary_structure" in families:
+                out.update(_chain_of_interest_sse(structure, measured))
+                if _SECONDARY_STRUCTURE in annotated.annotations:
+                    out.update(_sse_accuracy(annotated, _as_atom_array(structure, include_bonds=False)))
+            if "sequence" in families:
+                out.update(condition_metrics.sequence_metrics(annotated))
+            if "hotspot" in families:
+                out.update(condition_metrics.hotspot_obedience(annotated))
+            if "centroid" in families:
+                out.update(condition_metrics.centroid_error(annotated))
+        if not families.isdisjoint(_ATOMWORKS_FAMILIES):
+            out.update(_atomworks_metrics(structure, families))
+        if "local" in families and local:
+            out.update((key, float(value)) for key, value in local.items() if math.isfinite(value))
+        return out
+
     def run(self, requests: Sequence[MetricsRequest]) -> list[MetricsResponse]:
-        """Compute structural or C-alpha metrics for every request in the batch."""
+        """Compute metrics in request order, accepting C-alpha traces for structural metrics."""
         responses: list[MetricsResponse] = []
         for request in requests:
             structure = request.structure
             if isinstance(structure, AnnotatedStructure | AtomArray):
                 reference = request.reference
-                metrics = compute_design_metrics(
-                    structure, reference if isinstance(reference, AnnotatedStructure | AtomArray) else None
+                local = request.metadata.get("local_metrics") if isinstance(request.metadata, Mapping) else None
+                metrics = self.measure(
+                    structure,
+                    reference if isinstance(reference, AnnotatedStructure | AtomArray) else None,
+                    local=local if isinstance(local, Mapping) else None,
                 )
-            elif request.coords_ca is not None:
-                metrics = compute_ca_geometry_metrics(request.coords_ca)
+            elif request.coords_ca is not None and self._allow_ca_only:
+                metrics = self._publish_structure(compute_ca_geometry_metrics(request.coords_ca))
             else:
-                error = "DesignMetricsProvider requires structure (AnnotatedStructure or AtomArray) or coords_ca"
+                required = (
+                    "structure (AnnotatedStructure or AtomArray) or coords_ca"
+                    if self._allow_ca_only
+                    else "an AnnotatedStructure or AtomArray structure"
+                )
+                error = f"{type(self).__name__} requires {required}"
                 responses.append(MetricsResponse(request.request_id, ProviderStatus.UNSUPPORTED, error=error))
                 continue
             responses.append(MetricsResponse(request.request_id, ProviderStatus.OK, metrics=metrics))

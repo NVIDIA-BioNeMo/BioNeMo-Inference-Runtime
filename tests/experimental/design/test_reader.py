@@ -23,22 +23,27 @@ range segment.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import gzip
 import json
 from pathlib import Path
+from typing import Literal
+from unittest.mock import Mock, call
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
+from bionemo_ir.data.columns import NUMPY_STREAM_COLUMN, RANDOM_SEED_COLUMN
 from bionemo_ir.data.parsers.annotated_structure import (
     MASKED,
     read_annotated_structure,
     realize_segments,
     unconditional_structure,
 )
-from bionemo_ir.data.schemas import AnnotatedStructure
+from bionemo_ir.data.schemas import AnnotatedStructure, DesignRequest
+from bionemo_ir.experimental.workflows.tasks.design.stages.reader_stage import DesignReaderUDF
 from tests.experimental.design.fixtures import DATA
 
 # Typed fields of the structure and the upstream category that holds each.
@@ -333,6 +338,69 @@ def test_a_multi_component_category_that_covers_some_atoms_fills_the_rest_with_n
     )
     array = read_annotated_structure(text).annotations["condition_coordinate_1_atom"]
     assert array.shape == (2, 2) and np.isnan(array[0]).all() and array[1].tolist() == [7.0, 8.0]
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        "condition_coordinate_1_atom",
+        "condition_InternalCoordinate_1_atom",
+        "condition_ChainCentroid_1_chain",
+        "condition_ChainCentroid_1_atom",
+    ],
+)
+def test_sparse_coordinate_columns_accept_integer_tokens(category: str) -> None:
+    """An integer spelling still leaves unlisted rows with floating-point NaNs."""
+    columns = "".join(f"_{category}.{field}\n" for field in ("idx0", "val0", "val1", "val2"))
+    text = _TYPING_CIF + f"loop_\n{columns}0 0 0 0\n"
+    coords = read_annotated_structure(text).annotations[category]
+    np.testing.assert_equal(coords, [[0.0] * 3, [np.nan] * 3])
+
+
+def _sparse(category: str, rows: str) -> np.ndarray:
+    """Read the one-atom-of-two category ``category`` that lists ``rows`` of ``idx0 val0`` and return its column."""
+    text = _TYPING_CIF + f"loop_\n_{category}.idx0\n_{category}.val0\n{rows}"
+    return read_annotated_structure(text).annotations[category]
+
+
+@pytest.mark.parametrize(
+    ("category", "listed", "expected"),
+    [
+        ("condition_rasa-binned_1_atom", "1 2\n", [0, 2]),
+        ("condition_secondary-structure_1_residue", "0 3\n", [3, 0]),
+        ("annotation_src-index-group_1_atom", "0 4\n", [4, -1]),
+        ("condition_CoordinateGroup_1_atom", "1 0\n", [-1, 0]),
+        ("atomize", "1 True\n", [False, True]),
+        ("is_unindexed_insertion", "0 True\n", [True, False]),
+        ("condition_hotspot_1_atom", "1 True\n", [False, True]),
+        ("condition_n-terminus_1_residue", "0 False\n", [False, True]),
+        ("mask_sequence_1_residue", "0 True\n", [True, False]),
+    ],
+)
+def test_a_sparse_category_of_integers_or_booleans_fills_the_rest_with_the_default_of_its_annotation(
+    category: str, listed: str, expected: list[int | bool]
+) -> None:
+    column = _sparse(category, listed)
+    assert column.shape == (2,)
+    assert column.tolist() == expected
+
+
+@pytest.mark.parametrize("category", ["atomize", "is_unindexed_insertion", "mask_sequence_1_residue"])
+def test_a_boolean_category_marks_an_atom_only_with_the_word_true(category: str) -> None:
+    """Upstream compares the text of a value with ``True``, so a ``1`` marks nothing, and the inputs are served so."""
+    assert _sparse(category, "0 1\n").tolist() == [False, False]
+    assert _sparse(category, "0 True\n1 False\n").tolist() == [True, False]
+
+
+def test_a_category_of_one_value_column_is_one_value_per_atom_and_of_several_is_a_matrix() -> None:
+    assert _sparse("condition_rasa-binned_1_atom", "0 2\n1 3\n").shape == (2,)
+    text = _TYPING_CIF + "loop_\n_cc.idx0\n_cc.val0\n_cc.val1\n0 1.5 2.5\n"
+    assert read_annotated_structure(text).annotations["cc"].shape == (2, 2)
+
+
+def test_a_sparse_integer_category_without_a_known_default_raises() -> None:
+    with pytest.raises(ValueError, match="_condition_unheard_1_atom covers 1 of 2 atoms and is not a float column"):
+        _sparse("condition_unheard_1_atom", "0 1\n")
 
 
 @pytest.mark.parametrize(
@@ -718,3 +786,153 @@ def test_unpaired_or_non_integer_segment_columns_raise() -> None:
     disagreeing = {**structure.annotations, "annotation_expsegmax_1_residue": np.array([-1])}
     with pytest.raises(ValueError, match="same atoms"):
         realize_segments(dataclasses.replace(structure, annotations=disagreeing))
+
+
+_LEGACY_CIF = """\
+data_legacy
+loop_
+_atom_site.group_PDB
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.mask_coordinate_1_atom
+_atom_site.mask_sequence_1_residue
+_atom_site.mask_index_1_residue
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM C CA ALA A 1 True True True 1.0 2.0 3.0
+ATOM C CA GLY A 2 False False False 4.0 5.0 6.0
+"""
+
+
+def test_the_legacy_mask_columns_state_their_conditions() -> None:
+    annotations = read_annotated_structure(_LEGACY_CIF).annotations
+
+    assert annotations["condition_sequence_1_residue"].tolist() == ["ALA", MASKED]
+    assert annotations["condition_index_1_residue"].tolist() == [True, False]
+    coordinate = annotations["condition_coordinate_1_atom"]
+    assert coordinate[0].tolist() == [1.0, 2.0, 3.0] and np.isnan(coordinate[1]).all()
+
+
+def test_legacy_coordinate_targets_have_the_same_precision_as_the_atoms() -> None:
+    structure = read_annotated_structure(_LEGACY_CIF.replace("1.0 2.0 3.0", "1.234 2.345 3.456"))
+    np.testing.assert_array_equal(structure.annotations["condition_coordinate_1_atom"][0], structure.coord[0])
+
+
+def test_a_legacy_mask_that_applies_to_no_atom_states_nothing() -> None:
+    text = _LEGACY_CIF.replace("True True True 1.0", "False False True 1.0")
+
+    annotations = read_annotated_structure(text).annotations
+
+    assert "condition_coordinate_1_atom" not in annotations
+    assert "condition_sequence_1_residue" not in annotations
+    assert "condition_index_1_residue" in annotations
+
+
+def test_a_fully_indexed_legacy_input_preserves_the_explicit_condition() -> None:
+    """An all-true index mask still supplies an output column in the upstream export."""
+    text = _LEGACY_CIF.replace("False False False 4.0", "False False True 4.0")
+    annotations = read_annotated_structure(text).annotations
+    assert annotations["condition_index_1_residue"].tolist() == [True, True]
+
+
+def test_a_condition_stated_under_its_new_name_is_not_replaced() -> None:
+    text = _LEGACY_CIF.replace(
+        "_atom_site.mask_sequence_1_residue",
+        "_atom_site.mask_sequence_1_residue\n_atom_site.condition_sequence_1_residue",
+    )
+    text = text.replace("A 1 True True True", "A 1 True False ALA True").replace(
+        "A 2 False False False", "A 2 False True <M> False"
+    )
+
+    annotations = read_annotated_structure(text).annotations
+
+    assert annotations["condition_sequence_1_residue"].tolist() == ["ALA", "<M>"]
+
+
+def _segments(*bounds: tuple[int, int]) -> AnnotatedStructure:
+    rows = "".join(
+        f"HETATM X UNK . {low}-{high} A 0 {i} . {i} {low}-{high} A UNK nan 0.0 ? . {low} {high} nan nan nan 1 {i + 1}\n"
+        for i, (low, high) in enumerate(bounds)
+    )
+    header = "\n".join(
+        f"_atom_site.{c}"
+        for c in (
+            "group_PDB type_symbol label_atom_id label_alt_id label_comp_id label_asym_id label_entity_id label_seq_id "
+            "pdbx_PDB_ins_code auth_seq_id auth_comp_id auth_asym_id auth_atom_id B_iso_or_equiv occupancy "
+            "pdbx_formal_charge annotation_src-component_1_atom annotation_expsegmin_1_residue "
+            "annotation_expsegmax_1_residue Cartn_x Cartn_y Cartn_z pdbx_PDB_model_num id"
+        ).split()
+    )
+    return read_annotated_structure(f"data_s\nloop_\n{header}\n{rows}")
+
+
+@pytest.mark.parametrize("draw_fixed", [False, True])
+def test_fixed_segments_draw_only_when_requested(draw_fixed: bool) -> None:
+    """A one-choice NumPy draw may leave generator state unchanged, so check the calls themselves."""
+    generator = Mock(wraps=np.random.default_rng(3), spec=np.random.Generator)
+    actual = realize_segments(_segments((5, 5), (10, 30)), generator, draw_fixed=draw_fixed)
+    expected = np.random.default_rng(3)
+    if draw_fixed:
+        expected.integers(5, 6)
+    assert actual.n_atoms == 5 + int(expected.integers(10, 31))
+    assert generator.integers.call_args_list == ([call(5, 6)] if draw_fixed else []) + [call(10, 31)]
+
+
+def test_a_legacy_flag_mask_is_the_condition_itself() -> None:
+    text = """\
+data_legacy
+loop_
+_atom_site.group_PDB
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.mask_hotspot_1_atom
+_atom_site.mask_pistack_1_atom
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+ATOM C CA ALA A 1 True False 1.0 2.0 3.0
+ATOM C CA GLY A 2 False False 4.0 5.0 6.0
+"""
+
+    annotations = read_annotated_structure(text).annotations
+
+    assert annotations["condition_hotspot_1_atom"].tolist() == [True, False]
+    assert "condition_pistack_1_atom" not in annotations
+
+
+def _context_of(name: str, segment_seed: Literal["generator", "upstream"], seed: int = 123) -> dict:
+    """Run the reader on a benchmark input and return the context its featurizer was called with."""
+    seen: dict = {}
+
+    def featurizer(structure: AnnotatedStructure, example_id: str, *, context: dict) -> dict:
+        seen.update(context)
+        return {"features": {}}
+
+    request = DesignRequest(input_id="x", structure_path=str(DATA / f"{name}.cif.zst"))
+    udf = DesignReaderUDF(featurizer=featurizer, segment_seed=segment_seed)
+    asyncio.run(udf.udf_for_item({"record": request, RANDOM_SEED_COLUMN: seed}))
+    return seen
+
+
+def test_the_upstream_reader_leaves_the_stream_where_the_realization_does() -> None:
+    """With a segment, upstream's realization takes one integer from the stream; with none, it takes nothing."""
+    with_segment = _context_of("mcsa37_m0096", "upstream")
+    without = _context_of("de_novo_9cc6", "upstream")
+
+    fresh = np.random.RandomState(123)
+    one_drawn = np.random.RandomState(123)
+    one_drawn.randint(0, 2**32)
+    assert with_segment[NUMPY_STREAM_COLUMN].randint(0, 2**32) == one_drawn.randint(0, 2**32)
+    assert without[NUMPY_STREAM_COLUMN].randint(0, 2**32) == fresh.randint(0, 2**32)
+    assert with_segment[RANDOM_SEED_COLUMN] == 123
+
+
+def test_the_generator_reader_hands_over_no_stream() -> None:
+    assert NUMPY_STREAM_COLUMN not in _context_of("mcsa37_m0096", "generator")

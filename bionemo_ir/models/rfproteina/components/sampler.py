@@ -115,6 +115,18 @@ class StepSpec(_Strict):
     # A ratio of zero divides the noise rate by zero; a negative one inverts the temperature it targets.
     tsr_k: float = Field(default=1.0, gt=0)
     tsr_sigma: float = 1.0
+    # How the TSR update drives its Langevin term. The released inference default drives it with the TSR-scaled
+    # score, which divides the noise rate by the TSR ratio twice. A sampler that sets this off divides it once,
+    # and may inject noise matched to the ratio-scaled score (``tsr_matched_noise``) or scale the score itself.
+    tsr_scaled_score_drift: bool = True
+    tsr_matched_noise: bool = False
+    score_scale: float = 1.0
+
+    @model_validator(mode="after")
+    def _noise_laws_exclude_each_other(self) -> StepSpec:
+        if self.tsr_scaled_score_drift and self.tsr_matched_noise:
+            raise ValueError("tsr_matched_noise needs tsr_scaled_score_drift=False: the two noise laws are exclusive")
+        return self
 
 
 class ModalitySampler(_Strict):
@@ -141,6 +153,35 @@ def _latent_sampler() -> ModalitySampler:
     )
 
 
+class PartialStartSpec(_Strict):
+    """Explicit start times of a partial run, instead of a point on the full plan.
+
+    The run integrates ``nsteps`` steps over ``[t, 1]`` of each modality, on a schedule laid out for that range,
+    so a start time need not be a grid point of the full plan. Give both times, or one with ``couple`` to read the
+    other modality at the same step of a dense reference schedule.
+
+    Attributes:
+        t_backbone: Start time of the backbone.
+        t_latent: Start time of the per-token latents.
+        couple: Derive the modality whose time is not given from the one that is.
+    """
+
+    t_backbone: float | None = Field(default=None, gt=0.0, lt=1.0)
+    t_latent: float | None = Field(default=None, gt=0.0, lt=1.0)
+    couple: bool = False
+
+    @model_validator(mode="after")
+    def _check(self) -> PartialStartSpec:
+        given = (self.t_backbone is not None) + (self.t_latent is not None)
+        if given == 0:
+            raise ValueError("give t_backbone, t_latent or both")
+        if given == 2 and self.couple:
+            raise ValueError("couple derives the missing start time; give only one of t_backbone and t_latent")
+        if given == 1 and not self.couple:
+            raise ValueError("one start time needs couple=True to derive the other; otherwise give both")
+        return self
+
+
 class SamplerSpec(_Strict):
     """The released inference sampler: step count, both modalities, and the recycle schedule.
 
@@ -153,6 +194,8 @@ class SamplerSpec(_Strict):
         condition_decoder_on_sequence_prediction: Let the decoder see the sequence the trunk predicted.
         inverse_folding: Keep the input backbone fixed via resampled forward marginals while designing sequence
             and sidechains.
+        partial: Explicit start times of a partial run. The plan is then the ``nsteps`` steps from those times to
+            the clean state, and a partial program starts at its first step (``t=0``).
     """
 
     nsteps: int = Field(default=60, ge=1)
@@ -163,6 +206,9 @@ class SamplerSpec(_Strict):
     inverse_folding: bool = Field(
         default=False,
         description="Keep the input backbone fixed via resampled forward marginals while designing sequence and sidechains.",
+    )
+    partial: PartialStartSpec | None = Field(
+        default=None, description="Explicit start times of a partial run; the plan then covers [t, 1] per modality."
     )
 
     @field_validator("recycle")
@@ -175,6 +221,12 @@ class SamplerSpec(_Strict):
         if any(width < 1 or depth < 0 for width, depth in value):
             raise ValueError("recycle bands need steps >= 1 and depth >= 0")
         return value
+
+    @model_validator(mode="after")
+    def _partial_excludes_inverse_folding(self) -> SamplerSpec:
+        if self.partial is not None and self.inverse_folding:
+            raise ValueError("inverse_folding starts from full noise, so it cannot take explicit partial start times")
+        return self
 
     @model_validator(mode="after")
     def _bands_cover_the_steps(self) -> SamplerSpec:
@@ -197,10 +249,14 @@ class Schedule:
     Attributes:
         times: ``[nsteps + 1]`` increasing times from near 0 to 1.
         noise_rate: ``[nsteps]`` noise rate at the start of each step.
+        corruption_times: The times a partial run corrupts its input to, when they are explicit start times. The
+            grid of such a run starts at the first point of a schedule expanded to fit them, which lies near the start
+            time and not on it, and the input is corrupted to the start time itself.
     """
 
     times: dict[str, torch.Tensor]
     noise_rate: dict[str, torch.Tensor]
+    corruption_times: dict[str, float] | None = None
 
     @property
     def nsteps(self) -> int:
@@ -225,13 +281,14 @@ def _densified(grid: Callable[[int], torch.Tensor], nsteps: int, tail_steps: int
     return grid(fine_steps)[torch.tensor(indices)]
 
 
-def make_times(spec: ScheduleSpec, nsteps: int, *, tsr_safe: bool) -> torch.Tensor:
+def make_times(spec: ScheduleSpec, nsteps: int, *, tsr_safe: bool, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Return the ``[nsteps + 1]`` time grid of one modality.
 
     Args:
         spec: Grid settings.
         nsteps: Number of intervals.
         tsr_safe: Start at 1e-3 instead of 0, so a TSR ratio never evaluates at zero.
+        dtype: Precision of the grid. Dense reference lookups use float64.
     """
     if nsteps < 1:
         raise ValueError(f"nsteps must be >= 1, got {nsteps}")
@@ -240,21 +297,21 @@ def make_times(spec: ScheduleSpec, nsteps: int, *, tsr_safe: bool) -> torch.Tens
     def grid(steps: int) -> torch.Tensor:
         p = spec.p
         if spec.mode == "uniform":
-            return torch.linspace(eps if tsr_safe else 0, 1, steps + 1)
+            return torch.linspace(eps if tsr_safe else 0, 1, steps + 1, dtype=dtype)
         if spec.mode == "power":
             if tsr_safe:
-                return torch.linspace(eps ** (1 / p), 1, steps + 1) ** p
-            return torch.linspace(0, 1, steps + 1) ** p
+                return torch.linspace(eps ** (1 / p), 1, steps + 1, dtype=dtype) ** p
+            return torch.linspace(0, 1, steps + 1, dtype=dtype) ** p
         if tsr_safe:
-            t = 1.0 - torch.logspace(-p, eps, steps + 1).flip(0)
+            t = 1.0 - torch.logspace(-p, eps, steps + 1, dtype=dtype).flip(0)
             t = t - (torch.min(t) - eps)
         else:
-            t = 1.0 - torch.logspace(-p, 0, steps + 1).flip(0)
+            t = 1.0 - torch.logspace(-p, 0, steps + 1, dtype=dtype).flip(0)
             t = t - torch.min(t)
         t_max = torch.max(t)
         if not torch.isfinite(t_max) or t_max <= 0 or torch.any(t[:-1] >= t_max):
             raise ValueError(
-                f"log schedule collapsed in float32 for p={p}, steps={steps}; "
+                f"log schedule collapsed in {dtype} for p={p}, steps={steps}; "
                 "every step time before the endpoint must stay strictly below the final value"
             )
         return t / t_max
@@ -263,7 +320,7 @@ def make_times(spec: ScheduleSpec, nsteps: int, *, tsr_safe: bool) -> torch.Tens
     step_times = times[:-1]
     if not torch.all(torch.isfinite(times)) or torch.any(step_times >= 1.0):
         raise ValueError(
-            f"{spec.mode} schedule (p={spec.p}, nsteps={nsteps}) produced non-finite or unit step times in float32"
+            f"{spec.mode} schedule (p={spec.p}, nsteps={nsteps}) produced non-finite or unit step times in {dtype}"
         )
     if tsr_safe and torch.any(step_times <= 0.0):
         raise ValueError(
@@ -292,24 +349,106 @@ def make_noise_rate(times: torch.Tensor, spec: NoiseRateSpec) -> torch.Tensor:
     return torch.clamp(rate, 0, spec.clamp_val)
 
 
+def _reference_grid(modality: ModalitySampler, steps: int) -> torch.Tensor:
+    """Locate partial starts without rounding neighboring reference points to the endpoint."""
+    return make_times(modality.schedule, steps, tsr_safe=modality.step.sampling_mode == "vf_tsr", dtype=torch.float64)
+
+
+def _schedule_rates(modality: ModalitySampler, grid: torch.Tensor) -> torch.Tensor:
+    rate = make_noise_rate(grid[:-1], modality.gt)
+    if modality.step.sampling_mode == "vf_tsr":
+        ratio = tsr_ratio(grid[:-1], modality.step.tsr_k, modality.step.tsr_sigma)
+        rate = rate / (ratio**2 if modality.step.tsr_scaled_score_drift else ratio)
+    return rate
+
+
+def _modality_schedule(modality: ModalitySampler, steps: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return one modality's time grid and noise rate for a full run of ``steps`` steps."""
+    grid = make_times(modality.schedule, steps, tsr_safe=modality.step.sampling_mode == "vf_tsr")
+    return grid, _schedule_rates(modality, grid)
+
+
+def _partial_modality_schedule(
+    modality: ModalitySampler, start: float, steps: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the last ``steps`` intervals of a schedule laid out so that its tail starts at time ``start``.
+
+    A dense reference grid says how much of the range lies above ``start``. The schedule is then expanded by the
+    ratio that puts ``steps`` intervals over ``[start, 1]``, and its last ``steps`` intervals are kept, which also
+    keeps the densified final intervals and the noise rates of the full schedule of that length. For a start
+    inside the last reference interval, interpolate only the remaining fraction of that interval.
+    """
+    dense_steps = max(steps * 100, 1000)
+    dense = _reference_grid(modality, dense_steps)
+    if start > float(dense[-2]):
+        # Interpolate the requested fraction of the last reference interval directly.
+        # Expanding the whole schedule here can allocate millions of unused points.
+        spec = modality.schedule
+
+        def tail(count: int) -> torch.Tensor:
+            return torch.linspace(start, 1.0, count + 1, dtype=torch.float64).float()
+
+        grid = _densified(tail, steps, spec.tail_steps, spec.tail_step_multiplier) if spec.tail_steps else tail(steps)
+        if not torch.all(grid[1:] > grid[:-1]):
+            raise ValueError(f"partial schedule collapsed in float32 for start={start}, steps={steps}")
+        return grid, _schedule_rates(modality, grid)
+    above = dense >= start - 1e-6
+    start_index = int(above.nonzero(as_tuple=True)[0][0]) if bool(above.any()) else dense_steps
+    points_above = max(dense_steps - start_index, 1)
+    grid, rate = _modality_schedule(modality, round(steps * dense_steps / points_above))
+    return grid[-(steps + 1) :], rate[-steps:]
+
+
+#: Steps of the dense reference schedule that couples one modality's start time to the other's.
+_COUPLING_REFERENCE_STEPS = 10_000
+
+
+def resolve_partial_times(sampler: SamplerSpec) -> dict[str, float]:
+    """Return the start time of each modality for the explicit start times of ``sampler.partial``.
+
+    With both times given they are used as they are. With one and ``couple``, the first step of a dense reference
+    schedule at or above the given time is found on that modality, and every modality is read at that same step.
+
+    Raises:
+        ValueError: ``sampler`` has no explicit start times.
+    """
+    spec = sampler.partial
+    if spec is None:
+        raise ValueError("the sampler states no explicit partial start times")
+    if spec.t_backbone is not None and spec.t_latent is not None:
+        return {"bb_ca": spec.t_backbone, "local_latents": spec.t_latent}
+    reference = {name: _reference_grid(sampler.modality(name), _COUPLING_REFERENCE_STEPS) for name in MODALITIES}
+    name, value = ("bb_ca", spec.t_backbone) if spec.t_backbone is not None else ("local_latents", spec.t_latent)
+    above = reference[name] >= value - 1e-6
+    index = int(above.nonzero(as_tuple=True)[0][0]) if bool(above.any()) else _COUPLING_REFERENCE_STEPS
+    times = {mode: float(grid[index]) for mode, grid in reference.items()}
+    if value < 1.0 and any(time >= 1.0 for time in times.values()):
+        # The dense grid ends at the clean state. A time short of it must not snap there, so the given modality keeps
+        # its own time and the other reads the last interior step.
+        last = min(index, _COUPLING_REFERENCE_STEPS - 1)
+        times = {mode: float(grid[last]) for mode, grid in reference.items()}
+        times[name] = value
+    return times
+
+
 def build_schedule(sampler: SamplerSpec, nsteps: int | None = None) -> Schedule:
     """Return the schedule of a run of ``nsteps`` steps (``sampler.nsteps`` by default).
 
     The noise rate of a ``vf_tsr`` modality is divided by the square of the TSR ratio, which keeps the Langevin
-    drift and the noise at the temperature the update targets.
+    drift and the noise at the temperature the update targets. A sampler with explicit partial start times lays each
+    modality's grid out over ``[t, 1]`` instead of ``[0, 1]``.
     """
     steps = sampler.nsteps if nsteps is None else nsteps
+    starts = None if sampler.partial is None else resolve_partial_times(sampler)
     times: dict[str, torch.Tensor] = {}
     noise: dict[str, torch.Tensor] = {}
     for name in MODALITIES:
         modality = sampler.modality(name)
-        tsr = modality.step.sampling_mode == "vf_tsr"
-        grid = make_times(modality.schedule, steps, tsr_safe=tsr)
-        rate = make_noise_rate(grid[:-1], modality.gt)
-        if tsr:
-            rate = rate / tsr_ratio(grid[:-1], modality.step.tsr_k, modality.step.tsr_sigma) ** 2
-        times[name], noise[name] = grid, rate
-    return Schedule(times=times, noise_rate=noise)
+        if starts is None:
+            times[name], noise[name] = _modality_schedule(modality, steps)
+        else:
+            times[name], noise[name] = _partial_modality_schedule(modality, starts[name], steps)
+    return Schedule(times=times, noise_rate=noise, corruption_times=starts)
 
 
 def recycle_depths(sampler: SamplerSpec, nsteps: int | None = None) -> tuple[int, ...]:
@@ -346,12 +485,17 @@ def partial_start_step(nsteps: int, fraction_steps: float) -> int:
 def start_times(schedule: Schedule, step: int) -> dict[str, float]:
     """Return each modality's time at ``step``, where a partial run starts.
 
+    The first step of a run with explicit start times is corrupted to those times, not to its first grid point.
+
     Raises:
         ValueError: ``step`` is outside the plan, or a time reaches 1, where the score conversion is undefined.
     """
     if not 0 <= step < schedule.nsteps:
         raise ValueError(f"start step must be in [0, {schedule.nsteps}), got {step}")
-    result = {name: float(schedule.times[name][step]) for name in MODALITIES}
+    if schedule.corruption_times is not None and step == 0:
+        result = dict(schedule.corruption_times)
+    else:
+        result = {name: float(schedule.times[name][step]) for name in MODALITIES}
     reached = {name: t for name, t in result.items() if t >= 1.0}
     if reached:
         raise ValueError(f"a partial start time must be below 1 (the clean state), got {reached}")
@@ -375,7 +519,9 @@ def simulation_config_from_sampler(
             "center_every_step": step_spec.center_every_step,
             "tsr_k": step_spec.tsr_k,
             "tsr_sigma": step_spec.tsr_sigma,
-            "tsr_scaled_score_drift": step_spec.sampling_mode == "vf_tsr",
+            "tsr_scaled_score_drift": step_spec.sampling_mode == "vf_tsr" and step_spec.tsr_scaled_score_drift,
+            "tsr_matched_noise": step_spec.tsr_matched_noise,
+            "score_scale": step_spec.score_scale,
         }
         if mode in ref_map:
             raw_ref = ref_map[mode]

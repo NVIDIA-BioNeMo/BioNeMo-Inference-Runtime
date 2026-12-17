@@ -40,6 +40,7 @@ import atexit
 import dataclasses
 import functools
 import itertools
+import logging
 import os
 import threading
 from collections.abc import Mapping, Sequence
@@ -56,9 +57,11 @@ from bionemo_ir.data.schemas.amino_acid_components import (
     dictionary_component,
     standard_component,
 )
-from bionemo_ir.data.schemas.design import residue_starts
+from bionemo_ir.data.schemas.design import INSERTION_METRIC_FAMILY, residue_starts
 from bionemo_ir.data.schemas.vocabularies import aa_rna_dna_glycan_ncaa
 from bionemo_ir.data.schemas.vocabulary import ATOM37_SIZE, TOKEN_TYPE_IDS, ResidueVocabulary, residue_vocabulary
+
+_logger = logging.getLogger(__name__)
 
 #: Residue classes of the vocabulary the design model is trained on.
 _NUM_CLASSES = 147
@@ -78,6 +81,8 @@ _NO_COORDINATE_GROUP = -1
 _ABSOLUTE_COORDINATE_GROUP = 0
 #: The residue name of a designable position, and of a residue the model cannot name.
 _MASKED = "<M>"
+#: The class the model reads one atom of a ligand as, whatever the residue that atom belongs to is called.
+_SINGLE_ATOM = "<A>"
 _UNKNOWN = "UNK"
 #: The oxygen that ends a chain: ``OXT`` on a protein, ``OP3`` on a nucleic acid. Upstream's
 #: ``polymer_terminal_oxygen_mask`` drops the one that matches the kind of the chain.
@@ -585,8 +590,8 @@ def _check_structure(structure: AnnotatedStructure, tokens: _Tokens) -> None:
                 f"{structure.annotations[name].shape[1]} per atom"
             )
     atomize = _column(structure, _ATOMIZE)
-    if atomize is not None and atomize.any():
-        raise NotImplementedError("restore does not cover atomized residues")
+    if atomize is not None and np.any(np.logical_or.reduceat(atomize, tokens.starts) & ~tokens.is_atomized):
+        raise NotImplementedError("restore does not cover atomized vocabulary residues")
     insertion = _column(structure, _UNINDEXED_INSERTION)
     src_group = _column(structure, _SOURCE_INDEX_GROUP)
     if (insertion is not None and insertion.any()) or (src_group is not None and (src_group >= 0).any()):
@@ -889,19 +894,6 @@ def _formal_charge_text(charge: int) -> str:
     return f"{charge:+d}" if charge else "?"
 
 
-def _input_charges(structure: AnnotatedStructure) -> np.ndarray:
-    """Return the formal charge of each input atom, from ``charge`` or ``pdbx_formal_charge``; zero when absent."""
-    numbers = _column(structure, _CHARGE)
-    if numbers is not None:
-        return numbers.astype(np.int64)
-    text = _column(structure, _FORMAL_CHARGE)
-    if text is None:
-        return np.zeros(structure.n_atoms, dtype=np.int64)
-    return np.array(
-        [0 if value in ("?", ".", "") else int(value) for value in text.astype(str).tolist()], dtype=np.int64
-    )
-
-
 def _stated_chem_types(structure: AnnotatedStructure) -> dict[str, str]:
     """Return the component type the input states for each component, from its own ``_chem_comp`` category."""
     for name, columns in structure.categories.items():
@@ -942,7 +934,10 @@ def _input_chem_types(structure: AnnotatedStructure, is_atomized: np.ndarray) ->
 
 
 def restore_structure(
-    decoded: Mapping[str, torch.Tensor], features: Mapping[str, torch.Tensor], structure: AnnotatedStructure
+    decoded: Mapping[str, torch.Tensor],
+    features: Mapping[str, torch.Tensor],
+    structure: AnnotatedStructure,
+    insertion_logits: torch.Tensor | None = None,
 ) -> AnnotatedStructure:
     """Place the decoded residues back into the realized input structure.
 
@@ -958,9 +953,10 @@ def restore_structure(
       definition of the residue, with the residue's values for every residue-level column. When any residue gained
       atoms, every residue's atoms are then put in the dictionary's order.
 
-    An unindexed region never reaches the result. The model reads it as in-context conditioning; the design does not
-    contain it, and only the insertion head's logits, which restore is not given, could map it onto a generated token.
-    Upstream leaves the unindexed-region columns at their defaults without them, and so does restore.
+    An unindexed region never reaches the result as residues of its own. The model reads it as in-context
+    conditioning, and the insertion head's logits say which generated token each of its tokens became. With the
+    logits, each unindexed token is placed onto that token as upstream's ``annotate_unindexed_insertion`` places it
+    (:func:`_place_motifs`); without them the unindexed-region columns stay at their defaults, as upstream leaves them.
 
     A chain of several residues loses its terminal oxygen, on the input side as well. The result carries the columns
     the upstream design code writes and nothing else: the expandable-segment bounds reset to ``-1``, the unindexed
@@ -975,6 +971,8 @@ def restore_structure(
         features: The batch features the run used.
         structure: The realized input structure, with a residue per token, in the order of the batch. A residue the
             input leaves unindexed is in-context conditioning and is dropped, as upstream's export drops it.
+        insertion_logits: ``[tokens, tokens]`` (or ``[1, tokens, tokens]``) insertion logits of the sample, padding
+            included, which map the unindexed tokens onto generated ones. ``None`` maps nothing.
 
     Returns:
         The designed structure. Its ``annotations`` also hold ``label_entity_id``, ``pdbx_formal_charge`` (integers)
@@ -987,6 +985,35 @@ def restore_structure(
         ValueError: If the decoded tokens and the structure's tokens disagree, the batch and the input disagree on
             which tokens are in-context, a decoded atom lies in a slot its residue does not occupy, or a
             residue-level column varies within a residue.
+        ConditionConflictError: If an unindexed motif is placed onto a token that already states a condition it
+            copies, with another value.
+    """
+    return restore_design(decoded, features, structure, insertion_logits)[0]
+
+
+def restore_design(
+    decoded: Mapping[str, torch.Tensor],
+    features: Mapping[str, torch.Tensor],
+    structure: AnnotatedStructure,
+    insertion_logits: torch.Tensor | None = None,
+    warn: bool = True,
+    *,
+    coordinate_center: np.ndarray | None = None,
+) -> tuple[AnnotatedStructure, dict[str, float]]:
+    """Restore the design as :func:`restore_structure` does, and measure how its unindexed motifs were placed.
+
+    Args:
+        decoded: Output of :func:`decode_to_atoms` for one sample.
+        features: The batch features the run used.
+        structure: The realized input structure.
+        insertion_logits: The sample's insertion logits, which map its unindexed tokens onto generated ones.
+        warn: Whether to say in the log what the input costs the mapping: an atom the model never saw, a token
+            that cannot be mapped. Every row of a batch reads the same input, so only one row says it.
+        coordinate_center: Origin of the public release's coordinate frame, for full-precision annotation export.
+
+    Returns:
+        The designed structure, and upstream's ``unindexed_insertion_mapping`` counts for it: ``n_unmapped_tokens``
+        and ``n_sequence_mismatches``, both ``0`` when the input leaves nothing unindexed.
     """
     padding, coords, atom_mask, residue_type = _decoded_tokens(decoded)
     _check_realized(structure)
@@ -999,7 +1026,12 @@ def restore_structure(
     _check_features(features, padding, in_batch, generated, tokens.is_atomized)
     if not generated.any():
         raise ValueError("every token of the input is in-context conditioning, so the design has no residue")
+    motifs: list[_Motif] = []
+    mapping: dict[int, int] = {}
     if not generated.all():
+        motifs = _motifs(structure, tokens, generated, in_batch, features, padding, warn=warn)
+        if insertion_logits is not None:
+            mapping = _insertion_mapping(insertion_logits, features, padding, in_batch, _mappable(motifs, warn=warn))
         structure = _only(structure, np.repeat(generated, tokens.stops - tokens.starts))
         tokens = tokens.only(generated)
     if not in_batch.all():
@@ -1010,7 +1042,11 @@ def restore_structure(
     states_centroid = _CHAIN_CENTROID in structure.annotations or _CHAIN_CENTROID_ALIAS in structure.annotations
     conditioned = _coordinate_conditioning(features, padding, in_batch, states_centroid)
     _check_no_conditioned_atom_is_dropped(structure, atoms, tokens, conditioned)
-    return _assemble(atoms, gained, coords, new_names, structure, tokens, conditioned, not generated.all())
+    design = _assemble(
+        atoms, gained, coords, new_names, structure, tokens, conditioned, not generated.all(), coordinate_center
+    )
+    design = _place_motifs(design, motifs, mapping)
+    return design, _insertion_metrics(design, motifs, mapping)
 
 
 class _Conditioning(NamedTuple):
@@ -1214,6 +1250,7 @@ def _assemble(
     tokens: _Tokens,
     conditioned: _Conditioning,
     unindexed: bool,
+    coordinate_center: np.ndarray | None,
 ) -> AnnotatedStructure:
     """Build the output structure from the atoms: continued atoms from the input, created ones from the definition."""
     source = np.array([atom.source for atom in atoms])
@@ -1231,7 +1268,7 @@ def _assemble(
 
     element = structure.element[base].astype(object)
     element[created] = [atom.element for atom in made]
-    charge = np.where(continued, _input_charges(structure)[base], 0)
+    charge = np.where(continued, structure.formal_charges()[base], 0)
     charge[created] = [atom.charge for atom in made]
     atomized_atom = np.repeat(tokens.is_atomized, tokens.stops - tokens.starts)
     chem_type = _input_chem_types(structure, atomized_atom)[base].astype(object)
@@ -1270,9 +1307,14 @@ def _assemble(
     }
     condition_coordinate, condition_internal, condition_group = conditioned.at(token, slot)
     design_coordinate = coords[token, slot].astype(np.float32)
-    if _COORDINATES in given:
-        annotations[_COORDINATES] = condition_coordinate
     fixed = np.isfinite(condition_coordinate).all(axis=-1)
+    if _COORDINATES in given:
+        if coordinate_center is not None:
+            # The public writer keeps the shifted input annotation before conversion to the model's float32.
+            retained = fixed & continued
+            targets = np.asarray(given[_COORDINATES][base[retained]], dtype=np.float64)
+            condition_coordinate[retained] = targets - coordinate_center
+        annotations[_COORDINATES] = condition_coordinate
     internal = np.isfinite(condition_internal).all(axis=-1) & (condition_group > _ABSOLUTE_COORDINATE_GROUP)
     if fixed.any() or internal.any():
         # The design's coordinates with the motif put back where the request fixes it. Upstream stages the same array
@@ -1352,6 +1394,544 @@ def _assemble(
         ),
         source=f"restored from {structure.source}" if structure.source else "restored",
     )
+
+
+# -- An unindexed motif placed onto a generated token ---------------------------------------------------------------
+#
+# Upstream's export maps each unindexed motif token onto one generated token with the insertion head's logits
+# (``build_predicted_insertion_mapping``) and then moves the motif onto that token (``annotate_unindexed_insertion``).
+# What follows is that pair of steps, on the structure restore has already built.
+
+
+class ConditionConflictError(Exception):
+    """A generated token already states a condition with another value than the motif placed on it.
+
+    Upstream raises its own ``ConditionConflictError`` here and lets it fail the sample, because the request
+    contradicts itself. It is deliberately not a ``ValueError``: a ``ValueError`` drops the mapping and keeps the design.
+    """
+
+
+_Unset = str | int | float | bool
+
+
+class _CopiedCondition(NamedTuple):
+    """A one-body condition that travels from an unindexed motif onto the token the motif is placed on."""
+
+    name: str
+    #: The value that says the condition is not stated. A float condition is unset where it is NaN.
+    unset: _Unset
+    #: Read from the batch, in the frame the centring left it in, rather than from the input structure.
+    from_batch: bool
+
+
+#: The one-body conditions upstream copies (atomworks ``CONDITIONS`` at atom, token or residue level, less the index,
+#: the index group, the coordinate group and the two termini, which are derived from the position or handled apart).
+#: The 28 ``condition_sequence-probability-*`` columns are copied too; they are read from the batch, like restore does.
+_COPIED_CONDITIONS = (
+    _CopiedCondition(_SEQUENCE, _MASKED, False),
+    _CopiedCondition(_COORDINATES, np.nan, True),
+    _CopiedCondition("condition_hotspot_1_atom", False, False),
+    _CopiedCondition("condition_rasa-binned_1_atom", 0, False),
+    _CopiedCondition("condition_hbond_1_atom", 0, False),
+    _CopiedCondition("condition_pistack_1_atom", False, False),
+    _CopiedCondition("condition_pication_1_atom", 0, False),
+    _CopiedCondition("condition_saltbridge_1_atom", 0, False),
+    _CopiedCondition("condition_hydrophobic_1_atom", False, False),
+    _CopiedCondition("condition_metal-coord_1_atom", 0, False),
+    _CopiedCondition("condition_secondary-structure_1_residue", 0, False),
+    _CopiedCondition("condition_cath-label_1_residue", "x.x.x.x", False),
+    _CopiedCondition(_INTERNAL_COORDINATES, np.nan, True),
+    _CopiedCondition(_CHAIN_CENTROID, np.nan, True),
+    _CopiedCondition("condition_na-ss-state_1_residue", 0, False),
+)
+_NO_INSERTION_METRICS = {
+    f"{INSERTION_METRIC_FAMILY}.n_unmapped_tokens": 0.0,
+    f"{INSERTION_METRIC_FAMILY}.n_sequence_mismatches": 0.0,
+}
+
+
+def _is_set(values: np.ndarray, unset: _Unset) -> np.ndarray:
+    """Return, per atom, whether a condition is stated: its value differs from the one that says it is not."""
+    if values.dtype.kind == "f":
+        finite = np.isfinite(values)
+        return finite.any(axis=tuple(range(1, values.ndim))) if values.ndim > 1 else finite
+    if values.dtype.kind in "US":
+        return values.astype(str) != str(unset)
+    return values != np.asarray(unset).astype(values.dtype)
+
+
+class _Motif(NamedTuple):
+    """One unindexed token of the input: the source atoms upstream's mapping reads, in the batch's order."""
+
+    names: np.ndarray  # [atoms] atom names
+    elements: np.ndarray  # [atoms]
+    coord: np.ndarray  # [atoms, 3] the input's coordinates in the batch's frame, NaN for an atom without a slot
+    values: dict[str, np.ndarray]  # condition name -> [atoms, ...] value, for the conditions the input states
+    group: np.ndarray  # [atoms] coordinate group, -1 where none
+    index_group: int  # the batch's index group of the token, which upstream records as its source group
+    component: str  # the source component the token came from, such as ``A1``
+    res_name: str
+    sequence_conditioned: bool
+    #: Whether the token is one atom of a ligand rather than a residue of the model's vocabulary.
+    is_atomized: bool
+
+    @property
+    def absolute(self) -> np.ndarray:
+        """Return the atoms with explicit absolute coordinates."""
+        fixed = self.values.get(_COORDINATES)
+        return _is_set(fixed, np.nan) if fixed is not None else np.zeros(len(self.names), dtype=bool)
+
+
+def _at_slots(per_slot: np.ndarray, slot: np.ndarray, fill: int | float) -> np.ndarray:
+    """Return a value stated per atom37 slot once per atom, and ``fill`` for an atom the residue gives no slot."""
+    out = np.full((len(slot), *per_slot.shape[1:]), fill, dtype=per_slot.dtype)
+    has_slot = slot >= 0
+    out[has_slot] = per_slot[slot[has_slot]]
+    return out
+
+
+def _motifs(
+    structure: AnnotatedStructure,
+    tokens: _Tokens,
+    generated: np.ndarray,
+    in_batch: np.ndarray,
+    features: Mapping[str, torch.Tensor],
+    padding: np.ndarray,
+    warn: bool = True,
+) -> list[_Motif]:
+    """Return the unindexed tokens of the input in the batch's order, with what upstream's mapping reads of each.
+
+    The batch appends the unindexed tokens after the generated ones, one piece per index group in the order of the
+    groups, each in file order (``features._layout``), so a stable sort of the input's unindexed tokens by their
+    index group gives the batch's order. Values that depend on the frame (coordinates, coordinate groups, the
+    sequence probabilities, the chain centroid) are read from the batch, as restore reads them for a generated token.
+
+    One atom of a ligand is a token of its own, and it reaches the model in the slot a residue keeps for its
+    reference atom, so that is the slot its values are read from. Such a token is never placed on the design
+    (:func:`_mappable`): upstream refuses to unindex a non-polymer at all, in ``expand_unindexed_motifs``
+    (``assert motif.is_polymer.all()``), so there is no upstream behaviour to copy. BioIR's featurizer accepts the
+    input, and restore keeps restoring it as it did before the mapping existed; the token is simply reported
+    unmapped.
+
+    An atom the model never saw is dropped from the motif. The featurizer builds a token from the atom37 slots of
+    its residue, so an atom whose residue gives it no slot reaches neither the model nor the design, and there is no
+    atom of the design for it to land on.
+
+    Raises:
+        ValueError: If the batch and the input disagree on how many tokens are unindexed or what residues they are.
+    """
+    unindexed = np.flatnonzero(~generated)
+    in_context = np.flatnonzero(~in_batch)
+    if len(unindexed) != len(in_context):
+        raise ValueError(f"the input leaves {len(unindexed)} tokens unindexed and the batch {len(in_context)}")
+    stated_groups = _column(structure, _INDEX_GROUP)
+    if stated_groups is not None:
+        unindexed = unindexed[np.argsort(tokens.per_residue(stated_groups, _INDEX_GROUP)[unindexed], kind="stable")]
+    names, slots_of = _class_names(), _vocabulary().atom_slots
+
+    def batch(key: str) -> np.ndarray | None:
+        value = features.get(key)
+        return None if value is None else value[0].cpu().numpy()[padding][in_context]
+
+    residue_type = batch("residue_type")
+    coords = batch("coords")
+    batch_values = {
+        name: batch(name)
+        for name in (_COORDINATES, _INTERNAL_COORDINATES, _CHAIN_CENTROID)
+        if name in features
+        and (
+            name != _CHAIN_CENTROID
+            or _column(structure, _CHAIN_CENTROID) is not None
+            or _column(structure, _CHAIN_CENTROID_ALIAS) is not None
+        )
+    }
+    probabilities = {key: batch(key) for key in features if key.startswith(_SEQUENCE_PROBABILITY_PREFIX)}
+    group = batch(_COORDINATE_GROUP)
+    index_group = batch(_INDEX_GROUP)
+    component_values = _column(structure, _SOURCE_COMPONENT)
+    if component_values is None:
+        component_values = _column(structure, _SOURCE_COMPONENT_ALIAS)
+    components = _source_components(component_values, tokens.residue_starts, tokens.residue_stops)[tokens.residue]
+    atomized_class = names.index(_SINGLE_ATOM)
+    polymer = _is_polymer_token(structure, tokens)
+    motifs = []
+    for rank, token in enumerate(unindexed.tolist()):
+        start, stop = int(tokens.starts[token]), int(tokens.stops[token])
+        res_name = str(structure.res_name[start])
+        atomized = bool(tokens.is_atomized[token])
+        # One atom of a ligand reaches the model as the class that stands for a single atom, whatever the residue
+        # it belongs to is called; every other token reaches it as its own residue class. A token is atomized
+        # exactly when the vocabulary does not name its residue (``_atomized_atoms``), so the lookup always finds
+        # one here.
+        cls = atomized_class if atomized else names.index(res_name)
+        if residue_type is not None and int(residue_type[rank]) != cls:
+            raise ValueError(
+                f"the batch's unindexed token {rank} is residue class {int(residue_type[rank])} and the input's is "
+                f"{res_name!r} (class {cls}); the two disagree on the order of the unindexed tokens"
+            )
+        atom_names = structure.atom_name[start:stop].astype(str)
+        if atomized:
+            slot = np.full(stop - start, _REFERENCE_SLOT, dtype=np.int64)
+        else:
+            slot_names = list(slots_of[cls])
+            slot = np.array(
+                [slot_names.index(n) if n in slot_names else -1 for n in atom_names.tolist()], dtype=np.int64
+            )
+        # Match the featurizer, which drops OXT only on multi-residue polymer chains.
+        keep = atom_names != _TERMINAL_OXYGEN if polymer[token] else np.ones(len(slot), dtype=bool)
+        missing = keep & (slot < 0)
+        if warn and missing.any():
+            _logger.warning(
+                "the unindexed token %d (%s) states the atoms %s, which its residue gives no atom37 slot; the model "
+                "never saw them, so they are left out of the motif",
+                rank,
+                res_name,
+                sorted(set(atom_names[missing].tolist())),
+            )
+        keep &= slot >= 0
+        rows = np.flatnonzero(keep) + start
+        slot = slot[keep]
+        atom_names = atom_names[keep]
+
+        values: dict[str, np.ndarray] = {}
+        for condition in _COPIED_CONDITIONS:
+            if condition.from_batch:
+                if condition.name not in batch_values:
+                    continue
+                per_token = batch_values[condition.name][rank]
+                if per_token.ndim == 2:  # [37, 3]: one value per atom37 slot
+                    values[condition.name] = _at_slots(per_token.astype(np.float64), slot, np.nan)
+                else:  # [3]: one value per token
+                    values[condition.name] = np.repeat(per_token[None].astype(np.float64), len(slot), axis=0)
+                continue
+            column = _column(structure, condition.name)
+            if column is not None:
+                values[condition.name] = column[rows]
+        if _SEQUENCE not in values:
+            values[_SEQUENCE] = np.full(len(rows), _MASKED)
+        for key, per_token in probabilities.items():
+            values[key] = np.full(len(rows), per_token[rank], dtype=np.float32)
+        sequence = values[_SEQUENCE]
+        motifs.append(
+            _Motif(
+                names=atom_names,
+                elements=structure.element[rows].astype(str),
+                coord=(
+                    _at_slots(coords[rank].astype(np.float64), slot, np.nan)
+                    if coords is not None
+                    else np.full((len(rows), 3), np.nan)
+                ),
+                values=values,
+                group=(
+                    _at_slots(group[rank].astype(np.int64), slot, _NO_COORDINATE_GROUP)
+                    if group is not None
+                    else np.full(len(rows), _NO_COORDINATE_GROUP, dtype=np.int64)
+                ),
+                index_group=int(index_group[rank]) if index_group is not None else -1,
+                component=str(components[token]),
+                res_name=res_name,
+                sequence_conditioned=bool(len(sequence) and _is_set(np.asarray(sequence[:1]).astype(str), _MASKED)[0]),
+                is_atomized=atomized,
+            )
+        )
+    return motifs
+
+
+def _mappable(motifs: Sequence[_Motif], warn: bool = True) -> np.ndarray:
+    """Return which unindexed tokens may be placed on the design: every one that is a residue.
+
+    Upstream never maps one atom of a ligand, because it refuses to unindex a non-polymer in the first place
+    (``expand_unindexed_motifs``: ``assert motif.is_polymer.all()``). BioIR's featurizer accepts such an input, so
+    restore keeps restoring it, and reports the token unmapped rather than inventing a placement no upstream run
+    could be compared with.
+
+    Args:
+        motifs: The unindexed tokens of the input.
+        warn: Whether to say in the log what was left out. It is a fact about the input, which every row of a
+            batch shares, so only one row says it.
+    """
+    mappable = np.array([not motif.is_atomized for motif in motifs], dtype=bool)
+    if warn and not mappable.all():
+        _logger.warning(
+            "%d of %d unindexed tokens are one atom of a ligand; upstream does not unindex a non-polymer, so they "
+            "are left unmapped",
+            int((~mappable).sum()),
+            len(mappable),
+        )
+    return mappable
+
+
+def _insertion_mapping(
+    logits: torch.Tensor,
+    features: Mapping[str, torch.Tensor],
+    padding: np.ndarray,
+    in_batch: np.ndarray,
+    mappable: np.ndarray | None = None,
+) -> dict[int, int]:
+    """Map each unindexed token to a distinct generated token of its own chain, as upstream reads the insertion head.
+
+    Upstream's ``build_predicted_insertion_mapping``: per chain, the assignment of unindexed tokens (rows) to generated
+    tokens (columns) that maximizes the sum of the logits. The batch lists the generated tokens first and the
+    unindexed ones after them, which is the order of upstream's ``full_array_with_unindexed``.
+
+    The chain is the batch's ``chain_iid``, which is the column upstream reads too: its export names the chains of
+    the array it maps on with ``chain_iid`` where the pipeline set one (``structure_export``,
+    ``atom_array_from_encoding(chain_id=... chain_iid ...)``). ``test_restore_insertion.py`` pins that the partition
+    the two make of the tokens is the same, against the chains upstream recorded for each case.
+
+    Args:
+        logits: ``[tokens, tokens]`` or ``[1, tokens, tokens]`` scores for one sample, including padding.
+        features: The batch features; ``chain_iid`` names each token's chain.
+        padding: ``[tokens]`` which tokens are present.
+        in_batch: ``[present tokens]`` which present tokens are generated.
+        mappable: ``[unindexed tokens]`` which of them may be placed; ``None`` offers every one.
+
+    Returns:
+        ``{rank of the unindexed token in the batch: index of the generated token in the design}``.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    if logits.ndim == 3 and logits.shape[0] == 1:
+        logits = logits[0]
+    if logits.shape != (len(padding), len(padding)):
+        _logger.warning(
+            "the insertion logits are %s for %d tokens including padding, so no insertion mapping is made",
+            tuple(logits.shape),
+            len(padding),
+        )
+        return {}
+    scores = logits.detach().float().cpu().numpy()
+    if not padding.all():
+        present = np.flatnonzero(padding)
+        scores = scores[np.ix_(present, present)]
+    generated = np.flatnonzero(in_batch)
+    unindexed = np.flatnonzero(~in_batch)
+    chain = (
+        features["chain_iid"][0].cpu().numpy()[padding]
+        if "chain_iid" in features
+        else np.zeros(len(in_batch), dtype=np.int64)
+    )
+    offered = np.ones(len(unindexed), dtype=bool) if mappable is None else np.asarray(mappable, dtype=bool)
+    mapping: dict[int, int] = {}
+    for value in np.unique(chain[unindexed][offered]).tolist():
+        rows = np.flatnonzero((chain[unindexed] == value) & offered)
+        columns = np.flatnonzero(chain[generated] == value)
+        if len(columns) == 0:
+            continue
+        chosen_rows, chosen_columns = linear_sum_assignment(
+            scores[np.ix_(unindexed[rows], generated[columns])], maximize=True
+        )
+        for row, column in zip(chosen_rows.tolist(), chosen_columns.tolist(), strict=True):
+            mapping[int(rows[row])] = int(columns[column])
+    return mapping
+
+
+def _matched_atoms(motif: _Motif, names: np.ndarray, elements: np.ndarray, coord: np.ndarray) -> np.ndarray:
+    """Return, for each motif atom, the index of the target atom it lands on.
+
+    Upstream's ``_get_target_indices_corresponding_to_inserted`` with ``allow_element_fallback``: atoms are matched by
+    name, and a motif atom whose name the target lacks takes a target atom of the same element that no name matched,
+    chosen so that the total distance is least.
+
+    Raises:
+        ValueError: If a motif atom has no target atom of its name or element.
+    """
+    from scipy.optimize import linear_sum_assignment
+
+    order = np.argsort(names)
+    sorted_names = names[order]
+    position = np.searchsorted(sorted_names, motif.names)
+    unmatched = ~np.isin(motif.names, sorted_names)
+    if not unmatched.any():
+        return order[position]
+    spare = ~np.isin(sorted_names, motif.names)
+    matched = np.full(len(motif.names), -1, dtype=np.int64)
+    matched[~unmatched] = order[position[~unmatched]]
+    rows, spare_columns = np.flatnonzero(unmatched), np.flatnonzero(spare)
+    distance = np.linalg.norm(motif.coord[rows][:, None, :] - coord[order][spare][None, :, :], axis=-1)
+    distance[motif.elements[rows][:, None] != elements[order][spare][None, :]] = np.inf
+    chosen_rows, chosen_columns = linear_sum_assignment(distance)
+    for row, column in zip(chosen_rows.tolist(), chosen_columns.tolist(), strict=True):
+        if not np.isfinite(distance[row, column]):
+            raise ValueError("an inserted atom has no target atom of its element")
+        matched[rows[row]] = order[spare_columns[column]]
+    if (matched < 0).any():
+        raise ValueError("some inserted atoms match no target atom, by name or by element")
+    return matched
+
+
+def _insertion_metrics(design: AnnotatedStructure, motifs: Sequence[_Motif], mapping: Mapping[int, int]) -> dict:
+    """Return upstream's ``UnindexedInsertionMappingMetric``: unindexed tokens left unmapped, and mapped identities.
+
+    A token counts as mapped when the motif was actually placed on it (``is_unindexed_insertion``). A
+    sequence-conditioned motif counts as a mismatch when the token the head proposed for it holds another residue,
+    or when the head proposed none; upstream reads the proposal here, not whether it was applied.
+
+    A token the mapping never offered (:func:`_mappable`) is left out of the mismatch count. The count says that
+    the model put the wrong residue where a motif was asked for, and that cannot be said of a token no target was
+    ever sought for. It still counts as unmapped, which is what it is: the design does not hold that motif.
+    Upstream never faces the question, because it refuses such an input before its metric runs.
+    """
+    if not motifs:
+        return dict(_NO_INSERTION_METRICS)
+    design_tokens = _tokenize(design)
+    placed = np.asarray(design.annotations.get(_UNINDEXED_INSERTION, np.zeros(design.n_atoms, dtype=bool)), dtype=bool)
+    n_mapped = int(
+        np.unique(np.repeat(np.arange(design_tokens.count), design_tokens.stops - design_tokens.starts)[placed]).size
+    )
+    res_names = design.res_name[design_tokens.starts].astype(str)
+    offered = _mappable(motifs, warn=False)
+    mismatches = sum(
+        (rank not in mapping) or res_names[mapping[rank]] != motif.res_name
+        for rank, motif in enumerate(motifs)
+        if motif.sequence_conditioned and offered[rank]
+    )
+    return {
+        f"{INSERTION_METRIC_FAMILY}.n_unmapped_tokens": float(len(motifs) - n_mapped),
+        f"{INSERTION_METRIC_FAMILY}.n_sequence_mismatches": float(mismatches),
+    }
+
+
+def _place_motifs(
+    design: AnnotatedStructure, motifs: Sequence[_Motif], mapping: Mapping[int, int]
+) -> AnnotatedStructure:
+    """Place each mapped unindexed motif onto its generated token: upstream's ``annotate_unindexed_insertion``.
+
+    Over the whole mapped token, ``is_unindexed_insertion`` is set and ``annotation_src-index-group_1_atom`` names the
+    motif's index group. Residue and token annotations cover the entire target token. Atom conditions and
+    coordinate groups apply only to matched atoms where the motif states a value. The motif's
+    coordinate-conditioned atoms take its source component as their source region and its fixed coordinates as
+    their staged coordinates; an internal-coordinate group is then fitted onto the design again, as one, over its
+    indexed and placed atoms. When the design reproduced fewer of the motif's coordinate-conditioned atoms than the
+    input states, the staged coordinates of the placed atoms are reset to NaN.
+
+    A mapping that cannot be applied (a motif atom with no target, or a coordinate group that disagrees with the fixed
+    coordinates) leaves the design as restore built it, with the unindexed columns at their defaults, as upstream
+    does. A token that already states a different value of a copied condition raises.
+
+    Raises:
+        ConditionConflictError: If a mapped token already states a copied condition with another value, or the
+            placement mixes absolute and internal coordinate conditioning on one atom.
+    """
+    if not mapping:
+        return design
+    annotations = dict(design.annotations)
+    count = design.n_atoms
+    design_tokens = _tokenize(design)
+    coord = design.coord.astype(np.float64)
+    names, elements = design.atom_name.astype(str), design.element.astype(str)
+    columns: dict[str, np.ndarray] = {}
+
+    def column(name: str, like: np.ndarray, unset: _Unset) -> np.ndarray:
+        if name not in columns:
+            if name in annotations:
+                columns[name] = np.array(annotations[name], copy=True)
+            else:
+                columns[name] = np.full((count, *like.shape[1:]), unset, dtype=like.dtype)
+        return columns[name]
+
+    placed = np.zeros(count, dtype=bool)
+    coordinate_placed = np.zeros(count, dtype=bool)
+    staged = np.full((count, 3), np.nan)
+    groups = np.array(annotations[_COORDINATE_GROUP], dtype=np.int64, copy=True)
+    source_region = np.full(count, None, dtype=object)
+    source_group = np.full(count, -1, dtype=np.int64)
+    unsets = {condition.name: condition.unset for condition in _COPIED_CONDITIONS}
+    try:
+        for rank, target in mapping.items():
+            motif = motifs[rank]
+            target_atoms = np.arange(design_tokens.starts[target], design_tokens.stops[target])
+            placed[target_atoms] = True
+            landing = target_atoms[
+                _matched_atoms(motif, names[target_atoms], elements[target_atoms], coord[target_atoms])
+            ]
+            for name, incoming in motif.values.items():
+                unset = unsets.get(name, np.nan)
+                carries = _is_set(incoming, unset)
+                if not carries.any():
+                    continue
+                values = column(name, incoming, unset)
+                arriving = incoming[carries]
+                if name.endswith(("_1_residue", "_1_token", "_1_chain")):
+                    if not np.all(arriving == arriving[0]):
+                        raise ConditionConflictError(f"{name} varies within the unindexed token")
+                    targets = target_atoms
+                    arriving = np.broadcast_to(arriving[0], (len(targets), *arriving.shape[1:]))
+                else:
+                    targets = landing[carries]
+                already = _is_set(values[targets], unset)
+                if already.any() and not np.array_equal(values[targets][already], arriving[already]):
+                    raise ConditionConflictError(
+                        f"{name}: the token at residue {int(design.res_id[targets[0]])} already states another value "
+                        "than the unindexed motif placed on it"
+                    )
+                values[targets] = arriving
+            stated = motif.group != _NO_COORDINATE_GROUP
+            if stated.any():
+                existing = groups[landing[stated]]
+                if np.any((existing != _NO_COORDINATE_GROUP) & (existing != motif.group[stated])):
+                    raise ConditionConflictError("the unindexed motif conflicts with an existing coordinate group")
+                groups[landing[stated]] = motif.group[stated]
+            fixed = motif.values.get(_COORDINATES)
+            absolute = motif.absolute
+            conditioned = absolute | (motif.group > _ABSOLUTE_COORDINATE_GROUP)
+            coordinate_targets = landing[conditioned]
+            coordinate_placed[coordinate_targets] = True
+            source_region[coordinate_targets] = motif.component
+            source_group[target_atoms] = motif.index_group
+            reference = motif.coord if fixed is None else np.where(absolute[:, None], fixed, motif.coord)
+            staged[coordinate_targets] = reference[conditioned]
+
+        fixed_values = columns.get(_COORDINATES, annotations.get(_COORDINATES))
+        internal_values = columns.get(_INTERNAL_COORDINATES, annotations[_INTERNAL_COORDINATES])
+        fixed_any = np.zeros(count, dtype=bool) if fixed_values is None else np.isfinite(fixed_values).any(axis=-1)
+        if np.any(fixed_any & (groups != _ABSOLUTE_COORDINATE_GROUP)) or np.any(
+            np.isfinite(internal_values).any(axis=-1) & (groups <= _ABSOLUTE_COORDINATE_GROUP)
+        ):
+            raise ConditionConflictError("the unindexed motif mixes absolute and internal coordinate conditioning")
+        # Upstream sets the coordinate groups through a setter that rejects an atom whose absolute coordinate is only
+        # partly stated, and a group 0 that is not exactly the absolutely placed atoms; both drop the mapping.
+        fixed_whole = np.zeros(count, dtype=bool) if fixed_values is None else np.isfinite(fixed_values).all(axis=-1)
+        if fixed_values is not None and not np.all(fixed_whole | np.isnan(fixed_values).all(axis=-1)):
+            raise ValueError("an absolute coordinate is stated only in part")
+        if not np.array_equal(fixed_whole, groups == _ABSOLUTE_COORDINATE_GROUP):
+            raise ValueError("coordinate group 0 is not exactly the atoms placed absolutely")
+        if np.isnan(staged[coordinate_placed]).any():
+            raise ValueError("an unindexed motif atom placed by coordinate has no coordinate to stage")
+    except ValueError:
+        return design
+
+    # The source region: the placed motif's component where its coordinates landed, and each atom's own component
+    # where the design already fixes it (upstream's ``_merge_indexed_coord_conditioning_into_src``).
+    own = fixed_any | (groups > _ABSOLUTE_COORDINATE_GROUP)
+    component = np.asarray(annotations[_SOURCE_COMPONENT]).astype(str)
+    region = np.where(own, component, ".").astype(object)
+    region[coordinate_placed] = source_region[coordinate_placed]
+    region = region.astype(str)
+
+    stage = np.array(annotations.get(_COORDINATES_WITH_INSERTION, np.full((count, 3), np.nan)), dtype=np.float64)
+    stage[coordinate_placed] = staged[coordinate_placed]
+    internal = np.asarray(internal_values, dtype=np.float64)
+    in_group = (region != ".") & (groups > _ABSOLUTE_COORDINATE_GROUP)
+    for value in np.unique(groups[in_group]).tolist():
+        members = in_group & (groups == value)
+        if np.isnan(internal[members]).any() or np.isnan(coord[members]).any():
+            continue
+        stage[members] = _superimposed(internal[members], coord[members])
+    expected = sum(int((motif.absolute | (motif.group > _ABSOLUTE_COORDINATE_GROUP)).sum()) for motif in motifs)
+    if expected and int(coordinate_placed.sum()) != expected:
+        stage[coordinate_placed] = np.nan
+
+    for name, values in columns.items():
+        annotations[name] = values
+    annotations[_COORDINATE_GROUP] = groups
+    annotations[_SOURCE_REGION] = region
+    annotations[_SOURCE_INDEX_GROUP] = source_group
+    annotations[_UNINDEXED_INSERTION] = placed
+    annotations[_COORDINATES_WITH_INSERTION] = stage.astype(np.float32)
+    if _INDEX in annotations:
+        annotations[_INDEX] = np.asarray(annotations[_INDEX], dtype=bool) | placed
+    return dataclasses.replace(design, annotations=annotations)
 
 
 #: The columns of a ``_cell``, in the order the upstream writer prints them: three lengths, then three angles.
@@ -1602,19 +2182,97 @@ def expand_batch_features(features: Mapping[str, torch.Tensor], batch_size: int)
     }
 
 
+#: Distance within which a protein atom counts as touching a ligand atom, in ångströms.
+_LIGAND_CONTACT_DISTANCE = 4.5
+_CONTACT_BLOCK = 512
+MOTIF_RMSD_KEY = "design_motif_allatom_rmsd.rmsd"
+LIGAND_CONTACT_KEY = "ligand_contacts.frac_atoms_contacting_4p5A"
+
+
+def _kabsch_rmsd(moving: torch.Tensor, fixed: torch.Tensor) -> float:
+    """Return the RMSD of ``moving`` onto ``fixed`` after the best rigid fit, both ``[M, 3]``."""
+    moving, fixed = moving - moving.mean(0), fixed - fixed.mean(0)
+    u, _, vt = torch.linalg.svd(moving.T @ fixed)
+    rotation = vt.T @ u.T
+    if torch.det(rotation) < 0:
+        vt = vt.clone()
+        vt[-1] *= -1
+        rotation = vt.T @ u.T
+    return float(((moving @ rotation.T) - fixed).square().sum(-1).mean().sqrt())
+
+
+def local_design_metrics(
+    row_atoms: Mapping[str, torch.Tensor], features: Mapping[str, torch.Tensor], padding: torch.Tensor
+) -> dict[str, float]:
+    """Return the tensor metrics of one decoded sample, measured before the input's coordinates are restored.
+
+    The motif RMSD fits the decoded atoms the request fixes onto the coordinates it fixed them to, so it says how far
+    the model drifted from the motif; a restored structure holds the motif exactly and cannot. The ligand contact
+    fraction is the share of ligand atoms within 4.5 A of a protein atom. A key whose input the request does not state
+    is left out.
+
+    Args:
+        row_atoms: Decoded coordinates and atom mask with a leading batch size of one.
+        features: Input features for that same row, including the batch dimension.
+        padding: Boolean vector of length tokens, true for non-padding positions.
+    """
+    coords = row_atoms["coors"][0].detach().cpu().double()
+    emitted = padding.cpu().bool()
+    if _IN_CONTEXT in features:
+        emitted = emitted & ~features[_IN_CONTEXT][0].detach().cpu().bool()
+    present = row_atoms["atom_mask"][0].detach().cpu().bool() & emitted[:, None]
+    metrics: dict[str, float] = {}
+    fixed = features.get(_COORDINATES)
+    if fixed is not None:
+        target = fixed[0].detach().cpu().double()
+        motif = torch.isfinite(target).all(-1) & present
+        if bool(motif.any()):
+            metrics[MOTIF_RMSD_KEY] = _kabsch_rmsd(coords[motif], target[motif])
+    kinds = features.get(_TOKEN_TYPE)
+    if kinds is not None:
+        kinds = kinds[0].detach().cpu().long()
+        ligand = present & (kinds == _ATOMIZED_KIND)[:, None]
+        protein = present & (kinds == _PROTEIN_KIND)[:, None]
+        if bool(ligand.any()) and bool(protein.any()):
+            from scipy.spatial.distance import cdist
+
+            # These arrays already live on the CPU. Limit the distance matrix to 2 MiB.
+            ligands, proteins = coords[ligand].numpy(), coords[protein].numpy()
+            contacts = np.zeros(len(ligands), dtype=bool)
+            for i in range(0, len(ligands), _CONTACT_BLOCK):
+                block = ligands[i : i + _CONTACT_BLOCK]
+                hits = contacts[i : i + _CONTACT_BLOCK]
+                for j in range(0, len(proteins), _CONTACT_BLOCK):
+                    squared = cdist(block, proteins[j : j + _CONTACT_BLOCK], metric="sqeuclidean")
+                    hits |= (squared < _LIGAND_CONTACT_DISTANCE**2).any(axis=1)
+                    if hits.all():
+                        break
+            metrics[LIGAND_CONTACT_KEY] = float(contacts.mean())
+    return metrics
+
+
 def _restore_row(
     row_atoms: Mapping[str, torch.Tensor],
     features: Mapping[str, torch.Tensor],
     structure: AnnotatedStructure,
     padding: torch.Tensor,
+    insertion_logits: torch.Tensor | None = None,
+    warn: bool = True,
+    *,
+    coordinate_center: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    restored = restore_structure(row_atoms, features, structure)
+    restored, insertion = restore_design(
+        row_atoms, features, structure, insertion_logits, warn=warn, coordinate_center=coordinate_center
+    )
     coords_ca = row_atoms["coors"][0, padding, 1].detach().cpu().float().numpy().copy()
     return {
         "structure": restored,
         "input_structure": structure,
         "sequence": _residue_sequence(restored),
         "coords_ca": coords_ca,
+        # The mapping counts travel with the tensor metrics, which is how the design metrics reach the service; the
+        # provider leaves them out when the request does not ask for the ``unindexed`` family.
+        "local_metrics": {**local_design_metrics(row_atoms, features, padding), **insertion},
     }
 
 
@@ -1689,17 +2347,42 @@ class RFProteinaPostProcessor:
             expanded_features = expand_batch_features(features, batch_size)
             decoded_atoms = self.decode_atoms(model, expanded_features, state, extras)
             padding = decoded_atoms["padding_mask"][0].detach().cpu().bool()
+            insertion_logits = extras.get("insertion_logits")
+            coordinate_center = batch.get("coordinate_center")
+
             if batch_size == 1:
-                return _restore_row(decoded_atoms, features, structure, padding)
+                return _restore_row(
+                    decoded_atoms, features, structure, padding, insertion_logits, coordinate_center=coordinate_center
+                )
+            if insertion_logits is not None and insertion_logits.shape != (batch_size, len(padding), len(padding)):
+                _logger.warning(
+                    "the insertion logits are %s for %d samples of %d tokens, so no insertion mapping is made",
+                    tuple(insertion_logits.shape),
+                    batch_size,
+                    len(padding),
+                )
+                insertion_logits = None
             row_slices = [
                 {key: value[row : row + 1] for key, value in decoded_atoms.items()} for row in range(batch_size)
             ]
-            if batch_size >= 4:
-                rows = list(
-                    _restore_cpu_pool().map(lambda sl: _restore_row(sl, features, structure, padding), row_slices)
+
+            def restore(row: int) -> dict[str, Any]:
+                # Every row reads the same input, so what the input costs the mapping is said once.
+                logits = None if insertion_logits is None else insertion_logits[row]
+                return _restore_row(
+                    row_slices[row],
+                    features,
+                    structure,
+                    padding,
+                    logits,
+                    warn=row == 0,
+                    coordinate_center=coordinate_center,
                 )
+
+            if batch_size >= 4:
+                rows = list(_restore_cpu_pool().map(restore, range(batch_size)))
             else:
-                rows = [_restore_row(sl, features, structure, padding) for sl in row_slices]
+                rows = [restore(row) for row in range(batch_size)]
             return {"_batched_rows": rows}
         return model.decode_batch(batch, state)
 
@@ -1707,11 +2390,14 @@ class RFProteinaPostProcessor:
 PostProcessor = RFProteinaPostProcessor
 
 __all__ = [
+    "INSERTION_METRIC_FAMILY",
+    "ConditionConflictError",
     "PostProcessor",
     "RFProteinaPostProcessor",
     "condition_features_on_sequence",
     "decode_to_atoms",
     "expand_batch_features",
     "leading_batch_size",
+    "restore_design",
     "restore_structure",
 ]

@@ -30,6 +30,7 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializeAsAny,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -125,10 +126,18 @@ class StagesSpec(StrictModel):
         if stage_cls is None:
             return value
         if isinstance(value, Mapping):
-            unknown = sorted(set(value) - set(stage_cls.model_fields))
-            if unknown:
-                raise ValueError(f"Extra inputs are not permitted for stages.{name}: {unknown}")
-            value = stage_cls(**value)
+            # Let the stage normalize aliases and legacy options before reporting unknown fields.
+            try:
+                value = stage_cls.model_validate(value, extra="forbid")
+            except ValidationError as exc:
+                unknown = sorted(
+                    str(error["loc"][0])
+                    for error in exc.errors()
+                    if error["type"] == "extra_forbidden" and len(error["loc"]) == 1
+                )
+                if unknown:
+                    raise ValueError(f"Extra inputs are not permitted for stages.{name}: {unknown}") from exc
+                raise
         if name in cls.required_stages:
             if value is False:
                 raise ValueError(f"stages.{name} cannot be False")

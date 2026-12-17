@@ -36,7 +36,8 @@ are not columns of their own. ``chem_comp_type`` names the ``_chem_comp.type`` o
 atoms: it supplies ``_atom_site.id`` right after ``auth_atom_id``, where the upstream writer puts it, in place of the
 count from 1 that closes the loop without it. ``b_factor_dropped`` says the design has no B factors at all, so the
 loop states no ``B_iso_or_equiv`` column; a design that leaves part of its input unindexed is such a design, because
-the join upstream makes there drops the column from both sides.
+the join upstream makes there drops the column from both sides. The reader marks a missing column with
+``b_factor_absent``. The writer keeps it absent until the caller supplies a value.
 
 One deviation from the upstream writer is deliberate. It stamps ``_entry`` with the author's login and the wall-clock
 time, so two runs of the same design differ in their first lines. Here ``_entry`` carries those fields only when the
@@ -49,8 +50,10 @@ its own ``chem_comp_atom`` rows for. A residue none of the three names raises :c
 
 from __future__ import annotations
 
+import dataclasses
 import gzip
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -107,6 +110,7 @@ _ATOM_ID = "atom_id"
 
 #: The annotation that says the design has no B factors, so ``_atom_site`` states no ``B_iso_or_equiv`` column.
 _B_FACTOR_DROPPED = "b_factor_dropped"
+_B_FACTOR_ABSENT = "b_factor_absent"
 
 #: The annotation that says what kind of chain each atom sits on, in the spelling ``_entity_poly.type`` uses. It is
 #: not a column of its own: the entity categories are built from it.
@@ -489,7 +493,11 @@ def _atom_site(structure: AnnotatedStructure, entity: np.ndarray) -> tuple[str, 
     """Serialize ``_atom_site`` and return it with the multi-component annotations still to write."""
     count = structure.n_atoms
     given = structure.annotations
-    not_extra = (*_OVERRIDABLE_COLUMNS, _CHEM_COMP_TYPE, _ATOM_ID, _B_FACTOR_DROPPED, _CHAIN_TYPE)
+    not_extra = (*_OVERRIDABLE_COLUMNS, _CHEM_COMP_TYPE, _ATOM_ID, _B_FACTOR_DROPPED, _B_FACTOR_ABSENT, _CHAIN_TYPE)
+    # The reader fills a missing column with NaNs. A caller can supply B factors after reading the file.
+    omit_b_factor = _B_FACTOR_DROPPED in given or (
+        _B_FACTOR_ABSENT in given and structure.b_factor.dtype.kind == "f" and np.isnan(structure.b_factor).all()
+    )
     scalar = {name: value for name, value in given.items() if value.ndim == 1 and name not in not_extra}
     multi = {name: value for name, value in given.items() if value.ndim > 1 and name != _CHEM_COMP_TYPE}
     deep = {name: value.shape for name, value in multi.items() if value.ndim != 2}
@@ -519,7 +527,7 @@ def _atom_site(structure: AnnotatedStructure, entity: np.ndarray) -> tuple[str, 
         "auth_asym_id": standard("auth_asym_id", asym_id),
         "auth_atom_id": standard("auth_atom_id", atom_name),
         **({"id": _strings(given[_ATOM_ID], _ATOM_ID)} if _ATOM_ID in given else {}),
-        **({} if _B_FACTOR_DROPPED in given else {"B_iso_or_equiv": _strings(structure.b_factor, "b_factor")}),
+        **({} if omit_b_factor else {"B_iso_or_equiv": _strings(structure.b_factor, "b_factor")}),
         "occupancy": _strings(structure.occupancy, "occupancy"),
         "pdbx_formal_charge": _formal_charges(given["pdbx_formal_charge"])
         if "pdbx_formal_charge" in given
@@ -558,6 +566,78 @@ def _verbatim_category(name: str, columns: Mapping[str, list[str]]) -> str:
     )
 
 
+_SEGMENT_LABEL = re.compile(r"\d+-\d+")
+_SOURCE_COMPONENT = "annotation_src-component_1_residue"
+_SOURCE_COMPONENT_PER_ATOM = "annotation_src-component_1_atom"
+_INDEX = "condition_index_1_residue"
+_COORDINATE = "condition_coordinate_1_atom"
+_SEQUENCE = "condition_sequence_1_residue"
+
+
+def _legacy_source_components(
+    structure: AnnotatedStructure, labels: np.ndarray, input_structure: AnnotatedStructure | None
+) -> np.ndarray:
+    """Keep the legacy source label only if an original atom carries it into the output residue."""
+    text = np.asarray(labels, dtype=str).copy()
+    source_atoms: dict[str, set[str]] = {}
+    if input_structure is not None:
+        sources = input_structure.annotations.get(_SOURCE_COMPONENT)
+        if sources is not None:
+            for label, atom in zip(sources.tolist(), input_structure.atom_name.tolist(), strict=True):
+                source_atoms.setdefault(label, set()).add(atom)
+
+    starts = _residue_starts(structure)
+    for start, stop in zip(starts, np.append(starts[1:], structure.n_atoms), strict=True):
+        label = text[start]
+        # The legacy writer broadcasts a retained atom's label to the residue. Newly inserted
+        # atoms start with a dot, as do all atoms of a realized segment.
+        if _SEGMENT_LABEL.fullmatch(label) or (
+            label in source_atoms and source_atoms[label].isdisjoint(structure.atom_name[start:stop])
+        ):
+            text[start:stop] = "."
+    return text
+
+
+def legacy_design_annotations(
+    structure: AnnotatedStructure, input_structure: AnnotatedStructure | None = None
+) -> AnnotatedStructure:
+    """Return a copy with the annotation conventions of older design files.
+
+    The source component is named ``annotation_src-component_1_atom``. An input that states a condition through the
+    legacy mask column (``mask_index_1_residue``, ``mask_coordinate_1_atom``) has that condition written out as the
+    older release wrote it, with ``condition_index_1_residue`` after the sequence condition and an all-NaN
+    ``condition_coordinate_1_atom`` when no coordinate is fixed.
+
+    Args:
+        structure: The generated structure.
+        input_structure: The original input, if available, to recover legacy mask and column defaults.
+    """
+    legacy = input_structure.annotations if input_structure is not None else {}
+    renamed: dict[str, np.ndarray] = {}
+    for name, value in structure.annotations.items():
+        if name == _SOURCE_COMPONENT:
+            value = _legacy_source_components(structure, value, input_structure)
+        renamed[_SOURCE_COMPONENT_PER_ATOM if name == _SOURCE_COMPONENT else name] = value
+        if name == _SEQUENCE and _INDEX not in structure.annotations and "mask_index_1_residue" in legacy:
+            renamed[_INDEX] = np.full(structure.n_atoms, True)
+    if _INDEX not in renamed and "mask_index_1_residue" in legacy:
+        # No sequence condition to follow: the index condition still states the legacy mask.
+        renamed[_INDEX] = np.full(structure.n_atoms, True)
+    if _B_FACTOR_ABSENT in legacy and _B_FACTOR_DROPPED not in renamed:
+        renamed[_B_FACTOR_DROPPED] = np.ones(structure.n_atoms, dtype=bool)
+        # A plain structure, which names no entities of its own the way a design file does: the older release numbers
+        # them from zero by the order of the chain identifiers.
+        if "label_entity_id" not in renamed:
+            _, renamed["label_entity_id"] = np.unique(np.asarray(structure.chain_id, dtype=str), return_inverse=True)
+    if _COORDINATE not in renamed and "mask_coordinate_1_atom" in legacy:
+        # The coordinate condition is written before the other multi-component conditions.
+        items = list(renamed.items())
+        first = next((i for i, (_, value) in enumerate(items) if value.ndim > 1), len(items))
+        items.insert(first, (_COORDINATE, np.full((structure.n_atoms, 3), np.nan)))
+        renamed = dict(items)
+    return dataclasses.replace(structure, annotations=renamed)
+
+
 def design_cif_text(
     structure: AnnotatedStructure,
     *,
@@ -565,6 +645,7 @@ def design_cif_text(
     author: str = "unknown_user",
     date: str | None = None,
     time: str | None = None,
+    include_entities: bool = True,
 ) -> str:
     """Return a designed structure as annotated mmCIF text.
 
@@ -576,6 +657,7 @@ def design_cif_text(
         author: ``_entry.author`` value.
         date: ``_entry.date`` value, such as ``2026-11-17``. Written only when given.
         time: ``_entry.time`` value, such as ``15:18:57``. Written only when given.
+        include_entities: Write the entity categories in addition to the per-atom entity IDs.
 
     Returns:
         The file's text.
@@ -602,7 +684,7 @@ def design_cif_text(
     atom_site, multi = _atom_site(structure, entity)
     blocks = [
         _single("entry", entry),
-        *_entity_categories(structure, starts, names, entity),
+        *(_entity_categories(structure, starts, names, entity) if include_entities else []),
         _chem_comp(components, structure, starts, names),
         *(
             _verbatim_category(name, columns)
@@ -693,4 +775,4 @@ def write_design_cif(
     return write_cif_text_atomic(text, target)
 
 
-__all__ = ["design_cif_text", "write_cif_text_atomic", "write_design_cif"]
+__all__ = ["design_cif_text", "legacy_design_annotations", "write_cif_text_atomic", "write_design_cif"]

@@ -27,10 +27,11 @@ import gc
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from biotite.structure import AtomArray
 
 from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure
 from bionemo_ir.data.schemas.design import AnnotatedStructure
@@ -51,16 +52,24 @@ def _structure(name: str = "unconditional_generated.cif.zst") -> AnnotatedStruct
 
 @pytest.fixture
 def measurements(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Record every real measurement; reuse does not appear here."""
+    """Count full structural passes independently of reference comparisons."""
     seen: list[int] = []
     real = metrics_module._measure
 
-    def counting(structure: Any, reference: Any) -> dict[str, float]:
+    def counting(atoms: AtomArray) -> dict[str, float]:
         seen.append(1)
-        return real(structure, reference)
+        return real(atoms)
 
     monkeypatch.setattr(metrics_module, "_measure", counting)
     return seen
+
+
+@pytest.fixture
+def comparisons(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Count the comparisons performed for distinct structure and reference pairs."""
+    compare = Mock(wraps=metrics_module._reference_comparison_metrics)
+    monkeypatch.setattr(metrics_module, "_reference_comparison_metrics", compare)
+    return compare
 
 
 def test_a_structure_measured_twice_is_measured_once(measurements: list[int]) -> None:
@@ -69,6 +78,39 @@ def test_a_structure_measured_twice_is_measured_once(measurements: list[int]) ->
     second = compute_design_metrics(structure)
     assert len(measurements) == 1
     assert first == second and first is not second
+
+
+def test_reference_and_local_families_skip_structure_measurement(measurements: list[int], comparisons: Mock) -> None:
+    """The selected families need neither the full structural suite nor a bond graph."""
+    structure = _structure("partial_generated.cif.zst")
+    reference = _structure("partial_input.cif.zst")
+    provider = DesignMetricsProvider(families=["reference", "local"])
+    local = {"example": 2.0, "missing": float("nan")}
+    selected = provider.measure(structure, reference, local=local)
+    assert not measurements
+    assert set(selected) == {"ca_rmsd_to_input", "sequence_identity_to_input", "example"}
+    assert selected["example"] == 2.0
+    assert provider.measure(structure, local=local) == {"example": 2.0}
+
+    default = DesignMetricsProvider().measure(structure, reference, local=local)
+    assert "example" not in default
+    assert selected["ca_rmsd_to_input"] == default["ca_rmsd_to_input"]
+    assert selected["sequence_identity_to_input"] == default["sequence_identity_to_input"]
+    assert len(measurements) == 1
+    assert comparisons.call_count == 1
+
+
+def test_design_metric_families_are_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unavailable optional backend and an empty selection both skip array conversion."""
+    from bionemo_ir.data.tools import atomworks_metrics
+
+    structure = _structure()
+    monkeypatch.setattr(atomworks_metrics, "atomworks_available", lambda: False)
+    monkeypatch.setattr(metrics_module, "_as_atom_array", lambda *_a, **_kw: pytest.fail("unexpected conversion"))
+    assert DesignMetricsProvider(families=[]).measure(structure) == {}
+    assert DesignMetricsProvider(families=["interchain_interactions", "rasa"]).measure(structure) == {}
+    with pytest.raises(ValueError, match="unknown design metric families"):
+        DesignMetricsProvider(families=["unknown"])
 
 
 def test_a_returned_dict_is_the_callers_own(measurements: list[int]) -> None:
@@ -88,19 +130,51 @@ def test_reuse_follows_identity_not_value(measurements: list[int]) -> None:
     assert len(measurements) == 2
 
 
-def test_a_different_reference_is_a_different_question(measurements: list[int]) -> None:
+def test_a_different_reference_is_a_different_question(measurements: list[int], comparisons: Mock) -> None:
     structure = _structure("partial_generated.cif.zst")
     reference_a, reference_b = _structure("partial_input.cif.zst"), _structure("partial_input.cif.zst")
     alone = compute_design_metrics(structure)
     against_a = compute_design_metrics(structure, reference_a)
     against_b = compute_design_metrics(structure, reference_b)
-    assert len(measurements) == 3
+    assert len(measurements) == 1
+    assert comparisons.call_count == 2
     assert "ca_rmsd_to_input" not in alone and "ca_rmsd_to_input" in against_a
     assert against_a == against_b
 
-    compute_design_metrics(structure, reference_a)
-    compute_design_metrics(structure)
-    assert len(measurements) == 3
+    assert compute_design_metrics(structure, reference_a) == against_a
+    assert compute_design_metrics(structure) == alone
+    assert len(measurements) == 1
+    assert comparisons.call_count == 2
+
+
+@pytest.mark.parametrize("row_first", [False, True])
+def test_scorer_and_row_share_structure_across_reference_selections(
+    measurements: list[int], comparisons: Mock, row_first: bool
+) -> None:
+    """Only the row asks for the comparison, regardless of which consumer runs first."""
+    structure = _structure("partial_generated.cif.zst")
+    reference = _structure("partial_input.cif.zst")
+    candidate = Candidate("c0", payload={"structure": structure, "input_structure": reference})
+    scorer = MetricsScorer("m", DesignMetricsProvider(families=["structure"]))
+    adapter = DesignAdapter()
+    if row_first:
+        adapter.entry_metrics(candidate)
+    [scored] = scorer.score([candidate]).metrics
+    row = adapter.entry_metrics(candidate)
+    assert scored["m.ca_count"] == row["ca_count"]
+    assert "m.ca_rmsd_to_input" not in scored and "ca_rmsd_to_input" in row
+    assert len(measurements) == comparisons.call_count == 1
+
+
+def test_mutable_reference_is_compared_again(measurements: list[int], comparisons: Mock) -> None:
+    """Always compare a mutable reference again while reusing the output's structural metrics."""
+    structure = _structure("partial_generated.cif.zst")
+    reference = to_atom_array(_structure("partial_input.cif.zst"), include_bonds=False)
+    assert "ca_rmsd_to_input" in compute_design_metrics(structure, reference)
+    reference.coord[:] = np.nan
+    assert "ca_rmsd_to_input" not in compute_design_metrics(structure, reference)
+    assert len(measurements) == 1
+    assert comparisons.call_count == 2
 
 
 def test_a_biotite_array_is_always_measured(measurements: list[int]) -> None:

@@ -325,6 +325,12 @@ wheel. Their package-provided license and notice files remain authoritative.
     [`LICENSES/BSD-3-Clause.txt`][bsd-3-clause]
   - Source and license: [Biotite][biotite]
 
+- **atomworks**
+  - Copyright: Institute for Protein Design, University of Washington
+  - License: BSD-3-Clause; see
+    [`LICENSES/BSD-3-Clause.txt`][bsd-3-clause]
+  - Source and license: [AtomWorks][atomworks]
+
 - **huggingface-hub**
   - Copyright: Hugging Face and contributors
   - License: Apache-2.0; see [`LICENSE`][bioir-license]
@@ -511,6 +517,7 @@ resolved operating-system and base-image package closure.
 [ray]: https://github.com/ray-project/ray
 [ray-stage]: https://github.com/ray-project/ray/blob/ray-2.53.0/python/ray/llm/_internal/batch/stages/base.py
 [rdkit]: https://github.com/rdkit/rdkit
+[atomworks]: https://github.com/RosettaCommons/atomworks
 [safetensors]: https://github.com/huggingface/safetensors
 [scipy]: https://github.com/scipy/scipy
 [setuptools]: https://github.com/pypa/setuptools

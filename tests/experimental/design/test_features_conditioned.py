@@ -36,10 +36,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import pytest
 import torch
 
-from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure, realize_segments
+from bionemo_ir.data.parsers.annotated_structure import MASKED, read_annotated_structure, realize_segments
+from bionemo_ir.data.schemas.design import residue_starts
 from bionemo_ir.models.rfproteina.components.features import batch_identity, featurize
 from tests.experimental.design.fixtures import DATA, load_batch
 from tests.experimental.design.test_features import _STOCHASTIC, _TEXT_KEYS, _compare, _table
@@ -222,6 +224,35 @@ CASES: dict[str, Case] = {
         "none: a 90-residue RNA pseudoknot held by base pairs and unpaired loops",
         frozenset({"na_ss_pair_mask", "na_ss_state_mask"}),
     ),
+    "mcsa1j79_unindexed_tip": Case(
+        "sample_requests/01_annotated_cif_enzyme of the RFD4 NIM, M0630_1j79",
+        _REALIZE,
+        "none: an unindexed aspartate that states only its two side chain tip atoms and no CA, beside two ligands",
+        frozenset(
+            {
+                *_SEQUENCE_FIXED,
+                "condition_coordinate_1_atom",
+                "condition_CoordinateGroup_1_atom",
+                "condition_index-group_1_token",
+                "condition_index_1_residue",
+                "coord_cond_mask",
+                "is_in_context_conditioning",
+            }
+        ),
+    ),
+    "ss3wzs_sparse_masks": Case(
+        "sample_requests/25_secondary_structure_conditioning of the RFD4 NIM, 3WZS light chain",
+        _FEATURIZE,
+        "none: sparse integer atomize, mask and secondary-structure categories beside a 37-atom ligand",
+        frozenset(
+            {
+                *_SEQUENCE_FIXED,
+                "condition_index-group_1_token",
+                "condition_rasa-binned_1_atom",
+                "condition_secondary-structure_1_residue",
+            }
+        ),
+    ),
     "de_novo_9dd4": Case(
         "structure_prediction/de_novo_proteins/9DD4",
         _FEATURIZE,
@@ -295,8 +326,8 @@ def test_every_key_equals_the_upstream_batch(name: str) -> None:
     ``chain_iid`` and ``molecule_iid`` are the only STOCHASTIC keys. Upstream numbers the chains with
     ``np.random.permutation`` on the global NumPy stream, at a point that depends on every draw made before it. A
     single chain has only the identity, so the unconditioned inputs match exactly. With several chains the ids are a
-    real draw that no reimplementation can reproduce. What is fixed is which atoms share an id, so that is what is
-    compared. Every other key is compared exactly.
+    draw, and the fixtures do not record the seed that made it. What the fixtures fix is which atoms share an id, so
+    that is what is compared here; the tests below replay the draw from a seed. Every other key is compared exactly.
     """
     reference = load_batch(name)
     batch = featurize(_realized(name))
@@ -347,6 +378,34 @@ def test_a_ligand_reaches_the_model_one_atom_at_a_time() -> None:
     assert not set(batch["chain_iid"][0][atomized].tolist()) & set(batch["chain_iid"][0][~atomized].tolist())
 
 
+def test_an_unindexed_residue_may_state_only_the_tip_of_its_side_chain() -> None:
+    """The aspartate of `mcsa1j79_unindexed_tip` states CG and OD1 and no CA, and upstream builds it as it is.
+
+    It is a protein token that leaves the designed chain and returns as in-context conditioning with its two atoms in
+    their own atom37 slots and nothing in slot 1, the slot of the reference atom, which only an indexed residue needs.
+    """
+    batch = featurize(_realized("mcsa1j79_unindexed_tip"))
+    context = batch["is_in_context_conditioning"][0]
+    assert int(context.sum()) == 1
+    token = int(context.nonzero())
+    assert token == int(batch["padding_mask"][0].sum()) - 1
+    assert int(batch["atom37_mask"][0][token].sum()) == 2
+    assert not batch["atom37_mask"][0][token][1]
+    assert batch["token_type"][0][token] == 0 and batch["residue_type"][0][token] == 4
+
+
+def test_a_sparse_atomize_that_upstream_reads_as_false_atomizes_nothing_the_name_does_not() -> None:
+    """The 37 atoms of the ligand of `ss3wzs_sparse_masks` are atomized because no vocabulary names `PQE`.
+
+    The file lists them under `_atomize` with the integer `1`, which upstream reads as false. The 90 atoms its
+    `_mask_sequence_1_residue` lists read as false too, so no residue of the protein chain is fixed.
+    """
+    batch = featurize(_realized("ss3wzs_sparse_masks"))
+    atomized = batch["token_type"][0] == 3
+    assert int(atomized.sum()) == 37
+    assert int((batch["condition_sequence_1_residue"][0] != 0).sum()) == 37
+
+
 def test_a_bond_to_a_metal_is_a_coordination_bond() -> None:
     """The haem iron of `centroid_heme_b` coordinates the four nitrogens of its ring, whatever the input calls them.
 
@@ -360,3 +419,103 @@ def test_a_bond_to_a_metal_is_a_coordination_bond() -> None:
     iron = int(coordination.argmax())
     assert int(coordination[iron]) == 4
     assert sorted(batch["bond_order"][0][iron].tolist())[-4:] == [4, 4, 4, 4]
+
+
+def _upstream_stream(seed: int, realized_from: str) -> tuple[np.random.RandomState, object]:
+    """Return the NumPy stream the reader leaves after it realizes the segments of ``realized_from``, and the result."""
+    stream = np.random.RandomState(seed % 2**32)
+    rng = np.random.default_rng(stream.randint(0, 2**32))
+    realized = realize_segments(read_annotated_structure(DATA / f"{realized_from}.cif.zst"), rng=rng, draw_fixed=True)
+    return stream, realized
+
+
+@pytest.mark.parametrize("seed", [7485616991399781615, 20260930, 3, 4, 5, 6])
+def test_a_stream_numbers_the_chains_and_molecules_as_upstream_draws_them(seed: int) -> None:
+    """With the stream, ``chain_iid`` and ``molecule_iid`` are upstream's permutations of the sorted identifiers.
+
+    Upstream draws one integer for the chirality feature and then ``permutation(n_chains)`` and
+    ``permutation(n_molecules)`` from the stream that the realization of the segments left. The model draws its
+    per-molecule noise offsets in the order of ``molecule_iid``, so the numbers decide which chain gets which draw.
+    """
+    name = "ppi_bb_only_trka"
+    stream, realized = _upstream_stream(seed, name)
+    batch = featurize(realized, stream=stream)
+
+    expected = np.random.RandomState(seed % 2**32)
+    expected.randint(0, 2**32)
+    expected.randint(0, 2**32)
+    names = np.unique(realized.chain_id)
+    chain_draw, molecule_draw = expected.permutation(len(names)), expected.permutation(len(names))
+    starts = residue_starts(realized.chain_id, realized.res_id, realized.ins_code, realized.res_name)
+    rank = np.searchsorted(names, np.asarray(realized.chain_id)[starts])
+    assert batch["chain_iid"][0].tolist() == chain_draw[rank].tolist()
+    assert batch["molecule_iid"][0].tolist() == molecule_draw[rank].tolist()
+    # The partition is the one the unseeded numbering induces, and the unseeded call draws nothing.
+    plain = featurize(_realized(name))
+    for key in ("chain_iid", "molecule_iid"):
+        assert _compare_partition(batch[key], plain[key])[0], key
+
+
+def test_some_seed_draws_a_numbering_that_differs_from_the_file_order() -> None:
+    """The test above is not vacuous: of its seeds, one numbers the chains and the molecules unlike the unseeded call."""
+    plain = featurize(_realized("ppi_bb_only_trka"))
+    seen = dict.fromkeys(("chain_iid", "molecule_iid"), False)
+    for seed in (7485616991399781615, 20260930, 3, 4, 5, 6):
+        stream, realized = _upstream_stream(seed, "ppi_bb_only_trka")
+        batch = featurize(realized, stream=stream)
+        for key in seen:
+            seen[key] |= not torch.equal(batch[key], plain[key])
+    assert all(seen.values()), seen
+
+
+@pytest.mark.parametrize("name", ["partial_input", "dna_7m5w_structure_context"])
+def test_public_centering_uses_float32_for_both_means(name: str) -> None:
+    """Upstream computes the second mean on the already centered float32 coordinates."""
+    structure = _realized(name)
+    batch = featurize(structure, centering="atom_mean")
+    kept = structure.atom_name != "OXT"
+    coords = structure.coord[kept]
+    coords[structure.res_name[kept] == MASKED] = 0.0
+    condition = structure.annotations.get("condition_coordinate_1_atom")
+    fixed = np.isfinite(condition[kept]).all(axis=1) if condition is not None else np.zeros(len(coords), dtype=bool)
+    centered = coords - np.nanmean(coords[fixed] if fixed.any() else coords, axis=0)
+    expected = np.nanmean(centered[~fixed], axis=0)
+    np.testing.assert_array_equal(
+        batch["centroid_of_atoms_without_coordinate_conditioning"].numpy().reshape(3), expected
+    )
+    if name == "partial_input":
+        np.testing.assert_array_equal(batch["coords"][0, :, 1].numpy(), centered[structure.atom_name[kept] == "CA"])
+
+
+def test_the_public_release_centres_on_the_plain_mean_of_the_conditioned_atoms() -> None:
+    """``atom_mean`` is the plain mean of the fixed coordinates, so those coordinates average to zero afterwards.
+
+    The upstream development branch weighs an atom by the share of its residue it stands for, which is what the
+    default does. The two frames differ by 1.3 A on this input, whose fixed atoms are a ligand and part of a residue.
+    """
+    structure = _realized("mcsa1j79_unindexed_tip")
+
+    def mean_of_fixed(centering: str) -> torch.Tensor:
+        fixed = featurize(structure, centering=centering)["condition_coordinate_1_atom"][0].double()
+        return fixed[torch.isfinite(fixed).all(-1)].mean(0)
+
+    assert mean_of_fixed("atom_mean").abs().max() < 1e-4
+    assert mean_of_fixed("residue_weighted").abs().max() > 0.5
+
+
+def test_the_public_release_moves_a_chain_centroid_by_the_centre_of_the_coordinates() -> None:
+    """With no coordinate fixed, the centroid targets move with the coordinates, not to the mean of the targets."""
+    structure = _realized("de_novo_9cc5_centroid")
+    column = "condition_ChainCentroid_1_chain"
+    batch = featurize(structure, centering="atom_mean")
+    alpha = np.flatnonzero(np.asarray(structure.atom_name) == "CA")
+    centre = np.asarray(structure.coord)[alpha[0]] - batch["coords"][0, 0, 1].numpy().astype(np.float64)
+    target = structure.annotations.get(column, structure.annotations.get("condition_ChainCentroid_1_atom"))
+
+    assert np.allclose(batch[column][0].numpy(), target[alpha] - centre, atol=1e-4)
+    assert not np.allclose(featurize(structure)[column][0].numpy(), target[alpha] - centre, atol=1e-2)
+
+
+def test_an_unknown_centering_is_refused() -> None:
+    with pytest.raises(ValueError, match="centering must be one of"):
+        featurize(_realized("de_novo_9cc5_centroid"), centering="median")

@@ -68,22 +68,18 @@ from bionemo_ir.experimental.workflows.tasks.design import (
     design_refolding_metrics,
 )
 from bionemo_ir.models.rfproteina.components.features import batch_identity, featurize
-from bionemo_ir.models.rfproteina.components.restore import (
-    condition_features_on_sequence,
-    decode_to_atoms,
-    restore_structure,
-)
+from bionemo_ir.models.rfproteina.components.restore import RFProteinaPostProcessor
+from tests.experimental.design.data.make_decoded_samples import decoder_predictions
 from tests.experimental.design.fixtures import DATA, call, load_batch, load_trace
-from tests.experimental.design.test_writer import assert_same_structure, parsed_categories, read_zst, stamp_of
+from tests.experimental.design.test_writer import parsed_categories, read_zst
 
 
 class _ReplayModel:
-    """In-memory model replaying recorded trace predictions without weights or a GPU."""
+    """Replay upstream predictions or the fixed decoder inputs used for conditioned export fixtures."""
 
     def __init__(self, run: str = "unconditional") -> None:
-        self.run = run
-        self.trace = load_trace(run)
-        self.batch = load_batch(run)
+        self.trace = load_trace(run) if run in ("unconditional", "partial") else None
+        self.batch: Mapping[str, object] = {}
         self.seeds_seen: list[int | None] = []
         self.advance_segments: list[tuple[int, int]] = []
         self.encode_calls = 0
@@ -102,8 +98,8 @@ class _ReplayModel:
     def plan_steps(self) -> int:
         return 60
 
-    def schedule(self) -> Any:
-        return self.batch
+    def schedule(self) -> range:
+        return range(self.plan_steps() + 1)
 
     def encode_state(self, batch: Mapping[str, Any], generator: torch.Generator | None) -> Any:
         del batch
@@ -112,8 +108,9 @@ class _ReplayModel:
         return {"bb_ca": torch.zeros(1, 100, 3), "local_latents": torch.zeros(1, 100, 32)}
 
     def sample_reference(self, batch: Mapping[str, Any], generator: torch.Generator | None) -> Any:
-        del batch
         self.seeds_seen.append(None if generator is None else generator.initial_seed())
+        if self.trace is None:
+            return {"bb_ca": batch["features"]["coords"][..., 1, :].float() / 10.0}
         return {"bb_ca": torch.zeros(1, 100, 3), "local_latents": torch.zeros(1, 100, 32)}
 
     def corrupt(
@@ -133,9 +130,12 @@ class _ReplayModel:
         generator: torch.Generator | None,
         clean_prediction: Any | None,
     ) -> tuple[Any, Any, Mapping[str, Any]]:
-        del batch, schedule, clean_prediction
+        del schedule, clean_prediction
+        self.batch = batch
         self.advance_segments.append(segment)
         self.seeds_seen.append(None if generator is None else generator.initial_seed())
+        if self.trace is None:
+            return state, state, {}
         fmt = call(self.trace, "sample_formatting")
         if generator is not None:
             offset = float(torch.rand((), generator=generator).item()) * 1e-4
@@ -144,23 +144,16 @@ class _ReplayModel:
             moved = fmt["x"]
         return moved, fmt["x"], {"sequence_logits": fmt["sequence_logits"]}
 
-    def decode(self, batch: Mapping[str, Any], state: Any, extras: Mapping[str, Any]) -> Mapping[str, Any]:
+    def decode_batch(
+        self, features: Mapping[str, torch.Tensor], state: Mapping[str, torch.Tensor]
+    ) -> Mapping[str, torch.Tensor]:
         del state
-        features = batch["features"]
-        structure = batch["structure"]
-        seq_logits = extras.get("sequence_logits")
-        _ = condition_features_on_sequence(features, seq_logits)
-        raw = call(self.trace, "decode_sample")["result"]
-        atoms = decode_to_atoms(raw, features, seq_logits, condition_on_sequence=True)
-        restored = restore_structure(atoms, features, structure)
-        padding = atoms["padding_mask"][0].bool()
-        coords_ca = atoms["coors"][0, padding, 1].float().numpy()
-        return {
-            "structure": restored,
-            "input_structure": structure,
-            "coords_ca": coords_ca,
-            "sequence": "A" * int(padding.sum()),
-        }
+        if self.trace is None:
+            return decoder_predictions(features)
+        return call(self.trace, "decode_sample")["result"]
+
+    def decode(self, batch: Mapping[str, Any], state: Any, extras: Mapping[str, Any]) -> Mapping[str, Any]:
+        return RFProteinaPostProcessor()(self, batch, state, extras)
 
 
 class _ToyBinderBackboneModel:
@@ -290,6 +283,10 @@ def test_design_adapter_is_registered_and_validates_sections() -> None:
         _config(stages={"engine": False})
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         _config(stages={"writer": {"unknown_key": 1}})
+    with pytest.raises(ValidationError, match="unknown_key"):
+        _config(stages={"writer": {"layout": "rfd4_nim", "unknown_key": 1}})
+    with pytest.raises(ValidationError, match="layout"):
+        _config(stages={"writer": {"layout": "invalid"}})
     # A design row carries several candidates, so a program may keep more than one.
     assert _config(program=BestOfNSpec(n=2, keep=2, metric="ca_rg")).program.keep == 2
     assert _config(program=PartialSpec(t=0.5, members=2)).program.members == 2
@@ -315,18 +312,69 @@ def test_capability_checks_fail_before_loading_weights() -> None:
         build_workflow(bad)
 
 
-@pytest.mark.parametrize(("run", "program"), [("unconditional", SinglePassSpec()), ("partial", PartialSpec(t=0.5))])
+def _assert_workflow_cif(path: Path, run: str, input_id: str) -> None:
+    """Check the workflow's file header and compare every structure column with upstream."""
+    text = path.read_text()
+    assert text.startswith(f"data_{input_id}.cif\n")
+    actual = parsed_categories(text)
+    expected = parsed_categories(read_zst(DATA / f"{run}_generated.cif.zst"))
+    assert actual.pop("entry") == {"id": [f"{input_id}.cif"], "author": ["unknown_user"]}
+    expected.pop("entry")
+    assert list(actual) == list(expected)
+    for category, fields in expected.items():
+        assert list(actual[category]) == list(fields), category
+        for field, values in fields.items():
+            got = actual[category][field]
+            # The model batch stores these coordinates as float32. Upstream retains input precision in annotations.
+            if category in {"condition_coordinate_1_atom", "annotation_coords-with-insertion_1_atom"} and field in {
+                "val0",
+                "val1",
+                "val2",
+            }:
+                np.testing.assert_allclose(
+                    np.asarray(got, dtype=float),
+                    np.asarray(values, dtype=float),
+                    atol=1e-6,
+                    rtol=1e-6,
+                    err_msg=f"{category}.{field}",
+                )
+            else:
+                assert got == values, f"{category}.{field}"
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "unconditional",
+        "partial",
+        pytest.param("motif_indexed_1qjg", id="motif"),
+        pytest.param("ppi_bb_only_trka", id="ppi"),
+        pytest.param("mcsa37_m0110", id="enzyme"),
+        pytest.param("dna_7m5w_structure_context", id="dna"),
+        pytest.param("pseudoknot_w05", id="rna"),
+    ],
+)
 @pytest.mark.parametrize("backend", ["inline", "pipelined"])
-def test_design_workflow_reproduces_recorded_structure_and_metrics(
-    tmp_path: Path, run: str, program: Any, backend: str
-) -> None:
-    src_name = "unconditional_spec.cif.zst" if run == "unconditional" else "partial_input.cif.zst"
+def test_design_workflow_matches_upstream(tmp_path: Path, run: str, backend: str) -> None:
+    """Check the registered workflow against upstream batches and exports without sampling new predictions.
+
+    Args:
+        tmp_path: Destination for the workflow's mmCIF output.
+        run: Upstream trace or conditioned export fixture.
+        backend: Workflow execution backend.
+    """
+    source = {"unconditional": "unconditional_spec", "partial": "partial_input"}.get(run, run)
+    reference = load_batch(run)
+    input_id = reference["example_id"][0]
     model = _ReplayModel(run)
-    cfg = _config(
-        program=program,
-        backend=backend,
-        stages={"writer": {"output_dir": str(tmp_path), "format": "cif"}},
-        model=model,
+    cfg = WorkflowConfig(
+        adapter="design",
+        engine=DesignEngineSpec(
+            model_source="rfproteina", device="cpu", rng_mode="rfd4", engine_kwargs={"model": model}
+        ),
+        program=PartialSpec(t=0.5) if run == "partial" else SinglePassSpec(),
+        stages={"reader": {"segment_seed": "upstream"}, "writer": {"output_dir": str(tmp_path)}},
+        execution=ExecutionSpec(backend=backend),
     )
     with build_workflow(cfg) as wf:
         expected_proc = SerialProcessor if backend == "inline" else PipelinedSerialProcessor
@@ -334,23 +382,17 @@ def test_design_workflow_reproduces_recorded_structure_and_metrics(
         stage_types = [type(stage).__name__ for stage in wf.as_processor().stages.values()]
         assert stage_types == ["DesignReaderStage", "ProgramStage", "DesignWriterStage"]
 
-        req = DesignRequest(input_id=f"{run}_case", structure_path=str(DATA / src_name))
-        [result] = wf.run([req])
+        req = DesignRequest(input_id=input_id, structure_path=str(DATA / f"{source}.cif.zst"))
+        [result] = wf.run([req], random_seeds=[11])
 
     assert result.error is None
-    assert len(result.candidates) == 1
-    candidate = result.candidates[0]
+    for key in ("example_id", "task", "dataset_name"):
+        assert model.batch[key] == reference.pop(key)
+    torch.testing.assert_close(model.batch["features"], reference, atol=1e-6, rtol=1e-6, equal_nan=True)
+    [candidate] = result.candidates
     payload = candidate.payload
     assert isinstance(payload["structure"], AnnotatedStructure)
-    assert payload["coords_ca"].shape == (100, 3)
-
-    expected_cif = read_zst(DATA / f"{run}_generated.cif.zst")
-    written_text = Path(payload["designed_structure_path"]).read_text()
-    from bionemo_ir.data.writers.design_cif import design_cif_text
-
-    assert_same_structure(design_cif_text(payload["structure"], **stamp_of(expected_cif)), expected_cif)
-    assert Path(payload["designed_structure_path"]).is_file()
-    assert f"data_{run}_case.cif\n" in written_text
+    _assert_workflow_cif(Path(payload["designed_structure_path"]), run, input_id)
 
     if run == "partial":
         assert model.encode_calls == 1 and model.corrupt_calls == 1
@@ -358,15 +400,65 @@ def test_design_workflow_reproduces_recorded_structure_and_metrics(
         assert candidate.metrics["sequence_identity_to_input"] == pytest.approx(0.85, abs=1e-6)
         assert candidate.metrics["ca_rmsd_to_input"] > 0.0
     else:
-        assert model.encode_calls == 0
+        assert model.encode_calls == model.corrupt_calls == 0
         assert model.advance_segments == [(0, 60)]
 
-    assert candidate.metrics["ca_count"] == 100.0
-    assert 3.5 <= candidate.metrics["ca_bond_length_mean"] <= 4.1
-    assert "frac_atoms_clashing_1p5A" in candidate.metrics
-    assert "bond_length.frac_unreasonable" in candidate.metrics
-    assert "helix_fraction" in candidate.metrics
-    assert "protruding_helix.present" in candidate.metrics
+    if model.trace is not None:
+        assert payload["coords_ca"].shape == (100, 3)
+        assert candidate.metrics["ca_count"] == 100.0
+        assert 3.5 <= candidate.metrics["ca_bond_length_mean"] <= 4.1
+        assert "frac_atoms_clashing_1p5A" in candidate.metrics
+        assert "bond_length.frac_unreasonable" in candidate.metrics
+        assert "helix_fraction" in candidate.metrics
+        assert "protruding_helix.present" in candidate.metrics
+
+
+@pytest.mark.parametrize("backend", ["inline", "pipelined"])
+def test_public_workflow_keeps_full_precision_coordinate_annotations(backend: str) -> None:
+    """The model consumes float32 while the public CIF stores the original targets minus the same origin."""
+    name = "dna_7m5w_structure_context"
+    model = _ReplayModel(name)
+    config = WorkflowConfig(
+        adapter="design",
+        engine=DesignEngineSpec(
+            model_source="rfproteina",
+            device="cpu",
+            rng_mode="rfd4",
+            runtime_args={"centering": "atom_mean"},
+            engine_kwargs={"model": model},
+        ),
+        stages={"reader": {"segment_seed": "upstream"}, "writer": {"legacy_annotations": True, "output_dir": None}},
+        execution=ExecutionSpec(backend=backend),
+    )
+    request = DesignRequest(input_id=name, structure_path=str(DATA / f"{name}.cif.zst"))
+    with build_workflow(config) as workflow:
+        [result] = workflow.run([request], random_seeds=[11])
+    assert result.error is None
+    [candidate] = result.candidates
+    original = candidate.payload["input_structure"]
+    written = read_annotated_structure(candidate.payload["cif_text"].encode())
+    key = "condition_coordinate_1_atom"
+    fixed = np.isfinite(original.annotations[key]).all(axis=-1)
+    center = np.nanmean(original.coord[fixed], axis=0)
+    expected = original.annotations[key][fixed] - center
+    assert not np.array_equal(expected, expected.astype(np.float32))
+    actual = written.annotations[key]
+    np.testing.assert_array_equal(actual[np.isfinite(actual).all(axis=-1)], expected)
+
+
+@pytest.mark.parametrize("writer", [{"include_entities": False, "legacy_annotations": True}, {"layout": "rfd4_nim"}])
+def test_design_writer_options_reach_workflow_artifacts(tmp_path: Path, writer: dict[str, object]) -> None:
+    """The workflow carries both the independent controls and the earlier combined setting."""
+    cfg = _config(stages={"writer": {"output_dir": str(tmp_path), **writer}}, rng_mode="rfd4")
+    request = DesignRequest(input_id="replay", structure_path=str(DATA / "unconditional_spec.cif.zst"))
+    with build_workflow(cfg) as workflow:
+        [result] = workflow.run([request])
+    assert result.error is None
+    [candidate] = result.candidates
+    categories = parsed_categories(Path(candidate.payload["designed_structure_path"]).read_text())
+    assert not {"entity", "entity_poly", "entity_poly_seq"} & categories.keys()
+    assert "annotation_src-component_1_atom" in categories["atom_site"]
+    assert "annotation_src-component_1_residue" in candidate.payload["structure"].annotations
 
 
 def test_second_multichain_binder_model_works_through_generalized_design_adapter(tmp_path: Path) -> None:
@@ -444,6 +536,27 @@ def test_an_unseeded_design_request_draws_a_seed_and_replays_under_it() -> None:
     assert replay.seeds_seen == model.seeds_seen
     assert np.array_equal(first.candidates[0].payload["coords_ca"], again.candidates[0].payload["coords_ca"])
     assert run(None)[0].candidates[0].provenance["seed"] != seed
+
+
+def test_design_metric_selection_round_trips_through_workflow_config() -> None:
+    """A registered scorer can select families and name its outputs without a model-specific provider."""
+    spec = MetricsScorerSpec(
+        provider="design",
+        provider_kwargs={"families": ["structure", "sequence"], "structure_metric_names": {"ca_count": "length"}},
+    )
+    cfg = _config(
+        program=BestOfNSpec(n=2, keep=1, metric="m.length"),
+        scorers={"m": MetricsScorerSpec.model_validate_json(spec.model_dump_json())},
+    )
+    with build_workflow(cfg) as wf:
+        [result] = wf.run([DesignRequest(input_id="d0", length=100)], random_seeds=[7])
+
+    assert result.error is None
+    metrics = result.candidates[0].metrics
+    assert metrics["m.length"] == metrics["ca_count"] == 100.0
+    assert "m.sequence_adherence.n_violations" in metrics
+    assert "m.ca_count" not in metrics and "m.ca_rg" not in metrics
+    assert "m.sse_distribution.helix_fraction_coi" not in metrics
 
 
 def test_design_metrics_provider_scores_best_of_n_beam_search_cascade_and_rounds() -> None:
@@ -651,10 +764,15 @@ def test_the_keys_a_configuration_drops_reach_the_design_stages() -> None:
     adapter = get_adapter("design")
     spec = DesignEngineSpec(model_source="synthetic-design", device="cpu", engine_kwargs={"model": _ReplayModel()})
     execution = ExecutionSpec(backend="inline")
-    stages = DesignStagesSpec(reader={"drop_keys": ["record"]}, writer={"drop_keys": ["input_structure"]})
+    stages = DesignStagesSpec(
+        reader={"drop_keys": ["record"]},
+        writer={"drop_keys": ["input_structure"], "include_entities": False, "legacy_annotations": True},
+    )
     [reader] = adapter.prep_stages(spec, stages, execution)
     [writer] = adapter.post_stages(spec, stages, execution)
     assert reader.drop_keys == ["record"] and writer.drop_keys == ["input_structure"]
+    assert writer.fn_constructor_kwargs["include_entities"] is False
+    assert writer.fn_constructor_kwargs["legacy_annotations"] is True
 
     [default_reader] = adapter.prep_stages(spec, DesignStagesSpec(), execution)
     assert default_reader.drop_keys is None, "nothing is dropped unless the configuration says so"
@@ -1052,3 +1170,30 @@ def test_the_writer_stage_sends_a_design_of_several_chains_to_the_annotated_writ
         b_factor=one_chain.b_factor[:0],
     )
     assert not _supports_annotated_cif_writer(empty)
+
+
+def test_the_metrics_a_model_measured_on_its_decoded_sample_reach_the_candidate() -> None:
+    row = {
+        "local_metrics": {"design_motif_allatom_rmsd.rmsd": 0.5, "bad": float("nan")},
+        "metrics": {"design_motif_allatom_rmsd.rmsd": 0.75},
+    }
+
+    metrics = DesignAdapter().result_metrics({"local_metrics": row["local_metrics"]})
+    assert metrics == {"design_motif_allatom_rmsd.rmsd": 0.5}
+    assert DesignAdapter().result_metrics(row)["design_motif_allatom_rmsd.rmsd"] == 0.75
+
+
+def test_a_stated_none_centering_means_the_default_rather_than_an_error() -> None:
+    """``validate_args`` reads a stated ``None`` as "not stated", so the featurizer must read it the same way.
+
+    ``dict.get(key, default)`` hands back the ``None`` the caller wrote, so a request that states
+    ``centering=None`` once passed validation and then failed inside ``featurize``.
+    """
+    from bionemo_ir.models.rfproteina.factory import RFProteinaFactory as factory
+
+    factory.validate_args(runtime_args={"centering": None})
+
+    assert factory.get_featurizer(runtime_args={"centering": None}).centering == "residue_weighted"
+    assert factory.get_featurizer(runtime_args={}).centering == "residue_weighted"
+    assert factory.get_featurizer(runtime_args=None).centering == "residue_weighted"
+    assert factory.get_featurizer(runtime_args={"centering": "atom_mean"}).centering == "atom_mean"

@@ -17,7 +17,10 @@
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import pytest
 import torch
 
 from bionemo_ir._torch.memory.budget import MemoryEstimator, VRAMBudget, profile_for_model
@@ -31,6 +34,7 @@ from bionemo_ir.experimental.workflows.batching import (
 from bionemo_ir.experimental.workflows.tasks.design.batch_adapters import (
     RFProteinaBatchAdapter,
     get_design_batch_adapter,
+    materialize_deferred_restore,
 )
 from bionemo_ir.experimental.workflows.tasks.design.engine import DesignEngine, DesignState
 
@@ -151,6 +155,59 @@ def test_deferred_unbatch_outputs_detaches_moves_to_cpu_and_clones_storage() -> 
         row_padding = deferred["padding"]
         assert row_padding.device.type == "cpu"
         assert row_padding.untyped_storage().nbytes() == row_padding.numel() * row_padding.element_size()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_batched_restore_keeps_coordinate_centers_with_their_rows(deferred: bool) -> None:
+    adapter = RFProteinaBatchAdapter()
+    centers = [(0.125, 1.25, -3.5), (0.5, 0.0, -1.0)]
+    items = [
+        adapter.describe_item(i, str(i), {**_mock_rfp_row(n), "coordinate_center": centers[i]}, {})
+        for i, n in enumerate((3, 5))
+    ]
+    batch = adapter.collate_batch(items, target_tokens=8, target_atoms=8 * 14)
+    decoded = {"padding_mask": batch["features"]["padding_mask"]}
+    processor = SimpleNamespace(decode_atoms=Mock(return_value=decoded), restore_row=Mock(return_value={}))
+    rows = adapter.decode_and_unbatch(None, batch, {}, {}, items, processor, defer_restore=deferred)
+    if deferred:
+        for row in rows:
+            materialize_deferred_restore(row)
+    assert [call.kwargs["coordinate_center"] for call in processor.restore_row.call_args_list] == centers
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_batched_restore_receives_each_rows_unpadded_pair_data(deferred: bool) -> None:
+    """Both restoration paths receive independent square slices for unequal row lengths."""
+    adapter = RFProteinaBatchAdapter()
+    items = [adapter.describe_item(i, str(i), _mock_rfp_row(n), {}) for i, n in enumerate((3, 5))]
+    batch = adapter.collate_batch(items, target_tokens=8, target_atoms=8 * 14)
+    decoded = {"padding_mask": batch["features"]["padding_mask"]}
+    restore = Mock(return_value={})
+    processor = SimpleNamespace(decode_atoms=Mock(return_value=decoded), restore_row=restore)
+    logits = torch.arange(128.0).reshape(2, 8, 8)
+    original = logits.clone()
+    rows = adapter.decode_and_unbatch(
+        None, batch, {}, {"insertion_logits": logits}, items, processor, defer_restore=deferred
+    )
+    if deferred:
+        assert not restore.called
+        logits.zero_()
+        for row in rows:
+            materialize_deferred_restore(row)
+    for idx, (call, n) in enumerate(zip(restore.call_args_list, (3, 5), strict=True)):
+        actual = call.kwargs["insertion_logits"]
+        torch.testing.assert_close(actual, original[idx, :n, :n])
+        if deferred:
+            assert actual.untyped_storage().nbytes() == actual.numel() * actual.element_size()
+
+    for extras in ({}, {"insertion_logits": torch.empty(2, 8, 4)}):
+        restore.reset_mock()
+        rows = adapter.decode_and_unbatch(None, batch, {}, extras, items, processor, defer_restore=deferred)
+        if deferred:
+            for row in rows:
+                materialize_deferred_restore(row)
+        assert restore.call_count == 2
+        assert all(len(c.args) == 4 and not c.kwargs for c in restore.call_args_list)
 
 
 def test_design_engine_execute_batch_records_shared_lead_seed_in_provenance() -> None:

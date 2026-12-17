@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -34,6 +35,8 @@ from bionemo_ir.experimental.workflows.batching.utils import (
     token_batch_cap,
 )
 from bionemo_ir.registry import GenerativeRegistry
+
+_logger = logging.getLogger(__name__)
 
 #: Payload key carrying lightweight GPU-decoded tensors for deferred CPU restore in DesignWriterStage.
 DEFERRED_RESTORE_KEY = "_deferred_restore"
@@ -124,6 +127,7 @@ def materialize_deferred_restore(payload: Mapping[str, Any]) -> dict[str, Any]:
         deferred["features"],
         deferred["structure"],
         deferred["padding"],
+        **deferred.get("restore_kwargs", {}),
     )
     return {**{k: v for k, v in payload.items() if k != DEFERRED_RESTORE_KEY}, **restored}
 
@@ -263,7 +267,7 @@ class RFProteinaBatchAdapter:
         decoded_atoms = active_postprocessor.decode_atoms(model, features, final_state, extras)
         return self.unbatch_outputs(
             batched_input,
-            {"decoded_atoms": decoded_atoms},
+            {"decoded_atoms": decoded_atoms, "insertion_logits": extras.get("insertion_logits")},
             items,
             active_postprocessor,
             defer_restore=defer_restore,
@@ -285,6 +289,27 @@ class RFProteinaBatchAdapter:
         raw_features: list[Mapping[str, torch.Tensor]] = batched_input["_raw_features"]
         num_tokens_list: list[int] = batched_input["_num_tokens"]
         restore_fn = getattr(postprocessor, "restore_row", None)
+        logits = raw_output.get("insertion_logits")
+        if logits is not None:
+            tokens = decoded_atoms["padding_mask"].shape[1]
+            expected = (len(num_tokens_list), tokens, tokens)
+            if len(num_tokens_list) == 1 and logits.shape == (tokens, tokens):
+                logits = logits.unsqueeze(0)
+            if logits.shape != expected:
+                _logger.warning("Ignoring insertion logits with shape %s, expected %s", tuple(logits.shape), expected)
+                logits = None
+
+        def restore_kwargs(index: int) -> dict[str, Any]:
+            center = items[index].row.get("coordinate_center")
+            kwargs = {"coordinate_center": center} if center is not None else {}
+            if logits is None:
+                return kwargs
+            n = num_tokens_list[index]
+            row = logits[index, :n, :n]
+            if defer_restore:
+                # A deferred row must not keep the entire padded batch alive.
+                row = row.detach().to(device="cpu", copy=True)
+            return {**kwargs, "insertion_logits": row}
 
         entries: list[tuple[dict[str, torch.Tensor], Mapping[str, torch.Tensor], AnnotatedStructure, torch.Tensor]] = []
         for idx, n_tok in enumerate(num_tokens_list):
@@ -310,26 +335,24 @@ class RFProteinaBatchAdapter:
                         "features": feats,
                         "structure": struct,
                         "padding": padding.clone(),
+                        "restore_kwargs": restore_kwargs(idx),
                         "model_family": self.model_family,
                         **({"restore_fn": restore_fn} if restore_fn is not None else {}),
                     },
                     "input_structure": struct,
                 }
-                for row_atoms, feats, struct, padding in entries
+                for idx, (row_atoms, feats, struct, padding) in enumerate(entries)
             ]
 
         if restore_fn is None:
             restore_fn = _resolve_postprocessor(self.model_family).restore_row
 
-        def _restore_one(
-            entry: tuple[dict[str, torch.Tensor], Mapping[str, torch.Tensor], AnnotatedStructure, torch.Tensor],
-        ) -> Any:
-            row_atoms, feats, struct, padding = entry
-            return isolate_item_call(lambda: restore_fn(row_atoms, feats, struct, padding))
+        def _restore_one(idx: int) -> Any:
+            return isolate_item_call(lambda: restore_fn(*entries[idx], **restore_kwargs(idx)))
 
         if len(entries) >= 4:
-            return list(shared_cpu_pool().map(_restore_one, entries))
-        return [_restore_one(entry) for entry in entries]
+            return list(shared_cpu_pool().map(_restore_one, range(len(entries))))
+        return [_restore_one(idx) for idx in range(len(entries))]
 
 
 _DESIGN_BATCH_ADAPTERS: dict[str, BatchAdapter] = {

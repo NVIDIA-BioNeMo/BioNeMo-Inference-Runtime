@@ -15,6 +15,8 @@
 """Names of the row columns that pipeline stages, engines and featurizers share."""
 
 RANDOM_SEED_COLUMN = "random_seed"
+# The legacy NumPy stream a design reader leaves positioned where the upstream code does (``numpy.random.RandomState``).
+NUMPY_STREAM_COLUMN = "numpy_stream"
 # How the run of a candidate drew: ``keyed`` or ``compat`` (a flat writer keeps it next to the seed).
 RNG_MODE_COLUMN = "rng_mode"
 SAMPLING_SEED_ARG = "sampling_seed"

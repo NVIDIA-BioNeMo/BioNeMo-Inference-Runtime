@@ -86,9 +86,11 @@ Supported input and what is rejected, each with an error that names the cause:
   residue is an unindexed motif: it leaves the designed chain and comes back at the end as in-context conditioning,
   one piece per ``condition_index-group_1_token`` group, each renumbered past the chain so that no two pieces are
   neighbours. The condition has to be the same on every atom of a residue, and an index group has to be wholly
-  indexed or wholly not; a request where no residue is indexed designs nothing and raises. Taking a piece out closes
-  the gap it leaves, unless the gap lies between two regions the input gave and neither can grow, in which case the
-  design keeps it and the bond-path features count the residues it stands for.
+  indexed or wholly not; a request where no residue is indexed designs nothing and raises. An unindexed residue may
+  state only the few atoms of a motif, such as the tip of a side chain, and need not state its reference atom ``CA``;
+  an indexed one has to. Taking a piece out closes the gap it leaves, unless the gap lies between two regions the
+  input gave and neither can grow, in which case the design keeps it and the bond-path features count the residues it
+  stands for.
 * ``condition_hotspot_1_atom`` marks the atoms of a target that the design has to touch. It is read atom by atom
   into the atom37 slot of its atom, like a coordinate condition, and an atom with no slot cannot carry one.
 * ``condition_cath-label_1_residue`` names the CATH fold of a residue, such as ``2.60.40.10``, with ``x`` at a level
@@ -116,8 +118,12 @@ Supported input and what is rejected, each with an error that names the cause:
   ``na_ss_pair`` where both its atoms are the first atom of their token, as upstream reads it, and a loop states its
   whole row and column of ``na_ss_pair_mask``: every pair it could have made and does not.
 * ``condition_distance_2_atom`` and the two terminus flags reach no feature of this model, as they reach none
-  upstream, so they are read and dropped. Another pair annotation, an unlisted ``condition_*`` column, ``atomize``,
-  an unindexed insertion or alternate locations raises :class:`NotImplementedError`.
+  upstream, so they are read and dropped. Another pair annotation, an unlisted ``condition_*`` column, an
+  ``atomize`` flag on a residue of the vocabulary or alternate locations raises :class:`NotImplementedError`.
+* ``atomize`` flags the atoms of a residue to be read one atom at a time. Upstream ORs it into the decision that
+  already atomizes every residue outside the vocabulary, so on a ligand it adds nothing, and this module builds only
+  that case. ``is_unindexed_insertion`` marks the atoms of a design that an unindexed motif was placed on, an output
+  of upstream's insertion step that no input feature reads, so it is read and dropped.
 * A ``struct_conn`` category states the bonds between residues that no component describes. A link whose two atoms
   the input states is built as a bond, which is how a ligand bonds to another ligand or to a chain; a link that
   restates a peptide bond adds nothing, which is what the motif inputs state; a link this module cannot place
@@ -180,6 +186,12 @@ _BOND_TYPE_OF_ORDER: Final = {
 #: whose name the request leaves open, so upstream weighs it by the heavy atoms an amino acid of the proteome has:
 #: the UniProt residue frequencies against the heavy-atom count of each of the twenty, terminal atoms left out.
 _PLACEHOLDER_WEIGHT: Final = 7.781578157815781
+
+#: How :func:`featurize` centres the coordinates: by the share of its residue each atom stands for (the upstream
+#: development branch), or by the plain mean of the atoms (the public release, which the RFD4 NIM runs).
+RESIDUE_WEIGHTED: Final = "residue_weighted"
+ATOM_MEAN: Final = "atom_mean"
+CENTERINGS: Final = (RESIDUE_WEIGHTED, ATOM_MEAN)
 
 #: Elements whose bonds the model reads as coordination rather than as a shared pair of electrons. Upstream retypes
 #: every bond an atom of one of them takes part in, so a metal is its own molecule.
@@ -546,7 +558,37 @@ def batch_identity(example_id: str) -> dict[str, list[str]]:
     return {"example_id": [example_id], "task": [example_id], "dataset_name": ["unknown"]}
 
 
-def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None = 64) -> dict[str, torch.Tensor]:
+def upstream_instance_permutations(
+    stream: np.random.RandomState, n_chains: int, n_molecules: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Draw the permutations of the chains and of the molecules that upstream draws for a structure.
+
+    Upstream seeds the legacy NumPy stream with the request seed. For the first structure of a run it draws from it,
+    in this order, one integer that seeds the realization of the expandable segments (only when there is a segment),
+    one that seeds the chirality feature, a random permutation of the chains and one of the molecules. Those
+    permutations are the ``chain_iid`` and ``molecule_iid`` of the structure. They are not cosmetic: the model draws
+    its per-molecule noise offsets in the order of ``molecule_iid``, so two runs that number the molecules differently
+    start the same chain from different noise.
+
+    Args:
+        stream: The stream, positioned after the realization of the segments.
+        n_chains: Chains of the structure.
+        n_molecules: Molecules of the structure.
+
+    Returns:
+        The permutation of the chains and the permutation of the molecules, each indexed by sorted identifier.
+    """
+    stream.randint(0, 2**32)  # seeds the chirality feature
+    return stream.permutation(n_chains), stream.permutation(n_molecules)
+
+
+def featurize(
+    structure: AnnotatedStructure,
+    *,
+    path_length_cutoff: int | None = 64,
+    stream: np.random.RandomState | None = None,
+    centering: str = RESIDUE_WEIGHTED,
+) -> dict[str, torch.Tensor]:
     """Build the model batch of a realized structure, with a leading batch dimension of 1.
 
     The module docstring lists what is supported and what raises. The result holds the 78 tensors the upstream collate
@@ -558,6 +600,13 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
         path_length_cutoff: Largest bond-graph distance that ``token_bond_path_length`` reports exactly; a farther
             connected pair reports ``path_length_cutoff + 1``. ``None`` reports every distance. The model bundle fixes
             it, and the released bundle trained with 64.
+        stream: The legacy NumPy stream as upstream leaves it after it realizes the segments. Given, ``chain_iid`` and
+            ``molecule_iid`` are the permutations upstream draws from it (:func:`upstream_instance_permutations`),
+            which is what the model's per-molecule noise follows. Without it they number the chains and molecules in
+            the order the file lists them, which defines the same partitions.
+        centering: How the coordinates are centred (:data:`CENTERINGS`): ``"residue_weighted"`` weighs an atom by the
+            share of its residue it stands for, as the upstream development branch does; ``"atom_mean"`` is the plain
+            mean of the atoms, as the public release the RFD4 NIM runs does.
 
     Returns:
         Tensors of shape ``[1, tokens, ...]`` by name.
@@ -566,6 +615,22 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
         ValueError: The structure is not realized, or breaks a rule the model needs, such as a chain break.
         NotImplementedError: The structure uses something outside the supported case.
     """
+    batch, _ = featurize_with_center(
+        structure, path_length_cutoff=path_length_cutoff, stream=stream, centering=centering
+    )
+    return batch
+
+
+def featurize_with_center(
+    structure: AnnotatedStructure,
+    *,
+    path_length_cutoff: int | None,
+    stream: np.random.RandomState | None,
+    centering: str,
+) -> tuple[dict[str, torch.Tensor], np.ndarray]:
+    """Return the model tensors and their origin so restoration can retain full-precision input annotations."""
+    if centering not in CENTERINGS:
+        raise ValueError(f"centering must be one of {CENTERINGS}, got {centering!r}")
     _check_conditions(structure)
     _check_bond_table(structure)
     layout = _layout(structure, _clean_chain(structure))
@@ -573,17 +638,17 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
     vocabulary = _vocabulary()
     n = chain.n_tokens
     first = chain.starts
-    slot = _atom37_slots(chain)
+    slot = _atom37_slots(chain, layout.is_in_context)
     has_slot = slot >= 0
     token_of = chain.token[has_slot]
     slot_of = slot[has_slot]
 
-    bonds = _bonds(structure, chain, layout.edges)
+    bonds = _bonds(structure, layout)
 
     conditioned_coord = _conditioned_coordinate(structure, chain)
     is_coordinate_conditioned = np.isfinite(conditioned_coord).all(axis=-1)
-    center = _center(chain, vocabulary, is_coordinate_conditioned)
-    centered = chain.coord.astype(np.float64) - center
+    center = _center(chain, vocabulary, is_coordinate_conditioned, centering)
+    centered = chain.coord - center
     resolved = (chain.occupancy > 0) & np.isfinite(chain.coord).all(axis=-1)
     atomic_number = _atomic_numbers(structure, chain)
 
@@ -619,12 +684,17 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
     arrays["condition_sequence_1_residue"] = np.where(fixed, arrays["residue_type"], vocabulary.index[MASKED])
     arrays["token_type"] = _token_types(chain, vocabulary, atomized, modified)
     arrays["tok_idx"] = np.arange(n, dtype=np.int64)
-    # One chain is one molecule in this scope. Upstream draws a random permutation of the chains and of the molecules,
-    # so only the partition these ids induce is defined; this module numbers them in the order the file lists them.
+    # Upstream draws a random permutation of the chains and of the molecules. Without a seed only the partitions these
+    # ids induce are defined, and the ids number the chains in the order the file lists them.
     token_chain = chain.chain[first].astype(np.int64)
     molecule = _molecules(chain, bonds)
     arrays["chain_iid"] = token_chain
     arrays["molecule_iid"] = molecule[token_chain]
+    if stream is not None:
+        molecule_rank = _molecule_rank(chain, molecule)
+        chain_draw, molecule_draw = upstream_instance_permutations(stream, chain.n_chains, len(set(molecule.tolist())))
+        arrays["chain_iid"] = chain_draw[chain.rank][token_chain]
+        arrays["molecule_iid"] = molecule_draw[molecule_rank[token_chain]]
     arrays["molecule_entity_id"] = _entities(chain, fixed, molecule)
     arrays["supports_local_latent"] = ~layout.is_in_context & ~atomized
     arrays["is_in_context_conditioning"] = layout.is_in_context.copy()
@@ -638,7 +708,7 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
     arrays["na_ss_state"] = state.astype(np.int16)
     arrays["na_ss_state_mask"] = state != 0
     arrays[_CATH] = _cath_labels(structure, chain)
-    arrays[_CENTROID] = _chain_centroids(structure, chain, vocabulary, center, is_coordinate_conditioned)
+    arrays[_CENTROID] = _chain_centroids(structure, chain, vocabulary, center, is_coordinate_conditioned, centering)
     arrays.update(_stereochemistry(structure, chain, bonds))
 
     # Atom37 features.
@@ -692,7 +762,7 @@ def featurize(structure: AnnotatedStructure, *, path_length_cutoff: int | None =
     arrays.update(_sequence_probabilities(structure, chain, vocabulary, arrays["residue_type"], fixed))
     constant("padding_mask", (n,), True, bool)
 
-    return _to_batch(arrays)
+    return _to_batch(arrays), center
 
 
 def _to_batch(arrays: dict[str, np.ndarray]) -> dict[str, torch.Tensor]:
@@ -724,10 +794,12 @@ def _check_conditions(structure: AnnotatedStructure) -> None:
         elif name.startswith("condition_"):
             raise NotImplementedError(f"{source}: the condition column {name!r} is not supported")
     for name in ("atomize", "is_unindexed_insertion"):
-        if name in structure.annotations and structure.annotations[name].any():
-            raise NotImplementedError(
-                f"{source}: {name} must be False on every atom: atomized and unindexed tokens are not supported"
-            )
+        column = structure.annotations.get(name)
+        flawed = column is not None and (
+            column.ndim != 1 or column.dtype.kind not in "biu" or not np.isin(column, (0, 1)).all()
+        )
+        if flawed:
+            raise ValueError(f"{source}: {name} must be one flag per atom, 0 or 1 or a boolean")
     altloc = structure.annotations.get("label_alt_id")
     if altloc is not None and not np.isin(altloc, (".", "?", "")).all():
         raise NotImplementedError(f"{source}: alternate locations are not supported")
@@ -884,8 +956,17 @@ def _clean_chain(structure: AnnotatedStructure) -> _Chain:
                 "acids or the modified ones; a glycan or an unknown residue is not supported"
             )
     # Every residue the vocabulary does not name is a ligand, an ion or a water, which the model reads one atom at a
-    # time: each of its atoms is a token of its own, of the class <A>, holding that atom in atom37 slot 1.
+    # time: each of its atoms is a token of its own, of the class <A>, holding that atom in atom37 slot 1. Upstream ORs
+    # the input's ``atomize`` flag into the same decision, so the flag adds nothing for such a residue and decides
+    # only for one the vocabulary names, which this module does not build one atom at a time.
     atomized = ~np.isin(structure.res_name, vocabulary.names)
+    asked = _atomize_flag(structure) & ~atomized
+    if asked.any():
+        raise NotImplementedError(
+            f"{source}: atomize on {sorted(set(structure.res_name[asked].tolist()))[:5]}, residues of the vocabulary, "
+            "is not supported: the bonds, path lengths and stereochemistry of an atomized standard residue differ from "
+            "the ones of a residue token, and only a ligand is built atom by atom"
+        )
 
     keep = ~np.isin(structure.element, _HYDROGEN_LIKE)
     res_ids = structure.res_id
@@ -923,7 +1004,6 @@ def _clean_chain(structure: AnnotatedStructure) -> _Chain:
         raise ValueError(f"{source}: a placeholder residue must be one atom")
     # The upstream pipeline sets a placeholder's coordinate to zero; a real atom needs one of its own.
     coord[stub] = 0.0
-    charge = structure.annotations.get("pdbx_formal_charge")
     return _Chain(
         origin=source,
         names=tuple(chain_names),
@@ -932,7 +1012,7 @@ def _clean_chain(structure: AnnotatedStructure) -> _Chain:
         atom_name=structure.atom_name[source_index],
         coord=coord,
         occupancy=structure.occupancy[source_index],
-        charge=np.zeros(len(source_index), dtype=np.int64) if charge is None else charge[source_index],
+        charge=structure.formal_charges()[source_index],
         is_stub=stub,
         is_atomized=is_atomized,
         res_id=res_id,
@@ -956,11 +1036,17 @@ def _atomic_numbers(structure: AnnotatedStructure, chain: _Chain) -> np.ndarray:
     return out
 
 
-def _atom37_slots(chain: _Chain) -> np.ndarray:
+def _atom37_slots(chain: _Chain, unindexed: np.ndarray) -> np.ndarray:
     """Return the atom37 slot of each atom, ``-1`` for a placeholder; raise for an atom the residue does not have.
 
     An atomized token holds its one atom in slot 1, the slot a residue token keeps for its reference atom, whatever
-    the atom is called.
+    the atom is called. An indexed residue has to state that atom, ``CA`` for a protein. An unindexed one need not,
+    since it stands for the few atoms of a motif, such as the side chain tip of a catalytic residue, and upstream
+    asks for the reference atom of the indexed residues only.
+
+    Args:
+        chain: The cleaned chain.
+        unindexed: ``[tokens]`` flags for tokens outside the numbered chain.
     """
     slots = _vocabulary().slots
     out = np.full(len(chain.token), -1, dtype=np.int64)
@@ -982,19 +1068,20 @@ def _atom37_slots(chain: _Chain) -> np.ndarray:
     pairs = chain.token[keyed] * ATOM37_SIZE + out[keyed]
     if len(set(pairs.tolist())) != len(pairs):
         raise ValueError(f"{chain.origin}: a residue has two atoms with the same name")
-    explicit = ~chain.is_stub[chain.starts] & ~chain.is_atomized[chain.starts]
+    explicit = ~chain.is_stub[chain.starts] & ~chain.is_atomized[chain.starts] & ~unindexed
     if (np.logical_or.reduceat(out == 1, chain.starts)[explicit] == 0).any():
         raise ValueError(f"{chain.origin}: a residue lacks its reference atom CA")
     return out
 
 
-def _bonds(structure: AnnotatedStructure, chain: _Chain, edges: np.ndarray) -> np.ndarray:
-    """Return ``[bonds, 3]`` rows of ``atom, atom, bond type``: the bonds inside each residue and the links ``edges``.
+def _bonds(structure: AnnotatedStructure, layout: _Layout) -> np.ndarray:
+    """Return ``[bonds, 3]`` rows of ``atom, atom, bond type``: the bonds inside each residue and the links with both endpoints.
 
     A standard residue takes its bonds from the dictionary table this package vendors. A ligand takes them from the
     ``chem_comp_bond`` rows its input states, which is the only statement of its chemistry the file makes and which
     the upstream parser prefers too.
     """
+    chain = layout.chain
     rows: list[tuple[int, int, int]] = []
     names = chain.atom_name.tolist()
     residues = chain.residue_starts
@@ -1017,10 +1104,13 @@ def _bonds(structure: AnnotatedStructure, chain: _Chain, edges: np.ndarray) -> n
     token_residue = np.searchsorted(residues, chain.starts, side="right") - 1
     leaving = [_BACKBONE_LINK[_polymer_of(chain, start)][0] for start in residues.tolist()]
     entering = [_BACKBONE_LINK[_polymer_of(chain, start)][1] for start in residues.tolist()]
-    for upstream, downstream in edges.tolist():
+    for upstream, downstream in layout.edges.tolist():
         before, after = int(token_residue[upstream]), int(token_residue[downstream])
         first, second = leaving[before], entering[after]
         if first not in where[before] or second not in where[after]:
+            if layout.is_in_context[upstream]:
+                # A sparse piece states the residue offset even when it omits the linking atoms.
+                continue
             raise ValueError(
                 f"{chain.origin}: the chain breaks: a residue lacks the backbone atom {first} or {second} that "
                 "links it to its neighbour"
@@ -1334,6 +1424,14 @@ def _runs(flags: np.ndarray) -> list[tuple[int, int]]:
     return list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist(), strict=True))
 
 
+def _atomize_flag(structure: AnnotatedStructure) -> np.ndarray:
+    """Return, per atom of the input, whether the input asks for its residue to be read one atom at a time."""
+    column = structure.annotations.get("atomize")
+    if column is None:
+        return np.zeros(structure.n_atoms, dtype=bool)
+    return column.astype(bool)
+
+
 def _index_condition(structure: AnnotatedStructure, chain: _Chain) -> np.ndarray:
     """Return, per kept atom, whether the input leaves its place in the chain open."""
     column = structure.annotations.get(_INDEX)
@@ -1363,15 +1461,20 @@ def _atom_weights(chain: _Chain, vocabulary: _Vocabulary) -> np.ndarray:
     return np.where(chain.is_stub, _PLACEHOLDER_WEIGHT, weight)
 
 
-def _center(chain: _Chain, vocabulary: _Vocabulary, is_coordinate_conditioned: np.ndarray) -> np.ndarray:
+def _center(
+    chain: _Chain, vocabulary: _Vocabulary, is_coordinate_conditioned: np.ndarray, centering: str = RESIDUE_WEIGHTED
+) -> np.ndarray:
     """Return the weighted mean the upstream pipeline centres the coordinates on.
 
     The mean runs over the atoms whose coordinates the input fixes, so that those coordinates and the structure share
     one frame; over every atom when the input fixes none. An atom the structure never resolved has no coordinate and
     stays out of the mean, as upstream leaves it out; its weight still counts it among its residue's atoms.
     """
+    anchor = is_coordinate_conditioned if is_coordinate_conditioned.any() else np.ones(len(chain.coord), dtype=bool)
+    if centering == ATOM_MEAN:
+        # The public release both accumulates and subtracts the mean in the coordinates' native float32.
+        return np.nanmean(chain.coord[anchor], axis=0)
     weight = _atom_weights(chain, vocabulary)
-    anchor = is_coordinate_conditioned if is_coordinate_conditioned.any() else np.ones(len(weight), dtype=bool)
     anchor = anchor & np.isfinite(chain.coord).all(axis=-1)
     return np.average(chain.coord[anchor], axis=0, weights=weight[anchor])
 
@@ -1382,6 +1485,7 @@ def _chain_centroids(
     vocabulary: _Vocabulary,
     center: np.ndarray,
     is_coordinate_conditioned: np.ndarray,
+    centering: str = RESIDUE_WEIGHTED,
 ) -> np.ndarray:
     """Return ``[tokens, 3]`` of the chain-centroid condition, in the frame the centring leaves the structure in.
 
@@ -1389,7 +1493,9 @@ def _chain_centroids(
     atom of the chain, and the batch keeps the value of a token's first atom. Upstream moves the targets into the
     frame of the structure the way it moves the coordinates: by the centre the coordinates were moved by when the
     input fixes a coordinate, and otherwise by the weighted mean of the targets themselves, which leaves the targets
-    centred on their own. It holds the condition to all or nothing, so a target on some atoms and not others raises.
+    centred on their own. The public release (``atom_mean``) always moves them by the centre of the coordinates, which
+    is the mean of every atom when the input fixes no coordinate. It holds the condition to all or nothing, so a target
+    on some atoms and not others raises.
     """
     column = structure.annotations.get(_CENTROID, structure.annotations.get(_CENTROID_ALIAS))
     if column is None:
@@ -1403,7 +1509,7 @@ def _chain_centroids(
                 f"{len(targets)} atoms; upstream holds it to every atom of every chain or none"
             )
         return np.full((chain.n_tokens, 3), np.nan, dtype=np.float32)
-    if is_coordinate_conditioned.any():
+    if is_coordinate_conditioned.any() or centering == ATOM_MEAN:
         origin = center
     else:
         origin = np.average(targets, axis=0, weights=_atom_weights(chain, vocabulary))
@@ -1552,6 +1658,21 @@ def _molecules(chain: _Chain, bonds: np.ndarray) -> np.ndarray:
         if molecule[one] != molecule[other]:
             molecule[molecule == molecule[other]] = molecule[one]
     return molecule
+
+
+def _molecule_rank(chain: _Chain, molecule: np.ndarray) -> np.ndarray:
+    """Return, per chain number, the place its molecule takes among the sorted molecule identifiers.
+
+    Upstream numbers the molecules in the order it finds their connected components, which this takes to be over the
+    sorted chain identifiers, and then sorts those numbers as text, which differs from numeric order only past ten
+    molecules. The numbering was checked against the NIM's own batches for up to five molecules.
+    """
+    first_rank: dict[int, int] = {}
+    for number in np.argsort(chain.rank).tolist():
+        first_rank.setdefault(int(molecule[number]), len(first_rank))
+    by_text = sorted(first_rank.values(), key=str)
+    place = {number: at for at, number in enumerate(by_text)}
+    return np.array([place[first_rank[int(molecule[number])]] for number in range(chain.n_chains)], dtype=np.int64)
 
 
 def _entities(chain: _Chain, fixed: np.ndarray, molecule: np.ndarray) -> np.ndarray:
@@ -1772,6 +1893,10 @@ def _pair_features(layout: _Layout, bonds: np.ndarray, cutoff: int | None) -> di
 
     # The backbone links of the chain, which the ordering states and the bond maps then leave out.
     up, down = layout.edges[:, 0], layout.edges[:, 1]
+    gaps = layout.gaps
+    missing = ~bond_mask[up, down]
+    if missing.any():
+        gaps = np.concatenate([gaps, layout.edges[missing]])
     ordering = np.zeros((n, n), dtype=np.int8)
     ordering[down, up] = 1
     ordering[up, down] = -1
@@ -1786,10 +1911,8 @@ def _pair_features(layout: _Layout, bonds: np.ndarray, cutoff: int | None) -> di
     aromatic[suppress] = False
 
     distance = _path_lengths(
-        np.concatenate([np.stack([first, second], axis=-1), layout.gaps]),
-        np.concatenate(
-            [np.ones(len(first), dtype=np.int64), np.abs(np.diff(layout.position[layout.gaps], axis=-1)).ravel()]
-        ),
+        np.concatenate([np.stack([first, second], axis=-1), gaps]),
+        np.concatenate([np.ones(len(first), dtype=np.int64), np.abs(np.diff(layout.position[gaps], axis=-1)).ravel()]),
         n,
         cutoff,
     )
@@ -1827,4 +1950,11 @@ def _path_lengths(edges: np.ndarray, weights: np.ndarray, n: int, cutoff: int | 
     return out
 
 
-__all__ = ["batch_identity", "featurize"]
+__all__ = [
+    "ATOM_MEAN",
+    "CENTERINGS",
+    "RESIDUE_WEIGHTED",
+    "batch_identity",
+    "featurize",
+    "upstream_instance_permutations",
+]

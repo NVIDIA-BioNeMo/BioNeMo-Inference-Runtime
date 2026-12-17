@@ -427,6 +427,55 @@ def test_a_residue_without_its_reference_atom_is_rejected(protein: AnnotatedStru
         featurize(_select(protein, ~_atoms_of(protein, 10, "CA")))
 
 
+def test_an_unindexed_residue_without_its_reference_atom_is_built(protein: AnnotatedStructure) -> None:
+    """Upstream asks for the reference atom of the indexed residues only, so an unindexed motif may be a few atoms."""
+    stripped = _select(protein, ~_atoms_of(protein, 10, "CA"))
+    with pytest.raises(ValueError, match="reference atom CA"):
+        featurize(stripped)
+    is_motif = np.isin(np.arange(stripped.n_atoms), np.flatnonzero(stripped.res_id == 10))
+    batch = featurize(_annotated(stripped, "condition_index_1_residue", ~is_motif))
+    assert int(batch["is_in_context_conditioning"].sum()) == 1
+    # The residue keeps the atoms it states and holds nothing in slot 1.
+    last = int(batch["padding_mask"][0].sum()) - 1
+    assert not batch["atom37_mask"][0, last, 1]
+    assert int(batch["atom37_mask"][0, last].sum()) == int(is_motif.sum())
+
+
+def test_sparse_neighbors_keep_their_offset_without_a_backbone_link(protein: AnnotatedStructure) -> None:
+    """Two adjacent unindexed tokens may each specify just one side-chain atom."""
+    piece = np.isin(protein.res_id, [1, 2])
+    sparse = _select(protein, ~piece | (protein.atom_name == "CB"))
+    batch = featurize(_annotated(sparse, "condition_index_1_residue", ~np.isin(sparse.res_id, [1, 2])))
+
+    assert int(batch["is_in_context_conditioning"].sum()) == 2
+    assert batch["token_bond_path_length"][0, -2, -1] == 1
+    assert batch["canonical_polymer_ordering"][0, -2, -1] == 0
+    assert not batch["incident_bond_type_counts"][0, -2:].any()
+
+
+def test_numeric_charges_override_the_cif_column(protein: AnnotatedStructure) -> None:
+    """Features and restoration read explicit numeric charges first."""
+    structure = _annotated(protein, "pdbx_formal_charge", np.full(protein.n_atoms, "?"))
+    assert not featurize(structure)["charge"].any()
+    structure = _annotated(structure, "charge", np.ones(protein.n_atoms, dtype=np.int64))
+    batch = featurize(structure)
+    assert (batch["charge"][batch["atom37_mask"]] == 1).all()
+
+
+def test_an_unindexed_insertion_flag_is_read_and_dropped_and_an_atomize_flag_must_be_a_flag(
+    protein: AnnotatedStructure,
+) -> None:
+    flags = np.zeros(protein.n_atoms, dtype=bool)
+    flags[3] = True
+    plain = featurize(protein)
+    flagged = featurize(_annotated(protein, "is_unindexed_insertion", flags))
+    assert all(_compare(flagged[key], plain[key])[0] for key in plain)
+    assert featurize(_annotated(protein, "atomize", np.zeros(protein.n_atoms, dtype=np.int64)))["padding_mask"].all()
+    for column in (np.full(protein.n_atoms, 2), np.zeros(protein.n_atoms, dtype=np.float64)):
+        with pytest.raises(ValueError, match="atomize must be one flag per atom"):
+            featurize(_annotated(protein, "atomize", column))
+
+
 def test_atoms_the_residue_does_not_have_are_rejected(protein: AnnotatedStructure) -> None:
     with pytest.raises(ValueError, match="atom37: ALA:XYZ"):
         featurize(_set_atom(protein, "atom_name", 1, "CB", "XYZ"))
@@ -687,9 +736,8 @@ def test_sequence_probability_conditions_round_trip_and_validate(protein: Annota
 def test_other_annotations_the_featurizer_does_not_cover_are_rejected(protein: AnnotatedStructure) -> None:
     flags = np.zeros(protein.n_atoms, dtype=bool)
     flags[3] = True
-    for name in ("atomize", "is_unindexed_insertion"):
-        with pytest.raises(NotImplementedError, match=f"{name} must be False"):
-            featurize(_annotated(protein, name, flags))
+    with pytest.raises(NotImplementedError, match=r"atomize on \['ALA'\], residues of the vocabulary"):
+        featurize(_annotated(protein, "atomize", flags))
     with pytest.raises(NotImplementedError, match="condition column 'condition_unheard_1_atom'"):
         featurize(_annotated(protein, "condition_unheard_1_atom", np.zeros(protein.n_atoms, dtype=np.int64)))
     altloc = np.full(protein.n_atoms, ".")
@@ -933,11 +981,13 @@ def test_index_groups_travel_as_the_file_states_them(protein: AnnotatedStructure
 
 
 def test_a_file_without_charge_or_occupancy_columns_defaults_them() -> None:
-    """A structure that states no charge has none, and one that states no occupancy is resolved."""
+    """A structure that states no charge takes its components' charges, and one that states no occupancy is resolved."""
     structure = _realized("partial_all20_input")
     annotations = {name: value for name, value in structure.annotations.items() if name != "pdbx_formal_charge"}
     batch = featurize(_with(structure, annotations=annotations))
-    assert not bool(batch["charge"].any())
+    # The upstream pipeline reads the charges of a standard residue off its component when the file states none: the
+    # NZ of a lysine and the NH2 of an arginine carry +1.
+    assert int(batch["charge"].sum()) > 0 and int(batch["charge"].min()) >= 0
     assert bool(batch["is_resolved_mask"].sum() == 39)
 
 

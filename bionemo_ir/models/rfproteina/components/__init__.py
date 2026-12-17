@@ -24,6 +24,7 @@ from bionemo_ir.models.rfproteina.components.sampler import (
     RECYCLE_PRESETS,
     ModalitySampler,
     NoiseRateSpec,
+    PartialStartSpec,
     SamplerSpec,
     Schedule,
     ScheduleSpec,
@@ -42,6 +43,7 @@ _LAZY = {
     "condition_features_on_sequence": "restore",
     "decode_to_atoms": "restore",
     "featurize": "features",
+    "restore_design": "restore",
     "restore_structure": "restore",
 }
 
@@ -52,6 +54,7 @@ __all__ = [
     "ModalitySampler",
     "NoiseRateSpec",
     "RFProteinaPostProcessor",
+    "PartialStartSpec",
     "SamplerSpec",
     "Schedule",
     "ScheduleSpec",
@@ -62,6 +65,7 @@ __all__ = [
     "decode_to_atoms",
     "featurize",
     "recycle_depths",
+    "restore_design",
     "restore_structure",
     "simulation_config_from_sampler",
     "start_times",

@@ -191,6 +191,68 @@ unconditional, partial, best-of-N, and beam-search design with annotated
 mmCIF I/O and design metrics, refer to `examples/programs/design_samples.py` and
 [Workflows](../ref/workflows.md#design).
 
+## Serving released checkpoints through the design workflow
+
+A service that answers RFD4 requests runs one `build_workflow` call per
+request on a model it has loaded once.
+
+- **Loading.** `RFProteina.from_checkpoints(flow, autoencoder,
+  use_checkpoint_config=True)` reads the Lightning checkpoints without
+  trusting them: tensors are rebuilt, every other global the file names stays
+  inert. It then takes what the flow checkpoint recorded about its training
+  where the caller passed nothing: the adapter's `lora_alpha` (`cfg_exp.lora`),
+  the reference-noise laws (`cfg_exp.product_flowmatcher`) and the network
+  settings (`cfg_exp.nn`). The design factory turns this on for
+  `checkpoint_path` models; `use_checkpoint_config=False` opts out.
+  `read_rfproteina_checkpoint` returns the tensors and the recorded config.
+- **Sampler.** `SamplerSpec` holds upstream's inference defaults
+  (`inference_base.yaml`). A request changes the step count and the recycle
+  bands by assigning `model.sampler`, then passes the loaded model as
+  `engine_kwargs={"model": model}`.
+- **Partial runs.** `PartialSpec(t=...)` starts at a point of the full plan.
+  `SamplerSpec(partial=PartialStartSpec(t_backbone=..., t_latent=...))`, or one
+  time with `couple=True`, lays the schedule over `[t, 1]` of each modality
+  instead; start the program at `t=0.0`.
+- **Metrics.** Use the [design provider](../ref/workflows.md#metrics-providers)
+  for scoring and reporting. The service translates request tags into
+  `families` and supplies its output names in `structure_metric_names`.
+  To retain the former defaults, select `structure`, `reference`, `sequence`,
+  `secondary_structure` and `local`. The service controls which local fields
+  to publish, including insertion counts.
+- **Seeds.** `DesignEngineSpec(rng_mode="compat")` draws from one sequential
+  stream per seed, as a service that seeds the process once per request does.
+  In `compat` mode, branches and lookahead rollouts share one generator.
+  Each draw advances it, so branches receive different noise in call order.
+  `rng_mode="rfd4"` gives each initial state, branch and rollout its own
+  stream by beam rank, branch and step. Beam search uses the active interval
+  boundaries, including the saved step when resuming.
+- **Sampler values.** `StepSpec` carries `sc_scale_noise`, `t_lim_ode`,
+  `tsr_sigma` and the TSR noise law (`tsr_scaled_score_drift`,
+  `tsr_matched_noise`), so a service that pins other step values than the
+  released defaults states them in `runtime_args`.
+- **Replicates.** `SinglePassSpec(rows=n)` and `PartialSpec(rows=n)` run the
+  replicates as the rows of one batched state that share one noise draw.
+- **Streams of the feature builder.** On an input with coordinate groups the
+  builder permutes the group labels at every trunk pass.
+  `engine_kwargs={"permutation_stream": "separate"}` draws them from a stream of
+  their own, as a service does that draws them from the process-wide generator.
+- **Inputs.** `DesignReaderStageConfig(segment_seed="upstream")` draws the
+  lengths of expandable segments as the upstream code does. A file that states
+  conditions through `mask_<condition>` columns reads as if it stated them
+  under their `condition_` names.
+- **Inserted residues.** BioIR fills sequence conditions and probabilities
+  across each inserted residue. Upstream exports can leave these values
+  unset on unmatched atoms, including the first atom that residue metrics
+  read. Atom-level conditions still apply only to matched atoms.
+- **Files.** In `DesignWriterStageConfig`, set `include_entities=False` to
+  omit the mmCIF entity categories. Set `legacy_annotations=True` to use
+  per-atom source labels and the input's legacy mask defaults. The RFD4
+  service uses both options together.
+- **Network settings.** `noise_align_chirality` comes from the checkpoint's
+  recorded config, which says `True` for the released flow checkpoint. A
+  service whose older code ran it as `False` states
+  `engine_kwargs={"noise_align_chirality": False}`.
+
 ## Graphs and reproducibility
 
 `configure_graphs()`, `graph_status()` and `reset_graphs()` control and inspect

@@ -22,13 +22,13 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.data.columns import CANDIDATES_COLUMN, CONSIDERED_COLUMN, STAGE_TIMING_COLUMN
 from bionemo_ir.data.schemas.amino_acid_components import STANDARD_AMINO_ACIDS, dictionary_component
 from bionemo_ir.data.schemas.design import AnnotatedStructure
-from bionemo_ir.data.writers.design_cif import design_cif_text, write_cif_text_atomic
+from bionemo_ir.data.writers.design_cif import design_cif_text, legacy_design_annotations, write_cif_text_atomic
 from bionemo_ir.experimental.workflows.stage import StageConfigBase, StatefulStage, StatefulStageUDF
 from bionemo_ir.experimental.workflows.tasks.design.metrics import to_atom_array
 
@@ -57,6 +57,20 @@ class DesignWriterStageConfig(StageConfigBase):
     author: str = Field(default="unknown_user", description="Value written to _entry.author.")
     date: str | None = Field(default=None, description="Optional _entry.date stamp.")
     time: str | None = Field(default=None, description="Optional _entry.time stamp.")
+    include_entities: bool = Field(default=True, description="Write the mmCIF entity categories.")
+    legacy_annotations: bool = Field(default=False, description="Use legacy per-atom annotations and mask defaults.")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_layout(cls, data: object) -> object:
+        """Read configurations from callers that still pass the combined writer preset."""
+        if not isinstance(data, Mapping) or data.get("layout") not in ("bioir", "rfd4_nim"):
+            return data
+        options = dict(data)
+        if options.pop("layout") == "rfd4_nim":
+            options.setdefault("include_entities", False)
+            options.setdefault("legacy_annotations", True)
+        return options
 
 
 def _supports_annotated_cif_writer(structure: AnnotatedStructure) -> bool:
@@ -106,6 +120,8 @@ class DesignWriterUDF(StatefulStageUDF):
         author: str = "unknown_user",
         date: str | None = None,
         time: str | None = None,
+        include_entities: bool = True,
+        legacy_annotations: bool = False,
         **kwargs: Any,
     ) -> None:
         kwargs.setdefault("compute_by_rows", True)
@@ -118,6 +134,8 @@ class DesignWriterUDF(StatefulStageUDF):
         self.author = author
         self.date = date
         self.time = time
+        self.include_entities = include_entities
+        self.legacy_annotations = legacy_annotations
 
     def _render_candidate(self, payload: Mapping[str, Any], record_id: str, file_stem: str) -> tuple[str, str | None]:
         structure = payload.get("structure")
@@ -133,12 +151,18 @@ class DesignWriterUDF(StatefulStageUDF):
             else (self.output_dir / _output_name(record_id) / f"{_output_name(file_stem)}_generated{suffix}")
         )
         if isinstance(structure, AnnotatedStructure) and _supports_annotated_cif_writer(structure):
+            if self.legacy_annotations:
+                reference = payload.get("input_structure")
+                structure = legacy_design_annotations(
+                    structure, reference if isinstance(reference, AnnotatedStructure) else None
+                )
             cif_text = design_cif_text(
                 structure,
                 entry_id=entry_id,
                 author=self.author,
                 date=self.date,
                 time=self.time,
+                include_entities=self.include_entities,
             )
         else:
             array = structure if isinstance(structure, AtomArray) else to_atom_array(structure)
@@ -245,6 +269,8 @@ class DesignWriterStage(StatefulStage):
         author: str = "unknown_user",
         date: str | None = None,
         time: str | None = None,
+        include_entities: bool = True,
+        legacy_annotations: bool = False,
         map_batches_kwargs: Mapping[str, Any] | None = None,
         drop_keys: list[str] | None = None,
     ) -> DesignWriterStage:
@@ -255,6 +281,8 @@ class DesignWriterStage(StatefulStage):
                 "author": author,
                 "date": date,
                 "time": time,
+                "include_entities": include_entities,
+                "legacy_annotations": legacy_annotations,
             },
             map_batches_kwargs=dict(map_batches_kwargs or {}),
             drop_keys=drop_keys,

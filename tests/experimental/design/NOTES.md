@@ -73,10 +73,16 @@ are random upstream and carry their reason.
 
 - Stochastic, with a reason: `chain_iid` and `molecule_iid`. Upstream draws a
   random permutation of the chains and molecules on the global NumPy stream, so
-  only the partition the ids induce is defined, and that is what the
-  conditioned comparison checks. This module numbers both in the order the file
-  lists the chains. One chain has one permutation, the identity, so both are
-  zero for every unconditioned input here.
+  the fixtures fix only the partition the ids induce, and the conditioned
+  comparison checks that. Without a stream, this module numbers both in the
+  order the file lists the chains. With the stream a reader leaves
+  (`featurize(..., stream=...)`), it replays the draw: one integer for the
+  chirality feature, then `permutation(n_chains)` and `permutation(n_molecules)`
+  (`upstream_instance_permutations`). The partition alone is not enough to
+  match a run: the model draws its per-molecule noise offsets in the order of
+  `molecule_iid`, so a different numbering starts a chain from different noise.
+  One chain has one permutation, the identity, so both are zero for every
+  unconditioned input here.
 - Request: `example_id`, `task` and `dataset_name`. They name the request, are
   not features, and are not tensors. `batch_identity(example_id)` builds them.
 - Mask: `padding_mask`, all true for a batch of one.

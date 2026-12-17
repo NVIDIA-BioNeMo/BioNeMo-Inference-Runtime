@@ -292,6 +292,10 @@ packages, the error names the command to run:
 ModuleNotFoundError: The 'rdkit' package is not installed. It is part of the BioIR data pipeline. Install it with: pip install "bionemo-ir[all]"
 ```
 
+The `design` metrics provider requires Biotite. Without AtomWorks, it omits
+the optional AtomWorks interaction and RASA measurements. Install
+`bionemo-ir[all]` to include both dependencies.
+
 If pip fails to build a dependency, or the first prediction fails to compile
 Triton's launcher, match the error to the [build tools][build-tools] it needs:
 

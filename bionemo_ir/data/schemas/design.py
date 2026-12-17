@@ -28,6 +28,9 @@ from dataclasses import dataclass, field
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+#: Prefix for insertion mapping counts in a design's local metrics.
+INSERTION_METRIC_FAMILY = "unindexed_insertion_mapping"
+
 
 class DesignRequest(BaseModel):
     """One design problem: an annotated structure, or the shorthand for a single unconditioned chain.
@@ -39,6 +42,8 @@ class DesignRequest(BaseModel):
         structure_path: Annotated mmCIF file (``.cif``, ``.cif.gz`` or ``.cif.zst``).
         structure_text: The same content as inline text.
         length: Shorthand for one protein chain of this many residues with no conditions.
+        conditions: Conditions stated by selection expressions over the structure
+            (see :func:`bionemo_ir.data.parsers.condition_spec.apply_condition_spec`); the reader applies them.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -48,6 +53,10 @@ class DesignRequest(BaseModel):
     structure_text: str | None = Field(default=None, description="The same content as inline mmCIF text.")
     length: int | None = Field(
         default=None, ge=1, description="Shorthand for one protein chain of this many residues with no conditions."
+    )
+
+    conditions: dict[str, dict] | None = Field(
+        default=None, description="Conditions stated by selection expressions: name -> {'true': [{'select': ...}]}."
     )
 
     @model_validator(mode="after")
@@ -123,6 +132,46 @@ class AnnotatedStructure:
         """Return the number of atoms."""
         return int(self.coord.shape[0])
 
+    def formal_charges(self) -> np.ndarray:
+        """Return integer charges from the numeric annotation, the mmCIF column, or component defaults."""
+        numbers = self.annotations.get("charge")
+        if numbers is None:
+            numbers = self.annotations.get("pdbx_formal_charge")
+        if numbers is None:
+            from bionemo_ir.data.schemas.amino_acid_components import default_formal_charges
+
+            return default_formal_charges(self.res_name, self.atom_name)
+        if numbers.dtype.kind in "USO":
+            text = numbers.astype(str)
+            numbers = np.where(np.isin(text, ("?", ".", "")), "0", text)
+        elif numbers.dtype.kind == "f":
+            numbers = np.where(np.isfinite(numbers), numbers, 0)
+        return numbers.astype(np.int64, copy=False)
+
+
+def numeric_annotation(values: np.ndarray | None, *, missing: float) -> np.ndarray | None:
+    """Read a numeric annotation from an annotated structure or a Biotite array.
+
+    Args:
+        values: Numeric values or text from an extra CIF column.
+        missing: Replacement for non-finite numbers, empty strings and the CIF markers ``.`` and ``?``.
+
+    Returns:
+        Numeric values with missing entries replaced, or ``None`` for an absent or malformed column.
+    """
+    if values is None or values.dtype.kind in "iub":
+        return values
+    if values.dtype.kind in "USO":
+        try:
+            text = np.char.strip(values.astype(str))
+            values = np.where(np.isin(text, ("", ".", "?")), "nan", text).astype(np.float64)
+        except ValueError:
+            return None
+    if values.dtype.kind != "f":
+        return None
+    finite = np.isfinite(values)
+    return values if finite.all() else np.where(finite, values, missing)
+
 
 def residue_starts(chain_id: np.ndarray, res_id: np.ndarray, ins_code: np.ndarray, res_name: np.ndarray) -> np.ndarray:
     """Return the index of the first atom of every residue, for atoms in file order.
@@ -162,4 +211,11 @@ def is_annotated_or_atom_array(value: object) -> bool:
     return atom_array is not None and isinstance(value, atom_array)
 
 
-__all__ = ["AnnotatedStructure", "DesignRequest", "is_annotated_or_atom_array", "residue_starts"]
+__all__ = [
+    "INSERTION_METRIC_FAMILY",
+    "AnnotatedStructure",
+    "DesignRequest",
+    "is_annotated_or_atom_array",
+    "numeric_annotation",
+    "residue_starts",
+]

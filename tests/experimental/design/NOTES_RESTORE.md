@@ -310,6 +310,72 @@ and restores the rest. A residue indexed only in part is a `ValueError`, as it
 is upstream. An input that is in-context throughout is a `ValueError` too: it
 states no design.
 
+### Placing the region back on the design
+
+Restore now takes the logits too, and with them it does what an inference run
+does. `_insertion_mapping` reads them as upstream's
+`build_predicted_insertion_mapping` does: per chain, the assignment of
+unindexed tokens to distinct generated tokens that maximizes the sum of the
+logits. `_place_motifs` is `annotate_unindexed_insertion`: over the mapped
+token it sets `is_unindexed_insertion` and the source index group, and onto the
+atoms the motif's atoms land on it copies every one-body condition the motif
+states, the motif's coordinate group, its source component as the source
+region, and its fixed coordinates as the staged ones. Which atom lands where is
+upstream's rule: by name, then by element, closest first.
+
+Two paths, both pinned in `test_restore_insertion.py` against the upstream
+export of the same sample and the same logits:
+
+- the mapping is **applied** (`mcsa37_no_ligand_m0110`, `mcsa37_m0110`,
+  `mcsa1j79_unindexed_tip`), and
+- the mapping **cannot be applied** and the whole region is left unannotated
+  (`motif_unindexed_1bcf`), which upstream does on any `ValueError` and says in
+  its log: `Could not apply the insertion mapping`.
+
+A mapped token that already states a copied condition with another value is a
+`ConditionConflictError` on both sides, and deliberately not a `ValueError`:
+the request contradicts itself, so the sample fails rather than quietly losing
+its motif.
+
+An unindexed token the mapping does not cover is left unmapped rather than
+placed. Upstream refuses to unindex a non-polymer at all
+(`expand_unindexed_motifs`: `assert motif.is_polymer.all()`), so one atom of a
+ligand never reaches its export and there is no behaviour to copy. BioIR's
+featurizer accepts such an input, so restore keeps restoring it as it did
+before the mapping existed, logs what it skipped once per request, and the
+metric counts the token unmapped. It is **not** counted as a sequence
+mismatch: that count says the model put the wrong residue where a motif was
+asked for, which cannot be said of a token no target was ever sought for.
+`test_an_unindexed_ligand_atom_restores_and_is_never_placed` and
+`test_an_unmappable_ligand_atom_is_not_counted_as_a_sequence_mismatch` pin
+both halves, with logits and without.
+
+The comparison checks three differences from upstream.
+
+- **Sequence columns on inserted residues.** Upstream can leave sequence
+  conditions and probabilities unset on unmatched atoms. BioIR fills each
+  stated value across its inserted residue so reading the first atom gives
+  the same answer as reading any other. The test preserves every stated
+  reference value and checks that only missing values in that residue change.
+- **The source component of a designed residue.** Upstream's mapping path
+  concatenates the design with the unindexed region, and the join leaves
+  `annotation_src-component_*` at its default on every residue the design
+  wrote, although its own no-mapping path keeps the realized segment's label
+  there. Restore keeps the label, which the writer and the service's provenance
+  columns read. Where upstream still states a label the two agree, and the test
+  asserts exactly that.
+- **The fixed coordinates of `mcsa1j79_unindexed_tip`.** For the input of the
+  NIM's enzyme sample, upstream's conditioned coordinates sit one constant
+  translation from restore's — `0.23611, 0.02637, 1.29270`, the same vector on
+  every atom whose coordinate the request fixes, to the last digit. **It is not
+  the mapping's doing.** Restoring the same sample with no logits at all leaves
+  the same vector on the same atoms, so it is older than this change and the
+  featurize comparison, which passes on the batch's own
+  `condition_coordinate_1_atom` for this input, does not see it either. The
+  case is compared here all the same, with that translation named and
+  asserted: every other atom must match exactly, the moved ones must move
+  together, and every other case's translation must be zero.
+
 The 28 sequence-probability columns moved with it. Whether the pipeline derived
 them at all is a property of the whole input, so an input that fixes a residue
 only inside an in-context region still carries them, NaN on every generated

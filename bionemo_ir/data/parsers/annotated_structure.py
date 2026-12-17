@@ -31,7 +31,10 @@ How a file maps onto :class:`AnnotatedStructure`:
 * Every other ``_atom_site`` column lands in ``annotations`` under its own name, including the ``auth_*`` columns that
   did not supply a typed field, ``id``, ``label_alt_id``, ``label_entity_id`` and ``pdbx_formal_charge``.
 * A category made of ``idx0`` and ``val0`` to ``val<k>`` columns is a multi-component per-atom annotation. It lands in
-  ``annotations`` under the category name as an ``[n_atoms, k + 1]`` array, scattered by ``idx0``.
+  ``annotations`` under the category name, scattered by ``idx0``: an ``[n_atoms]`` array for one ``val`` column and
+  ``[n_atoms, k + 1]`` for more. An atom the category does not list holds ``nan`` in a float column and the default of
+  the annotation in an integer or boolean one, as upstream fills it; a sparse column of an annotation with no known
+  default raises.
 * Every other category lands in ``categories`` without its leading underscore, as ``{column: [text, ...]}``. The text of
   a value has its quotes and ``;`` delimiters removed. ``.`` and ``?`` stay as written.
 
@@ -66,8 +69,43 @@ _SRC_COMPONENT = "annotation_src-component_1_residue"
 _SRC_COMPONENT_ALIAS = "annotation_src-component_1_atom"
 _UNKNOWN_ELEMENT = "X"
 
+# Coordinates need NaN for missing rows even when every listed value is written as an integer.
+_COORDINATE_COLUMNS = {
+    "condition_coordinate_1_atom",
+    "condition_InternalCoordinate_1_atom",
+    "condition_ChainCentroid_1_chain",
+    "condition_ChainCentroid_1_atom",
+}
+
 #: Categories a realized segment makes stale, because they list the residues the segment stood for.
 _RESIDUE_LISTING_CATEGORIES = ("entity_poly", "entity_poly_seq")
+
+#: What an atom holds that a sparse category does not list, for the integer and boolean annotations a design input
+#: states sparsely. Each is the default of the annotation upstream, which scatters the listed rows into it.
+_UNLISTED_VALUE: dict[str, bool | int] = {
+    "atomize": False,
+    "is_unindexed_insertion": False,
+    "annotation_src-index-group_1_atom": -1,
+    "condition_n-terminus_1_residue": True,
+    "condition_c-terminus_1_residue": True,
+    "condition_index_1_residue": True,
+    "condition_hotspot_1_atom": False,
+    "condition_pistack_1_atom": False,
+    "condition_hydrophobic_1_atom": False,
+    "condition_CoordinateGroup_1_atom": -1,
+    **{
+        f"condition_{name}": 0
+        for name in (
+            "rasa-binned_1_atom",
+            "hbond_1_atom",
+            "pication_1_atom",
+            "saltbridge_1_atom",
+            "metal-coord_1_atom",
+            "secondary-structure_1_residue",
+            "na-ss-state_1_residue",
+        )
+    },
+}
 
 _INT = re.compile(r"[+-]?[0-9]+")
 _FLOAT = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?(?:nan|inf|infinity)", re.IGNORECASE)
@@ -210,7 +248,17 @@ def unconditional_structure(length: int) -> AnnotatedStructure:
     return _structure_from_block(cif.read_string(text).sole_block(), f"<unconditional length={length}>")
 
 
-def realize_segments(structure: AnnotatedStructure, rng: np.random.Generator | None = None) -> AnnotatedStructure:
+def has_segments(structure: AnnotatedStructure) -> bool:
+    """Return whether :func:`realize_segments` has a segment to expand, which is when upstream draws a length."""
+    if _SEG_MIN not in structure.annotations and _SEG_MAX not in structure.annotations:
+        return False
+    low, _ = _segment_bounds(structure)
+    return bool(((low != -1) & (structure.res_name != MASKED)).any())
+
+
+def realize_segments(
+    structure: AnnotatedStructure, rng: np.random.Generator | None = None, *, draw_fixed: bool = False
+) -> AnnotatedStructure:
     """Expand every expandable segment of a structure into placeholder residues, and label every residue's source.
 
     The upstream design code does the same two things in this order. First each residue gets a source label in
@@ -239,11 +287,12 @@ def realize_segments(structure: AnnotatedStructure, rng: np.random.Generator | N
     ``realize_segments(s, numpy.random.default_rng(numpy.random.RandomState(seed).randint(0, 2**32)))`` gives the length
     the upstream code gives for the first structure of a run seeded ``seed``, and no other draw order is reproduced.
     Upstream draws for a fixed-length segment too, so a structure that mixes fixed and range segments draws in another
-    order than upstream does.
+    order than upstream does, unless ``draw_fixed`` makes every segment draw, which reproduces the order.
 
     Args:
         structure: A structure read by :func:`read_annotated_structure` or built by :func:`unconditional_structure`.
         rng: Generator that draws the length of a segment whose ``min`` differs from its ``max``.
+        draw_fixed: Also draw for a segment whose ``min`` equals its ``max``, discarding the value, as upstream does.
 
     Returns:
         A new structure. One with no segment comes back with its source labels set and nothing else changed.
@@ -261,7 +310,7 @@ def realize_segments(structure: AnnotatedStructure, rng: np.random.Generator | N
     if not sentinel.any():
         return _with_labels(structure, labels)
     _check_segments_stand_alone(structure, sentinel)
-    lengths = _segment_lengths(structure, low, high, sentinel, rng)
+    lengths = _segment_lengths(structure, low, high, sentinel, rng, draw_fixed)
     return _expand_segments(_with_labels(structure, labels), sentinel, lengths)
 
 
@@ -297,6 +346,42 @@ def _decompress_zstd(data: bytes) -> bytes:
 
     with pa.input_stream(pa.py_buffer(data), compression="zstd") as stream:
         return stream.read()
+
+
+#: Flag conditions that the older dialect states by their mask alone, as upstream's condition aliases do.
+_MASK_IS_CONDITION = ("hotspot", "pistack", "hydrophobic")
+
+
+def _legacy_conditions(annotations: dict[str, np.ndarray], coord: np.ndarray, res_name: np.ndarray) -> None:
+    """State the conditions an older file gives through ``mask_<condition>`` columns as ``condition_<condition>`` ones.
+
+    The older dialect marks an atom whose condition applies with a ``True`` mask and states the condition itself in
+    the atom's own fields: the residue name is the sequence condition, and the coordinate is the coordinate condition. A
+    flag condition (hotspot, pi-stack, hydrophobic) has no value beyond the mask, so the mask is the condition.
+    An explicit condition takes precedence over its mask. Preserve an index mask even when every residue is indexed,
+    since upstream also exports that column on the restored structure.
+    """
+
+    def mask(name: str) -> np.ndarray | None:
+        value = annotations.get(name)
+        if value is None or value.ndim != 1:
+            return None
+        return np.asarray([str(item).lower() in ("true", "1") for item in value.tolist()], dtype=bool)
+
+    fixed = mask("mask_coordinate_1_atom")
+    if fixed is not None and fixed.any() and "condition_coordinate_1_atom" not in annotations:
+        values = np.where(fixed[:, None], coord, np.nan)
+        annotations["condition_coordinate_1_atom"] = values.astype(np.float64)
+    named = mask("mask_sequence_1_residue")
+    if named is not None and named.any() and "condition_sequence_1_residue" not in annotations:
+        annotations["condition_sequence_1_residue"] = np.where(named, res_name, MASKED).astype(str)
+    indexed = mask("mask_index_1_residue")
+    if indexed is not None and "condition_index_1_residue" not in annotations:
+        annotations["condition_index_1_residue"] = indexed
+    for kind in _MASK_IS_CONDITION:
+        flagged = mask(f"mask_{kind}_1_atom")
+        if flagged is not None and flagged.any() and f"condition_{kind}_1_atom" not in annotations:
+            annotations[f"condition_{kind}_1_atom"] = flagged
 
 
 def _structure_from_block(block: cif.Block, origin: str) -> AnnotatedStructure:
@@ -340,6 +425,12 @@ def _structure_from_block(block: cif.Block, origin: str) -> AnnotatedStructure:
         else:
             categories[category] = {column: [_text(token) for token in tokens] for column, tokens in values.items()}
 
+    # Legacy masks take their targets from the stored coordinates, including their float32 rounding.
+    coord = coord.astype(np.float32)
+    _legacy_conditions(annotations, coord, res_name)
+    if "B_iso_or_equiv" not in columns:
+        # Not a column of the file, so a host that writes files as the file it read does can leave it out too.
+        annotations["b_factor_absent"] = np.ones(count, dtype=bool)
     return AnnotatedStructure(
         chain_id=chain_id,
         res_id=res_id,
@@ -347,7 +438,7 @@ def _structure_from_block(block: cif.Block, origin: str) -> AnnotatedStructure:
         res_name=res_name,
         atom_name=atom_name,
         element=element,
-        coord=coord.astype(np.float32),
+        coord=coord,
         hetero=hetero if hetero is not None else np.zeros(count, dtype=bool),
         occupancy=occupancy,
         b_factor=b_factor,
@@ -413,7 +504,7 @@ def _float_field(columns: Mapping[str, list[str]], name: str, default: float, co
     return _float_array(columns[name], name, origin)
 
 
-def _float_array(tokens: list[str], name: str, origin: str) -> np.ndarray:
+def _float_array(tokens: list[str], name: str, origin: str, *, category: str = "atom_site") -> np.ndarray:
     """Parse a column that must be numbers; ``.`` and ``?`` read as NaN."""
     parsed: dict[str, float] = {}
     for token in set(tokens):
@@ -422,7 +513,7 @@ def _float_array(tokens: list[str], name: str, origin: str) -> np.ndarray:
         elif _FLOAT.fullmatch(token):
             parsed[token] = float(token)
         else:
-            raise ValueError(f"{origin}: _atom_site.{name} holds {token!r}, which is not a number")
+            raise ValueError(f"{origin}: _{category}.{name} holds {token!r}, which is not a number")
     return np.array([parsed[token] for token in tokens], dtype=np.float64)
 
 
@@ -483,8 +574,38 @@ def _is_multi_component(values: Mapping[str, list[str]]) -> bool:
     return all(name == "idx0" or re.fullmatch(r"val[0-9]+", name) for name in values)
 
 
+def _is_boolean_category(category: str) -> bool:
+    """Whether upstream types a category as boolean: a legacy mask, or an annotation whose default is a bool."""
+    return category.startswith("mask_") or isinstance(_UNLISTED_VALUE.get(category), bool)
+
+
+def _boolean_column(tokens: list[str]) -> np.ndarray:
+    """Read a column of a boolean category as upstream does: a value is true only when it is written ``True``.
+
+    Upstream types the column from the annotation and compares the text of each value with ``True``, so the ``1`` of
+    a file that marks atoms with integers reads as false, and the annotation holds nothing. The inputs that state a
+    mask or ``atomize`` that way are served on that reading, so this reader matches it rather than choose another.
+    """
+    return np.array([token == "True" for token in tokens], dtype=bool)
+
+
+def _unlisted_value(category: str) -> bool | int | None:
+    """Return what an atom holds that a sparse integer or boolean category does not list, or ``None`` if unknown.
+
+    Upstream scatters the listed rows into the annotation's own default, and the default is a fact about the
+    annotation, not about the file, so it is stated here for each one that a design input gives sparsely. A float
+    column has no such table: its gap is ``nan``.
+    """
+    if category.startswith("mask_"):
+        return False  # a legacy mask marks the atoms its condition applies to
+    return _UNLISTED_VALUE.get(category)
+
+
 def _multi_component(category: str, values: Mapping[str, list[str]], count: int, origin: str) -> np.ndarray:
-    """Scatter the ``val`` columns of a category into an ``[n_atoms, k]`` array by its ``idx0`` column."""
+    """Scatter the ``val`` columns of a category into an array by its ``idx0`` column.
+
+    The array is ``[n_atoms]`` for one ``val`` column and ``[n_atoms, k]`` for ``k`` of them, as upstream reads it.
+    """
     names = [name for name in values if name != "idx0"]
     if names != [f"val{k}" for k in range(len(names))]:
         raise ValueError(f"{origin}: _{category} must hold idx0 and val0 to val<k> in order, got {list(values)}")
@@ -495,19 +616,36 @@ def _multi_component(category: str, values: Mapping[str, list[str]], count: int,
         or (len(index) and (index.min() < 0 or index.max() >= count))
     ):
         raise ValueError(f"{origin}: _{category}.idx0 must list distinct atom indices in [0, {count})")
-    stacked = np.stack([_typed_column(values[name]) for name in names], axis=1)
+    if category in _COORDINATE_COLUMNS:
+        columns = [_float_array(values[name], name, origin, category=category) for name in names]
+    else:
+        read = _boolean_column if _is_boolean_category(category) else _typed_column
+        columns = [read(values[name]) for name in names]
+    stacked = np.stack(columns, axis=1)
     if np.array_equal(index, np.arange(count)):
-        return stacked
+        return _one_component(stacked)
     if len(index) == count:
         # Every atom is covered, only in another order, so no value is missing and no dtype has to carry a gap.
         full = np.empty_like(stacked)
         full[index] = stacked
-        return full
-    if stacked.dtype.kind != "f":
-        raise ValueError(f"{origin}: _{category} covers {len(index)} of {count} atoms and is not a float column")
-    full = np.full((count, stacked.shape[1]), np.nan, dtype=stacked.dtype)
+        return _one_component(full)
+    if stacked.dtype.kind == "f":
+        gap: float | bool | int | None = np.nan
+    else:
+        gap = _unlisted_value(category) if stacked.dtype.kind in "biu" else None
+    if gap is None:
+        raise ValueError(
+            f"{origin}: _{category} covers {len(index)} of {count} atoms and is not a float column, so the value of "
+            "the atoms it leaves out is not known"
+        )
+    full = np.full((count, stacked.shape[1]), gap, dtype=stacked.dtype)
     full[index] = stacked
-    return full
+    return _one_component(full)
+
+
+def _one_component(stacked: np.ndarray) -> np.ndarray:
+    """Return a one-column ``[n_atoms, 1]`` array as ``[n_atoms]``, and any other array unchanged."""
+    return stacked[:, 0] if stacked.shape[1] == 1 else stacked
 
 
 def _segment_bounds(structure: AnnotatedStructure) -> tuple[np.ndarray, np.ndarray]:
@@ -613,6 +751,7 @@ def _segment_lengths(
     high: np.ndarray,
     sentinel: np.ndarray,
     rng: np.random.Generator | None,
+    draw_fixed: bool = False,
 ) -> np.ndarray:
     """Return the number of placeholder residues each atom becomes: one for an explicit atom, ``n`` for a segment.
 
@@ -625,6 +764,8 @@ def _segment_lengths(
         if first < 0 or last < first:
             raise ValueError(f"{structure.source}: segment {first}-{last} must satisfy 0 <= min <= max")
         if first == last:
+            if draw_fixed and rng is not None:
+                rng.integers(first, last + 1)  # the draw upstream makes; the length is fixed
             lengths[position] = first
         elif rng is None:
             raise ValueError(
@@ -707,4 +848,4 @@ def _expand_segments(structure: AnnotatedStructure, sentinel: np.ndarray, length
     )
 
 
-__all__ = ["MASKED", "read_annotated_structure", "realize_segments", "unconditional_structure"]
+__all__ = ["MASKED", "has_segments", "read_annotated_structure", "realize_segments", "unconditional_structure"]

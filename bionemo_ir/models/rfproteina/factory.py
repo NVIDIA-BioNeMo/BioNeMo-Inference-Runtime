@@ -22,6 +22,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from bionemo_ir.data.columns import NUMPY_STREAM_COLUMN
 from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as GenSupMat
 
@@ -39,6 +40,8 @@ _CHECKPOINT_ONLY_ENGINE_KWARG_KEYS = frozenset(
         "noise_align_chirality_translate",
         "reference_by_mode",
         "reference_config",
+        "use_checkpoint_config",
+        "permutation_stream",
     }
 )
 _ENGINE_KWARG_KEYS = (
@@ -66,8 +69,9 @@ _SAMPLER_KEYS = (
     "recycle",
     "condition_decoder_on_sequence_prediction",
     "inverse_folding",
+    "partial",
 )
-_RUNTIME_ARG_KEYS = frozenset((*_SAMPLER_KEYS, "condition_on_sequence", "path_length_cutoff"))
+_RUNTIME_ARG_KEYS = frozenset((*_SAMPLER_KEYS, "condition_on_sequence", "path_length_cutoff", "centering"))
 
 #: Bond-path cutoff of the released model, used when no bundle states one.
 _RELEASED_PATH_LENGTH_CUTOFF = 64
@@ -76,19 +80,24 @@ _RELEASED_PATH_LENGTH_CUTOFF = 64
 class _FeaturizeCallable:
     """Pickleable CPU featurizer bound to a path-length cutoff; loads no network."""
 
-    def __init__(self, path_length_cutoff: int | None = 64) -> None:
+    def __init__(self, path_length_cutoff: int | None = 64, centering: str = "residue_weighted") -> None:
         self.path_length_cutoff = path_length_cutoff
+        self.centering = centering
 
     def __call__(
         self, structure: AnnotatedStructure, example_id: str, *, context: Mapping[str, Any] | None = None
     ) -> dict[str, Any]:
-        from bionemo_ir.models.rfproteina.components.features import batch_identity, featurize
+        from bionemo_ir.models.rfproteina.components.features import ATOM_MEAN, batch_identity, featurize_with_center
 
-        del context  # featurization draws nothing
-
+        # Upstream's chain and molecule numbers are draws from the stream the reader leaves, when it leaves one.
+        stream = None if context is None else context.get(NUMPY_STREAM_COLUMN)
+        features, center = featurize_with_center(
+            structure, path_length_cutoff=self.path_length_cutoff, stream=stream, centering=self.centering
+        )
         return {
             "structure": structure,
-            "features": featurize(structure, path_length_cutoff=self.path_length_cutoff),
+            "features": features,
+            **({"coordinate_center": center} if self.centering == ATOM_MEAN else {}),
             "example_id": example_id,
             **batch_identity(example_id),
         }
@@ -180,6 +189,12 @@ class RFProteinaFactory(ModelComponentsFactory):
             cutoff = runtime_args.get("path_length_cutoff")
             if cutoff is not None and (isinstance(cutoff, bool) or not isinstance(cutoff, int) or cutoff < 1):
                 raise ValueError(f"path_length_cutoff must be a positive integer or None, got {cutoff!r}")
+            centering = runtime_args.get("centering")
+            if centering is not None:
+                from bionemo_ir.models.rfproteina.components.features import CENTERINGS
+
+                if centering not in CENTERINGS:
+                    raise ValueError(f"centering must be one of {CENTERINGS}, got {centering!r}")
             sampler_dict = {key: runtime_args[key] for key in _SAMPLER_KEYS if key in runtime_args}
             if sampler_dict:
                 from bionemo_ir.models.rfproteina.components.sampler import SamplerSpec
@@ -195,7 +210,12 @@ class RFProteinaFactory(ModelComponentsFactory):
         ek = dict(engine_kwargs or {})
         if ek.get("featurizer") is not None:
             return ek["featurizer"]
-        return _FeaturizeCallable(path_length_cutoff=cls._path_length_cutoff(engine_kwargs, runtime_args))
+        return _FeaturizeCallable(
+            path_length_cutoff=cls._path_length_cutoff(engine_kwargs, runtime_args),
+            # ``validate_args`` reads a stated ``None`` as "not stated", so the default has to answer for it
+            # here too: ``.get(key, default)`` hands back the ``None`` the caller wrote, not the default.
+            centering=(runtime_args or {}).get("centering") or "residue_weighted",
+        )
 
     @classmethod
     def build_postprocessor(
@@ -232,7 +252,6 @@ class RFProteinaFactory(ModelComponentsFactory):
         model_source: str | None = None,
     ) -> Any:
         from bionemo_ir.models.rfproteina.components.sampler import SamplerSpec
-        from bionemo_ir.models.rfproteina.convert import RELEASED_LORA_ALPHA
         from bionemo_ir.models.rfproteina.modeling import RFProteina
 
         del model_source  # this factory serves one model name
@@ -246,21 +265,28 @@ class RFProteinaFactory(ModelComponentsFactory):
             "sampler": spec,
             "device": device,
             "attention_backend": ek.get("attention_backend"),
-            "lora_alpha": ek.get("lora_alpha", RELEASED_LORA_ALPHA),
             "cuda_graphs": bool(ek.get("cuda_graphs", True)),
             "max_graphs": int(ek.get("max_graphs", 2)),
             "max_tokens": ek.get("max_tokens"),
             "path_length_cutoff": cutoff,
         }
+        if "lora_alpha" in ek:
+            # Left out when the caller gave none, so a checkpoint can state its own adapter scale.
+            common["lora_alpha"] = ek["lora_alpha"]
         if ek.get("bundle_path") is not None:
             return RFProteina.from_bundle(ek["bundle_path"], **common)
+        if "use_rslora" in ek:
+            common["use_rslora"] = ek["use_rslora"]
         return RFProteina.from_checkpoints(
             ek.get("checkpoint_path"),
             ek.get("autoencoder_checkpoint_path"),
-            use_rslora=bool(ek.get("use_rslora", False)),
             noise_align_chirality=ek.get("noise_align_chirality"),
             noise_align_chirality_translate=ek.get("noise_align_chirality_translate"),
             reference_by_mode=ek.get("reference_by_mode"),
             reference_config=ek.get("reference_config"),
+            # A served checkpoint states its own adapter scale, noise laws and network settings; the engine
+            # reads them unless the caller opts out or supplies its own.
+            use_checkpoint_config=bool(ek.get("use_checkpoint_config", True)),
+            permutation_stream=str(ek.get("permutation_stream", "context")),
             **common,
         )

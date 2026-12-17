@@ -176,7 +176,10 @@ kept trajectory branches `n_branch` times (unless that checkpoint sets its own
 a rollout to the end of the plan or, with `lookahead=False`
 (`use_clean_prediction=True`), on the engine's clean prediction. Per-checkpoint
 `rewards` (`RewardTerm` weight, `clip`, and `normalize_by`) sum into
-`search.reward` (omitted `rewards` assigns zero reward and keeps input order).
+`search.reward`. Equal scores favor the lower branch index, then the lower
+parent rank. Omitting `rewards` gives every child zero reward, so the first
+branch of each parent survives.
+
 A checkpoint at the end of the plan is optional: omitting it completes each
 survivor once without extra branching or a final `search.reward`. Nonfinal
 `continuation_criteria` (`ThresholdSpec`) stop a task only when every selected
@@ -884,6 +887,38 @@ through `MetricsScorer` and `MetricsScorerSpec`:
   `DesignMetricsProvider` from the metrics-provider registry
   (`metrics_providers()`), so the workflow configuration stays
   JSON-serializable.
+- **Selecting design metrics.** Set `provider_kwargs["families"]` to the
+  families to measure. The default is `["structure", "reference"]`. Select
+  `sequence`, `secondary_structure`, `hotspot` or `centroid` to evaluate
+  condition annotations. `secondary_structure` also reports the distribution for
+  the chain of interest. `interchain_interactions` and `rasa` use AtomWorks and
+  omit unavailable values. `local` includes finite values from the candidate's
+  `local_metrics`, which take precedence on a name collision. An empty list
+  selects no metrics.
+
+  The optional `structure_metric_names` mapping selects and renames keys from
+  `structure` and `reference`. Other families keep their names. This example
+  publishes `length` alongside sequence adherence metrics. The same options work
+  in a workflow and in a direct call on a single structure.
+
+  ```python
+  from bionemo_ir.experimental.workflows import MetricsScorerSpec
+  from bionemo_ir.experimental.workflows.tasks.design import DesignMetricsProvider
+
+  options = {
+      "families": ["structure", "sequence"],
+      "structure_metric_names": {"ca_count": "length"},
+  }
+  scorer = MetricsScorerSpec(provider="design", provider_kwargs=options)
+  provider = DesignMetricsProvider(**options)
+  metrics = provider.measure(structure)
+  ```
+
+  Translate application tags into families in the caller. To control which local
+  values the provider receives, select `local` and pass a filtered mapping to
+  `measure(..., local=...)`. In a workflow, a custom
+  `MetricsScorerSpec.to_request` can supply that mapping in
+  `MetricsRequest.metadata["local_metrics"]`.
 - **Custom batch provider:** subclass `MetricsProvider` and implement `name`
   and `run(requests) -> Sequence[MetricsResponse]`, with optional `setup()` and
   `teardown()` hooks for GPU buffers, forcefield tables, or external clients.

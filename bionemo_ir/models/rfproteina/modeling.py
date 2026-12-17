@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import json
 import os
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -64,6 +65,7 @@ from bionemo_ir._torch.modules.rfproteina.representation_builder import (
 from bionemo_ir._torch.modules.rfproteina.simulator import RFProteinaProductSpaceSimulator
 from bionemo_ir._torch.sampling.contracts import SamplingContext
 from bionemo_ir._torch.sampling.flow_matching import FlowMatchingSchedule
+from bionemo_ir._torch.sampling.random import use_permutation_generator
 from bionemo_ir.configs import AcceleratedConfig, BackendType, BaseConfig
 from bionemo_ir.hubs import resolve_rfproteina_autoencoder_checkpoint, resolve_rfproteina_checkpoint
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as SupMat
@@ -91,10 +93,13 @@ from bionemo_ir.models.rfproteina.convert import (
     load_rfproteina_representation_builder_checkpoint,
     load_rfproteina_trunk_checkpoint,
     merge_rfproteina_lora,
+    read_rfproteina_checkpoint,
     reject_unused_source,
     rfproteina_decoder_config_from_weights,
     rfproteina_encoder_config_from_checkpoint,
     rfproteina_encoder_config_from_weights,
+    rfproteina_lora_options,
+    rfproteina_reference_laws,
     rfproteina_representation_config_from_weights,
     rfproteina_trunk_config_from_weights,
     validate_reference_config,
@@ -113,6 +118,7 @@ _MASK_CLASS_INDEX = 0
 _UNIFIED_BASE_RESIDUE_TYPES = 33
 _DEFAULT_BUNDLE_ENV = "RFPROTEINA_BUNDLE"
 _BUNDLE_MODEL_TYPE = "rfd4_proteina"
+_UNSET_LORA_ALPHA: Any = object()  # "no lora_alpha given": the checkpoint's recorded scale, else the released one
 _BUNDLE_FORMAT_VERSION = 1
 
 
@@ -353,6 +359,11 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     def schema_condition_names(self) -> frozenset[str]:
         """Condition keys and metadata for this checkpoint's representation schema."""
         return conditions.condition_names_for_schema(self.config.representation.input_schema)
+
+    #: Where the coordinate-group permutations of the feature builder come from: ``context`` draws them from the rollout
+    #: stream, so each one moves the noise that follows; ``separate`` gives them a stream of their own, seeded with the
+    #: rollout's seed, which is what a service does that draws them from the process-wide generator.
+    permutation_stream: Literal["context", "separate"] = "context"
 
     @classmethod
     @defer_kf_folds()
@@ -1378,8 +1389,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         sampler: SamplerSpec | None = None,
         device: torch.device | str | None = None,
         attention_backend: str | None = None,
-        lora_alpha: float | None = RELEASED_LORA_ALPHA,
-        use_rslora: bool = False,
+        lora_alpha: float | None = _UNSET_LORA_ALPHA,
+        use_rslora: bool | None = None,
         cuda_graphs: bool = True,
         max_graphs: int = 2,
         max_tokens: int | None = None,
@@ -1388,6 +1399,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         noise_align_chirality_translate: bool | None = None,
         reference_by_mode: Mapping[str, Mapping[str, Any]] | None = None,
         reference_config: Mapping[str, Any] | None = None,
+        use_checkpoint_config: bool = False,
+        permutation_stream: Literal["context", "separate"] = "context",
     ) -> RFProteina:
         """Construct an :class:`RFProteina` model from native LDM and autoencoder checkpoints.
 
@@ -1404,8 +1417,10 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             device: Target device for the model.
             attention_backend: Optional pairwise attention backend override.
             lora_alpha: Adapter scaling factor used to merge PEFT LoRA tensors. ``None`` refuses
-                unmerged adapters.
-            use_rslora: Whether the PEFT LoRA adapter uses rank-stabilised scaling.
+                unmerged adapters. When omitted, ``use_checkpoint_config`` applies the recorded scale and
+                otherwise the released one; an explicit value always wins.
+            use_rslora: Override rank-stabilised scaling. By default use the recorded setting
+                with the checkpoint's scale, otherwise use standard scaling.
             cuda_graphs: Whether to capture CUDA graphs when ``device`` is CUDA.
             max_graphs: Maximum number of captured graph buckets.
             max_tokens: Longest sequence length eligible for CUDA graph capture.
@@ -1420,7 +1435,16 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             reference_config: Optional training network settings (e.g. ``cfg_exp["nn"]``) used to
                 check feature semantics and determine chirality alignment; cannot be combined with
                 explicit ``noise_align_chirality`` or ``noise_align_chirality_translate``.
+            use_checkpoint_config: Take what the flow checkpoint recorded about its own training instead of
+                assuming it: the adapter's ``lora_alpha`` and rank scaling (``lora``), the reference-noise laws
+                (``product_flowmatcher``) and the network settings (``nn``). Each applies only where the caller
+                passed nothing for it, and a checkpoint that records none leaves the arguments as they are.
+            permutation_stream: ``context`` draws the feature builder's coordinate-group permutations from the rollout
+                stream; ``separate`` gives them a stream of their own seeded with the rollout's seed (see
+                :attr:`permutation_stream`).
         """
+        if permutation_stream not in ("context", "separate"):
+            raise ValueError(f"permutation_stream must be 'context' or 'separate', got {permutation_stream!r}")
         if reference_config is not None and (
             noise_align_chirality is not None or noise_align_chirality_translate is not None
         ):
@@ -1432,9 +1456,35 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         if resolved_autoencoder is None:
             raise ValueError("RFProteína autoencoder checkpoint path is required")
 
-        flow = load_rfproteina_checkpoint_state(resolved_checkpoint)
+        if use_checkpoint_config:
+            recorded = read_rfproteina_checkpoint(resolved_checkpoint)
+            flow = recorded.state
+            if lora_alpha is not None:
+                # An explicit scale replaces missing metadata, but the adapter type still needs validation.
+                lora = rfproteina_lora_options(
+                    recorded.config,
+                    str(resolved_checkpoint),
+                    alpha_override=None if lora_alpha is _UNSET_LORA_ALPHA else lora_alpha,
+                )
+                if lora is not None and lora_alpha is _UNSET_LORA_ALPHA:
+                    lora_alpha = lora["lora_alpha"]
+                    if use_rslora is None:
+                        use_rslora = lora["use_rslora"]
+            if reference_by_mode is None:
+                reference_by_mode = rfproteina_reference_laws(recorded.config) or None
+            nn_config = recorded.config.get("nn")
+            if reference_config is None and isinstance(nn_config, Mapping):
+                reference_config = dict(nn_config)
+                if noise_align_chirality is not None:
+                    reference_config["noise_align_chirality"] = noise_align_chirality
+                if noise_align_chirality_translate is not None:
+                    reference_config["noise_align_chirality_translate"] = noise_align_chirality_translate
+        else:
+            flow = load_rfproteina_checkpoint_state(resolved_checkpoint)
+        if lora_alpha is _UNSET_LORA_ALPHA:
+            lora_alpha = RELEASED_LORA_ALPHA
         if lora_alpha is not None:
-            flow = merge_rfproteina_lora(flow, lora_alpha=lora_alpha, use_rslora=use_rslora)
+            flow = merge_rfproteina_lora(flow, lora_alpha=lora_alpha, use_rslora=bool(use_rslora))
         autoencoder = load_rfproteina_checkpoint_state(resolved_autoencoder)
 
         target_device = _resolve_target_device(device)
@@ -1470,6 +1520,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         del flow
         model.load_decoder_weights(autoencoder)
         del autoencoder
+        model.permutation_stream = permutation_stream
         return model._finalize_inference(
             target_device, cuda_graphs=cuda_graphs, max_graphs=max_graphs, max_tokens=max_tokens
         )
@@ -1562,9 +1613,14 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self,
         batch: Mapping[str, Any],
         generator: torch.Generator | None = None,
+        rows: int | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Encode an input feature batch into a clean product-space state."""
-        features = self.prepare_batch(batch)
+        """Encode an input feature batch into a clean product-space state.
+
+        ``rows`` encodes the input once per row in one draw, which a service that runs its replicates in one batch
+        needs: each row then holds its own sampled latent, where copying one encoding would hold the same in all.
+        """
+        features = self.prepare_batch(batch, batch_size=rows)
         dev = self.device
         dev_gen = _device_generator(generator, dev)
         with torch.autocast(device_type=dev.type, enabled=False):
@@ -1636,6 +1692,24 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             emit_masks={"bb_ca": bb_mask, "local_latents": emit},
         )
 
+    def _permutation_generator(self, rollout: torch.Generator | None, device: torch.device) -> torch.Generator | None:
+        """Return the stream of the permutations of the run whose stream is ``rollout``, or ``None`` for its own.
+
+        With ``permutation_stream == "separate"`` a run gets one generator seeded with the rollout's seed, kept for as long
+        as the rollout stream lives, so its segments continue the same permutation stream.
+        """
+        if self.permutation_stream != "separate" or rollout is None:
+            return None
+        streams = self.__dict__.get("_permutation_streams")
+        if streams is None:
+            streams = self.__dict__["_permutation_streams"] = weakref.WeakKeyDictionary()
+        stream = streams.get(rollout)
+        if stream is None or not _same_device(stream.device, device):
+            stream = torch.Generator(device=device)
+            stream.manual_seed(rollout.initial_seed())
+            streams[rollout] = stream
+        return stream
+
     @torch.no_grad()
     def advance(
         self,
@@ -1660,7 +1734,11 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         target_backbone = None
         if self.sampler.inverse_folding:
             target_backbone = self._target_backbone(features, features["flow_backbone_mask"], self.state_dtype)
-        with torch.autocast(device_type=dev.type, enabled=False):
+        with (
+            torch.autocast(device_type=dev.type, enabled=False),
+            # The device generator may be recreated for each segment. The caller owns the stream identity.
+            use_permutation_generator(self._permutation_generator(generator, dev)),
+        ):
             output = self.partial_simulation(
                 features,
                 state_dev,

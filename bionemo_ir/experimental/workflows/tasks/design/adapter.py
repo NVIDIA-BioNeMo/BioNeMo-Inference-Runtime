@@ -59,9 +59,16 @@ class DesignEngineSpec(EngineSpec):
     device: str | None = Field(
         default=None, description="Target device ('cuda' or 'cpu'); defaults to CUDA when available."
     )
-    rng_mode: Literal["compat", "keyed"] = Field(
+    rng_mode: Literal["compat", "keyed", "rfd4"] = Field(
         default="keyed",
-        description="RNG mode: 'compat' shares one sequential stream; 'keyed' isolates per key.",
+        description=(
+            "RNG mode: 'compat' shares one sequential stream; 'keyed' isolates per key; 'rfd4' seeds a beam "
+            "search by the active interval, rank and branch."
+        ),
+    )
+    rng_steps: tuple[int, ...] = Field(
+        default=(),
+        description="Optional RFD4 boundaries for direct stream lookups. Beam search derives its own active steps.",
     )
 
 
@@ -153,6 +160,7 @@ class DesignAdapter(ProcessorAdapter):
             DesignReaderStage.create(
                 featurizer=featurizer,
                 input_root=cfg.input_root,
+                segment_seed=cfg.segment_seed,
                 map_batches_kwargs=map_kwargs,
                 drop_keys=cfg.drop_keys,
             )
@@ -177,6 +185,7 @@ class DesignAdapter(ProcessorAdapter):
             "device": engine.device,
             "rng_mode": engine.rng_mode,
             "defer_restore": writer_enabled and execution.batching is not None and not has_scorers,
+            "rng_steps": engine.rng_steps,
         }
         return engine_stage_binding(stages.engine, execution, engine_args)
 
@@ -196,6 +205,8 @@ class DesignAdapter(ProcessorAdapter):
                 author=cfg.author,
                 date=cfg.date,
                 time=cfg.time,
+                include_entities=cfg.include_entities,
+                legacy_annotations=cfg.legacy_annotations,
                 map_batches_kwargs=map_kwargs,
                 drop_keys=cfg.drop_keys,
             )
@@ -265,13 +276,14 @@ class DesignAdapter(ProcessorAdapter):
             merged.update(compute_design_metrics(structure, ref if is_annotated_or_atom_array(ref) else None))
         elif row.get("coords_ca") is not None:
             merged.update(compute_ca_geometry_metrics(row["coords_ca"]))
-        extra = row.get("metrics")
-        if isinstance(extra, Mapping):
-            for key, value in extra.items():
-                if isinstance(value, int | float) and not isinstance(value, bool):
-                    scalar = float(value)
-                    if math.isfinite(scalar):
-                        merged[key] = scalar
+        # The metrics a model measured on its decoded tensors come first, so a stated ``metrics`` entry wins.
+        for source in (row.get("local_metrics"), row.get("metrics")):
+            if isinstance(source, Mapping):
+                for key, value in source.items():
+                    if isinstance(value, int | float) and not isinstance(value, bool):
+                        scalar = float(value)
+                        if math.isfinite(scalar):
+                            merged[key] = scalar
         return merged
 
 

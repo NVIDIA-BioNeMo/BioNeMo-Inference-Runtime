@@ -61,6 +61,7 @@ def _reject_bool(value: Any) -> Any:
 
 #: An integer field that refuses ``True`` and ``False``, which pydantic would take for 1 and 0.
 NonBoolInt = Annotated[int, BeforeValidator(_reject_bool)]
+_ResumePath = Annotated[str, Field(min_length=1)]
 
 
 class _StrictSpec(BaseModel):
@@ -140,6 +141,9 @@ class SinglePassSpec(ProgramSpecBase):
     keep: NonBoolInt | None = Field(
         default=None, ge=1, description="Cut the ranked candidates to the best ones; needs metric."
     )
+    rows: NonBoolInt | None = Field(
+        default=None, ge=1, description="Rows of the one batched state, each a candidate; needs a `batched` engine."
+    )
 
     @model_validator(mode="after")
     def _keep_needs_metric(self) -> SinglePassSpec:
@@ -149,7 +153,7 @@ class SinglePassSpec(ProgramSpecBase):
 
     def build(self) -> SinglePass:
         """Return the program this spec describes."""
-        return SinglePass(engine_name=self.engine_name, metric=self.metric, keep=self.keep)
+        return SinglePass(engine_name=self.engine_name, metric=self.metric, keep=self.keep, rows=self.rows)
 
 
 @register_program_spec
@@ -179,11 +183,14 @@ class PartialSpec(ProgramSpecBase):
     kind: Literal["partial"] = Field(default="partial", description="Selects this program.")
     t: float = Field(ge=0.0, le=1.0, description="Corruption time: 0 starts from noise, 1 keeps the input.")
     members: NonBoolInt = Field(default=1, ge=1, description="Designs drawn per task.")
+    rows: NonBoolInt | None = Field(
+        default=None, ge=1, description="Rows of the batched state each member holds; needs a `batched` engine."
+    )
     engine_name: str | None = Field(default=None, min_length=1, description="Named engine slot to run.")
 
     def build(self) -> Partial:
         """Return the program this spec describes."""
-        return Partial(self.t, self.members, engine_name=self.engine_name)
+        return Partial(self.t, self.members, engine_name=self.engine_name, rows=self.rows)
 
 
 class BeamCheckpointSpec(_StrictSpec):
@@ -289,10 +296,19 @@ class BeamSearchSpec(ProgramSpecBase):
         min_length=1,
         description="Optional directory where surviving beam states are saved after each non-final checkpoint.",
     )
-    resume_from: str | None = Field(
+    resume_from: _ResumePath | list[_ResumePath] | None = Field(
         default=None,
-        min_length=1,
-        description="Optional path to a saved checkpoint state (.pt) to resume beam search from.",
+        description=(
+            "Optional path to a saved checkpoint state (.pt) to resume beam search from, cloned into every beam "
+            "slot; or beam_width paths, one state per slot."
+        ),
+    )
+    export_children: bool = Field(
+        default=False,
+        description=(
+            "Stop at the first checkpoint reached and return every scored child unpruned, saving each child's state "
+            "to save_states_dir (required); the paths are info['exported_states']['paths']."
+        ),
     )
     engine_name: str | None = Field(default=None, min_length=1, description="Named engine slot to run.")
 
@@ -327,6 +343,7 @@ class BeamSearchSpec(ProgramSpecBase):
             partial_t=self.partial_t,
             save_states_dir=self.save_states_dir,
             resume_from=self.resume_from,
+            export_children=self.export_children,
             engine_name=self.engine_name,
         )
 

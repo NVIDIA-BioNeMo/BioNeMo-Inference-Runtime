@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from dataclasses import replace
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -285,7 +287,7 @@ def test_per_checkpoint_rewards_clip_normalize_weight_n_branch_and_scorer_select
     assert kept.metrics["score"] == pytest.approx(kept.metrics["b"] - 1.0)
 
 
-def test_empty_rewards_give_zero_and_preserve_deterministic_lower_index_order() -> None:
+def test_empty_rewards_keep_the_first_branch_of_each_parent() -> None:
     program = BeamSearch(
         checkpoints={2: BeamCheckpoint()},
         beam_width=2,
@@ -293,11 +295,32 @@ def test_empty_rewards_give_zero_and_preserve_deterministic_lower_index_order() 
         save_rollouts=True,
     )
     [result] = program.run([Task("t", {"members": 1})], ToyEuclideanEngine(num_steps=4), {}, _compat(1))
-    # Survivors keep indices 0, 1 (`t_0_0_0`, `t_0_0_1`) completed unbranched; rollout save keeps all 4 step-2 rollouts
-    # with distinct rollout ids so intermediate rollouts and unbranched final completions never collide.
-    assert [c.candidate_id for c in result.candidates[:2]] == ["t_0_0_0", "t_0_0_1"]
+    # The two survivors complete unbranched. All four rollouts retain distinct IDs.
+    assert [c.candidate_id for c in result.candidates[:2]] == ["t_0_0_0", "t_1_0_0"]
     assert len(result.candidates) == 6
     assert len({c.candidate_id for c in result.candidates}) == 6
+
+
+def test_ties_at_the_beam_cutoff_prefer_lower_branch_then_parent_rank() -> None:
+    """Scorers see parent order while ties follow the upstream branch order."""
+
+    class TiedScorer:
+        name = "tied"
+
+        def score(self, candidates: Sequence[Candidate]) -> ScoreResult:
+            scores = [[0.0, 2.0, 3.0], [2.0, 0.0, 0.0]]
+            return ScoreResult(
+                metrics=[{"value": scores[c.provenance["parent_rank"]][c.provenance["branch"]]} for c in candidates]
+            )
+
+    program = BeamSearch([4], beam_width=2, n_branch=3, metric="value", save_rollouts=True)
+    [result] = program.run(
+        [Task("t", {"members": 1})], ToyEuclideanEngine(num_steps=4), {"s": TiedScorer()}, _compat(1)
+    )
+
+    assert [c.candidate_id for c in result.candidates[:2]] == ["t_0_0_2", "t_1_0_0"]
+    assert [c.metrics[SEARCH_REWARD_KEY] for c in result.candidates[:2]] == [3.0, 2.0]
+    assert len({c.candidate_id for c in result.candidates}) == len(result.candidates) == 6
 
 
 def test_continuation_criteria_keeps_beam_when_any_survivor_passes_and_stops_when_all_fail() -> None:
@@ -620,3 +643,214 @@ def test_beam_search_supports_partial_t_save_states_and_resume(tmp_path) -> None
     assert reloaded.partial_t == 0.5
     assert reloaded.save_states_dir == str(save_dir)
     assert reloaded.build().partial_t == 0.5
+
+
+def _handover_engine(seeds: list[int] | None = None, *, inputs: list[tuple[int, torch.Tensor]] | None = None):
+    """A six-step design engine whose state moves by the step count, so a resume is checkable by arithmetic."""
+    from bionemo_ir.experimental.workflows.tasks.design.engine import DesignEngine
+
+    class _Model:
+        def plan_steps(self) -> int:
+            return 6
+
+        def schedule(self) -> dict[str, torch.Tensor]:
+            return {"bb_ca": torch.linspace(0.0, 1.0, 7)}
+
+        def encode_state(self, batch, generator):
+            del batch, generator
+            return {"bb_ca": torch.ones(1, 2, 3)}
+
+        def sample_reference(self, batch, generator):
+            del batch
+            return {"bb_ca": torch.randn(1, 2, 3, generator=generator)}
+
+        def corrupt(self, batch, clean, step, schedule, generator):
+            del batch, generator, schedule, step
+            return dict(clean)
+
+        def advance(self, batch, state, segment, schedule, generator, clean_prediction):
+            del batch, schedule
+            start, end = segment
+            if inputs is not None:
+                inputs.append((start, state["bb_ca"].clone()))
+            if start:
+                assert clean_prediction is not None
+                assert torch.all(clean_prediction["bb_ca"] == start)
+            if seeds is not None:
+                seeds.append(generator.initial_seed())
+            jitter = float(torch.randn(1, generator=generator).item()) if generator is not None else 0.0
+            moved = {k: v + float(end - start) + 0.01 * jitter for k, v in state.items()}
+            # The clean prediction carries the step it was made at, so a resume that drops it is visible.
+            clean = {k: torch.full_like(v, float(end)) for k, v in moved.items()}
+            return moved, clean, {"last_step": end}
+
+        def decode(self, batch, state, extras):
+            del batch, extras
+            return {"score": float(state["bb_ca"].mean().item())}
+
+    class _Score:
+        name = "payload"
+
+        def score(self, candidates):
+            return ScoreResult(metrics=[{"payload.score": float(c.payload["score"])} for c in candidates])
+
+    return DesignEngine(_Model()), {"payload": _Score()}
+
+
+def test_beam_search_exports_every_child_unpruned_and_resumes_a_chosen_beam(tmp_path: Path) -> None:
+    engine, scorers = _handover_engine()
+    task = Task("task/1", {"clean": 1.0})
+    states = tmp_path / "states"
+
+    # Export: stop at the first checkpoint, keep all beam_width x n_branch children, save each one's state.
+    export = BeamSearch(
+        checkpoints=[2, 4, 6],
+        beam_width=2,
+        n_branch=2,
+        metric="payload.score",
+        save_states_dir=states,
+        export_children=True,
+    )
+    [exported] = export.run([task], engine, scorers, RngPlan.keyed(seed=3))
+    assert len(exported.candidates) == 4
+    assert exported.info["exported_states"]["step"] == 2
+    paths = exported.info["exported_states"]["paths"]
+    assert len(paths) == 4
+    assert "saved_states" not in exported.info
+    payloads = [torch.load(path, map_location="cpu", weights_only=True) for path in paths]
+    assert {payload["step"] for payload in payloads} == {2}
+    assert all(payload["clean_prediction"] is not None for payload in payloads)
+    # The state is the child's own, so the four are distinct (each drew its own jitter).
+    means = [float(payload["value"]["bb_ca"].mean()) for payload in payloads]
+    assert len(set(means)) == 4
+
+    # Resume a chosen beam of two distinct states: slots 0 and 1 start where the caller said, not where one clone says.
+    chosen = [paths[3], paths[1]]
+    resume = BeamSearch(
+        checkpoints=[2, 4, 6],
+        beam_width=2,
+        n_branch=1,
+        metric="payload.score",
+        resume_from=chosen,
+    )
+    inputs: list[tuple[int, torch.Tensor]] = []
+    resume_engine, _ = _handover_engine(inputs=inputs)
+    [resumed] = resume.run([task], resume_engine, scorers, RngPlan.keyed(seed=4))
+    assert resumed.info["start_step"] == 2
+    assert resumed.info["resumed_from"] == [str(path) for path in chosen]
+    assert len(resumed.candidates) == 2
+    # Check the selected states before either slot draws fresh jitter.
+    first_inputs = [state for start, state in inputs if start == resumed.info["start_step"]]
+    for state, index in zip(first_inputs, (3, 1), strict=True):
+        assert torch.equal(state, payloads[index]["value"]["bb_ca"])
+
+    finals = sorted(c.metrics["payload.score"] for c in resumed.candidates)
+    expected = sorted([means[3] + 4.0, means[1] + 4.0])
+    assert finals == pytest.approx(expected, abs=0.1)
+    assert abs(finals[0] - finals[1]) > 1e-3
+
+    # One path keeps its old meaning: cloned into every slot.
+    single = BeamSearch(checkpoints=[4, 6], beam_width=2, n_branch=1, metric="payload.score", resume_from=paths[0])
+    [cloned] = single.run([task], engine, scorers, RngPlan.keyed(seed=5))
+    assert len(cloned.candidates) == 2
+
+
+def test_search_preserves_branch_seeds_and_resumes_at_the_saved_step(tmp_path: Path) -> None:
+    """A batch-capable engine still gets distinct per-child streams, even after resume."""
+    from bionemo_ir.experimental.workflows.rng import derive_search_seed
+
+    seeds: list[int] = []
+    engine, scorers = _handover_engine(seeds)
+    engine.capabilities = replace(engine.capabilities, batched=True)
+    rng = RngPlan.for_seed(11, "rfd4", steps=(0, 2, 4, 6))
+    task = Task("t", {"clean": 1.0})
+    path = None
+    for start in (0, 2):
+        search = BeamSearch(
+            checkpoints=[2, 4, 6],
+            beam_width=1,
+            n_branch=2,
+            metric="payload.score",
+            export_children=True,
+            save_states_dir=tmp_path,
+            resume_from=path,
+        )
+        [result] = search.run([task], engine, scorers, rng)
+        path = result.info["exported_states"]["paths"][0]
+        assert seeds == [
+            derive_search_seed(11, stream, 0, branch, boundary)
+            for branch in (0, 1)
+            for stream, boundary in ((1, start), (2, start + 2))
+        ]
+        seeds.clear()
+
+
+@pytest.mark.parametrize("resume_from", ["", ["one.pt", ""]])
+def test_empty_resume_paths_are_rejected(resume_from: str | list[str]) -> None:
+    """Reject empty paths before pathlib converts them to the current directory."""
+    with pytest.raises(ValueError, match="resume_from"):
+        BeamSearchSpec(checkpoints=[2], beam_width=2, n_branch=1, metric="score", resume_from=resume_from)
+    with pytest.raises(ValueError, match="resume_from"):
+        BeamSearch(checkpoints=[2], beam_width=2, n_branch=1, metric="score", resume_from=resume_from)
+
+
+def test_beam_search_handover_refuses_what_it_cannot_honour(tmp_path: Path) -> None:
+    engine, scorers = _handover_engine()
+    task = Task("task/1", {"clean": 1.0})
+    with pytest.raises(ValueError, match="requires save_states_dir"):
+        BeamSearch(checkpoints=[2, 6], beam_width=1, n_branch=1, metric="payload.score", export_children=True)
+    with pytest.raises(ValueError, match="one per beam slot"):
+        BeamSearch(
+            checkpoints=[4, 6],
+            beam_width=2,
+            n_branch=1,
+            metric="payload.score",
+            resume_from=[tmp_path / "a.pt"],
+        )
+    # Nothing to continue when the first checkpoint is the plan's end.
+    with pytest.raises(ValueError, match="before the plan's end"):
+        BeamSearch(
+            checkpoints=[6],
+            beam_width=1,
+            n_branch=1,
+            metric="payload.score",
+            save_states_dir=tmp_path,
+            export_children=True,
+        ).run([task], engine, scorers, RngPlan.keyed(seed=1))
+    # States from different steps are not one beam.
+    first = (
+        BeamSearch(
+            checkpoints=[2, 4, 6],
+            beam_width=1,
+            n_branch=1,
+            metric="payload.score",
+            save_states_dir=tmp_path,
+            export_children=True,
+        )
+        .run([task], engine, scorers, RngPlan.keyed(seed=1))[0]
+        .info["exported_states"]["paths"][0]
+    )
+    later = tmp_path / "later.pt"
+    saved = torch.load(first, map_location="cpu", weights_only=True)
+    torch.save({**saved, "step": 4}, later)
+    with pytest.raises(ValueError, match="different steps"):
+        BeamSearch(
+            checkpoints=[4, 6], beam_width=2, n_branch=1, metric="payload.score", resume_from=[first, later]
+        ).run([task], engine, scorers, RngPlan.keyed(seed=1))
+
+
+def test_beam_search_spec_carries_export_and_per_slot_resume(tmp_path: Path) -> None:
+    spec = BeamSearchSpec(
+        checkpoints=[2, 6],
+        beam_width=2,
+        n_branch=2,
+        metric="payload.score",
+        save_states_dir=str(tmp_path),
+        export_children=True,
+    )
+    assert BeamSearchSpec.model_validate_json(spec.model_dump_json()).build().export_children is True
+    resume = BeamSearchSpec(
+        checkpoints=[2, 6], beam_width=2, n_branch=1, metric="payload.score", resume_from=["a.pt", "b.pt"]
+    )
+    built = BeamSearchSpec.model_validate_json(resume.model_dump_json()).build()
+    assert [path.name for path in built.resume_from] == ["a.pt", "b.pt"]

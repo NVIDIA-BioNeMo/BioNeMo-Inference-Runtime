@@ -326,7 +326,7 @@ class ProcessorAdapter(ABC):
             program: The program.
             engine_args: The model slot's :class:`EngineBinding` arguments. ``device`` places the plan's generators
                 (``cpu`` when absent; resolved on the worker via :func:`resolve_device` when ``None``) and ``rng_mode``
-                (``keyed`` by default, or ``compat``) says what a key means.
+                (``keyed`` by default, ``compat`` or ``rfd4``) says what a key means.
         """
         multi = program.required_engines()
         needs_rng = (
@@ -339,6 +339,7 @@ class ProcessorAdapter(ABC):
             self.request_seed(row),
             mode=engine_args.get("rng_mode") or "keyed",
             device=device,
+            **({"steps": engine_args["rng_steps"]} if engine_args.get("rng_steps") else {}),
         )
 
     def run_provenance(self, row: MutableMapping[str, Any], plan: RngPlan) -> dict[str, Any]:

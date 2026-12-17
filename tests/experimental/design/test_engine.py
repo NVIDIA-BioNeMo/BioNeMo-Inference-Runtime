@@ -104,6 +104,10 @@ class _ToyDesignModel:
 class _RowsModel(_ToyDesignModel):
     """A model whose state holds several members: it takes the row count and splits its decoded batch."""
 
+    def encode_state(self, batch: Mapping[str, Any], generator: torch.Generator | None, rows: int | None = None) -> Any:
+        del rows  # A deterministic encoder may leave the broadcast to the engine.
+        return super().encode_state(batch, generator)
+
     def sample_reference(
         self, batch: Mapping[str, Any], generator: torch.Generator | None, rows: int | None = None
     ) -> Any:
@@ -336,6 +340,8 @@ def test_a_model_that_holds_one_member_per_state_never_sees_the_row_count() -> N
     prepared = engine.prepare({"clean": 1.0})
     state = engine.init_state(prepared, InitMode("noise"), NULL_CONTEXT)
     assert [c.candidate_id for c in engine.readout(prepared, state)] == ["0"]
+    for mode in (InitMode("noise", rows=1), InitMode("corrupt", t=0.5, rows=1)):
+        assert engine.init_state(prepared, mode, NULL_CONTEXT).value["a"].shape[0] == 1
     with pytest.raises(TypeError, match="rows"):
         engine.init_state(prepared, InitMode("noise", rows=2), NULL_CONTEXT)
 
@@ -387,3 +393,20 @@ def test_design_engine_dump_and_load_state_round_trips_bioir_and_upstream_format
         engine.load_state({"step": True, "x": {"a": torch.zeros(1)}})
     with pytest.raises(ValueError, match="non-finite"):
         engine.load_state({"step": 2, "x": {"a": torch.tensor([float("nan")])}})
+
+
+def test_a_single_row_corrupt_init_is_forwarded_to_the_encoder() -> None:
+    import dataclasses
+
+    seen: list[int | None] = []
+
+    class _Encoder(_RowsModel):
+        def encode_state(self, batch: Mapping[str, Any], generator: Any = None, rows: int | None = None) -> Any:
+            seen.append(rows)
+            return super().encode_state(batch, generator)
+
+    engine = DesignEngine(_Encoder(members=3), capabilities=dataclasses.replace(ROWS_CAPABILITIES, partial=True))
+    prepared = engine.prepare({"clean": 2.0})
+    engine.init_state(prepared, InitMode("corrupt", t=partial_t_for_fraction(STEPS, 0.5), rows=1), NULL_CONTEXT)
+
+    assert seen == [1]

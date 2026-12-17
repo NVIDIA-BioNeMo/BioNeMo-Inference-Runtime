@@ -34,6 +34,8 @@ from bionemo_ir.experimental.workflows import (
 )
 from tests.experimental.workflows.toy_engines import ToyEuclideanEngine, ToyManifoldEngine, ToyPhaseSpaceEngine
 
+REFERENCE_SEEDS = (6550028945402703729, 4034331174195152257, 8110840166485936661)
+
 ENGINES = [
     pytest.param(ToyEuclideanEngine, id="euclidean"),
     pytest.param(ToyManifoldEngine, id="manifold"),
@@ -64,7 +66,7 @@ def test_a_plan_is_compat_with_a_shared_context_or_keyed_without_one() -> None:
     ctx = SamplingContext.create(torch.device("cpu"), seed=3)
     assert RngPlan.compat(ctx).context("anything") is ctx
     assert RngPlan.keyed(3).shared is None
-    with pytest.raises(ValueError, match="mode must be 'compat' or 'keyed'"):
+    with pytest.raises(ValueError, match="mode must be 'compat', 'keyed' or 'rfd4'"):
         RngPlan("bogus", 3)
     with pytest.raises(ValueError, match="compat mode needs a shared context"):
         RngPlan("compat", 3)
@@ -132,3 +134,56 @@ def test_keyed_draws_have_the_same_distribution_as_compat_draws() -> None:
     statistic = float((cdf_keyed - cdf_compat).abs().max())
     # Critical value at alpha = 0.001 for two samples of 4,000: 1.95 * sqrt(2 / 4000) = 0.0436.
     assert statistic < 0.0436, statistic
+
+
+# The rfd4 mode: the search streams of the RFD4 service ----------------------------------------------------------------
+
+
+def test_rfd4_search_seeds_equal_the_ones_the_service_pins() -> None:
+    from bionemo_ir.experimental.workflows.rng import derive_search_seed
+
+    # Reference values from the service's pinned search code.
+    assert derive_search_seed(11, 0, 1) == REFERENCE_SEEDS[0]
+    assert derive_search_seed(11, 1, 2, 1, 40) == REFERENCE_SEEDS[1]
+    assert derive_search_seed(12345678901234, 2, 0, 1, 60) == REFERENCE_SEEDS[2]
+
+
+def _seed(plan: RngPlan, *key: str | int) -> int:
+    return plan.context(*key).seed
+
+
+def test_rfd4_names_a_search_stream_by_rank_branch_and_step() -> None:
+    from bionemo_ir.experimental.workflows.rng import derive_search_seed
+
+    plan = RngPlan.for_seed(11, "rfd4", steps=(0, 40, 60))
+
+    assert _seed(plan, "t", "init", 1) == derive_search_seed(11, 0, 1)
+    assert _seed(plan, "t", 1, 2, 1) == derive_search_seed(11, 1, 2, 1, 40)
+    assert _seed(plan, "t", 0, 2, 1) == derive_search_seed(11, 1, 2, 1, 0)
+    assert _seed(plan, "t", 0, 2, 1, "lookahead") == derive_search_seed(11, 2, 2, 1, 40)
+    assert _seed(plan, "t", 1, 0, 0, "lookahead") == derive_search_seed(11, 2, 0, 0, 60)
+
+
+def test_rfd4_gives_the_branches_of_a_parent_and_its_rollout_different_streams() -> None:
+    plan = RngPlan.for_seed(11, "rfd4", steps=(0, 40, 60))
+
+    seeds = {_seed(plan, "t", 0, 0, 0), _seed(plan, "t", 0, 0, 1), _seed(plan, "t", 0, 0, 0, "lookahead")}
+
+    assert len(seeds) == 3
+    # compat hands the same stream to all of them.
+    compat = RngPlan.for_seed(11, "compat")
+    assert compat.context("t", 0, 0, 0) is compat.context("t", 0, 0, 1)
+
+
+def test_rfd4_draws_a_single_pass_from_the_root_seed() -> None:
+    plan = RngPlan.for_seed(11, "rfd4")
+
+    assert _seed(plan, "t", 0) == 11
+
+
+def test_steps_belong_to_the_rfd4_mode() -> None:
+    with pytest.raises(ValueError, match="rfd4"):
+        RngPlan("keyed", 1, torch.device("cpu"), None, (), (0, 40))
+    for mode in ("keyed", "compat"):
+        with pytest.raises(ValueError, match="rfd4"):
+            RngPlan.for_seed(1, mode, steps=(0, 40))

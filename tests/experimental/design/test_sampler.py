@@ -32,11 +32,13 @@ from bionemo_ir.experimental.workflows.tasks.design.engine import partial_t_for_
 from bionemo_ir.models.rfproteina.components.sampler import (
     MODALITIES,
     RECYCLE_PRESETS,
+    PartialStartSpec,
     SamplerSpec,
     ScheduleSpec,
     build_schedule,
     make_times,
     recycle_depths,
+    resolve_partial_times,
     start_times,
 )
 from tests.experimental.design.fixtures import call, load_trace
@@ -218,3 +220,160 @@ def test_build_schedule_rejects_log_grid_that_rounds_to_one_and_accepts_valid_st
     assert torch.all(schedule.times["bb_ca"][:-1] > 0.0)
     assert torch.all(schedule.times["bb_ca"][:-1] < 1.0)
     assert torch.all(torch.isfinite(schedule.noise_rate["bb_ca"]))
+
+
+def _explicit(**kwargs: object) -> SamplerSpec:
+    return SamplerSpec(partial=PartialStartSpec(**kwargs))
+
+
+def test_explicit_start_times_lay_the_grid_over_the_range_above_them() -> None:
+    schedule = build_schedule(_explicit(t_backbone=0.4, t_latent=0.25))
+
+    assert schedule.nsteps == 60
+    for name, start in (("bb_ca", 0.4), ("local_latents", 0.25)):
+        times = schedule.times[name]
+        assert times.shape == (61,)
+        assert bool(torch.all(times[1:] > times[:-1]))
+        assert float(times[-1]) == 1.0
+        # The expanded schedule starts near the requested time, above it, and by less than one coarse step.
+        assert start <= float(times[0]) < start + 0.1
+
+
+@pytest.mark.parametrize("couple", [False, True])
+def test_partial_reference_precision_preserves_valid_steep_grids(couple: bool) -> None:
+    """Dense lookup grids must not reject an otherwise representable integration grid."""
+    spec = SamplerSpec()
+    partial = PartialStartSpec(t_backbone=0.4, t_latent=None if couple else 0.25, couple=couple)
+    steep = spec.bb_ca.schedule.model_copy(update={"p": 6.0})
+    schedule = build_schedule(SamplerSpec(bb_ca=spec.bb_ca.model_copy(update={"schedule": steep}), partial=partial))
+    for mode in MODALITIES:
+        times = schedule.times[mode]
+        assert times.dtype == torch.float32 and len(times) == 61
+        assert torch.all(times[:-1] < 1.0) and times[-1] == 1.0
+        assert torch.isfinite(schedule.noise_rate[mode]).all()
+
+
+@pytest.mark.parametrize("start", [0.5, 0.99999])
+def test_partial_final_interval_starts_at_requested_time(start: float) -> None:
+    """Uniform partial schedules retain the requested duration even in the final lookup interval."""
+    spec = SamplerSpec()
+    uniform = spec.bb_ca.model_copy(
+        update={
+            "schedule": ScheduleSpec(mode="uniform"),
+            "step": spec.bb_ca.step.model_copy(update={"sampling_mode": "vf"}),
+        }
+    )
+    partial = PartialStartSpec(t_backbone=start, t_latent=start)
+    schedule = build_schedule(SamplerSpec(bb_ca=uniform, local_latents=uniform, partial=partial))
+    for times in schedule.times.values():
+        assert times[0].item() == pytest.approx(start, abs=5e-8)
+        assert torch.all(times[1:] > times[:-1]) and times[-1] == 1
+        if start == 0.5:
+            assert torch.equal(times, torch.linspace(0, 1, 121)[60:])
+
+
+def test_partial_final_interval_rejects_a_tail_that_collapses_in_float32() -> None:
+    """A higher precision reference must not hide an unrepresentable integration grid."""
+    with pytest.raises(ValueError, match="partial schedule collapsed"):
+        build_schedule(_explicit(t_backbone=0.5, t_latent=0.99999999))
+
+
+def test_a_run_with_explicit_start_times_is_corrupted_to_them_and_not_to_its_first_grid_point() -> None:
+    schedule = build_schedule(_explicit(t_backbone=0.4, t_latent=0.25))
+
+    assert start_times(schedule, 0) == {"bb_ca": 0.4, "local_latents": 0.25}
+    assert float(schedule.times["bb_ca"][0]) != 0.4
+    # Later steps read the grid.
+    assert start_times(schedule, 5)["bb_ca"] == float(schedule.times["bb_ca"][5])
+
+
+def test_a_coupled_start_time_reads_the_other_modality_at_the_same_reference_step() -> None:
+    times = resolve_partial_times(_explicit(t_backbone=0.5, couple=True))
+
+    assert times["bb_ca"] == pytest.approx(0.5, abs=1e-3)
+    assert 0.0 < times["local_latents"] < 0.5
+    # Coupling from the latents goes the other way: the backbone is the one that lags behind in time.
+    from_latent = resolve_partial_times(_explicit(t_latent=times["local_latents"], couple=True))
+    assert from_latent["bb_ca"] == pytest.approx(times["bb_ca"], abs=1e-3)
+
+
+def test_a_sampler_without_explicit_start_times_carries_no_corruption_times() -> None:
+    # A sampler with no explicit times is unchanged, and carries no corruption times.
+    schedule = build_schedule(SamplerSpec())
+
+    assert schedule.corruption_times is None
+    assert float(schedule.times["bb_ca"][0]) < 0.01
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({}, "give t_backbone"),
+        ({"t_backbone": 0.4}, "needs couple"),
+        ({"t_backbone": 0.4, "t_latent": 0.3, "couple": True}, "only one"),
+        ({"t_backbone": 1.0}, "less than 1"),
+    ],
+)
+def test_explicit_start_times_are_validated(kwargs: dict, message: str) -> None:
+    with pytest.raises(ValidationError, match=message):
+        PartialStartSpec(**kwargs)
+
+
+def test_explicit_start_times_exclude_inverse_folding() -> None:
+    with pytest.raises(ValidationError, match="inverse_folding"):
+        SamplerSpec(inverse_folding=True, partial=PartialStartSpec(t_backbone=0.4, t_latent=0.3))
+
+
+def _shipped_nim_sampler() -> SamplerSpec:
+    """The step settings the RFD4 NIM pins: less noise, a later ODE switch, and no scaled-score drift."""
+    step = {"sampling_mode": "vf_tsr", "t_lim_ode": 0.98, "tsr_scaled_score_drift": False}
+    base = SamplerSpec()
+    return SamplerSpec(
+        bb_ca=base.bb_ca.model_copy(
+            update={"step": base.bb_ca.step.model_copy(update={**step, "sc_scale_noise": 0.3})}
+        ),
+        local_latents=base.local_latents.model_copy(
+            update={
+                "step": base.local_latents.step.model_copy(update={**step, "sc_scale_noise": 0.1, "tsr_sigma": 8.0})
+            }
+        ),
+    )
+
+
+def test_a_sampler_without_scaled_score_drift_divides_the_noise_rate_by_the_ratio_once() -> None:
+    from bionemo_ir.models.rfproteina.components.sampler import tsr_ratio
+
+    released, shipped = build_schedule(SamplerSpec()), build_schedule(_shipped_nim_sampler())
+
+    times = released.times["bb_ca"][:-1]
+    ratio = tsr_ratio(times, 16.0, 3.0)
+    assert torch.allclose(shipped.noise_rate["bb_ca"], released.noise_rate["bb_ca"] * ratio, rtol=1e-5)
+    # The time grids do not depend on the noise law.
+    assert torch.equal(shipped.times["bb_ca"], released.times["bb_ca"])
+
+
+def test_step_settings_reach_the_simulation_config() -> None:
+    from bionemo_ir.models.rfproteina.components.sampler import simulation_config_from_sampler
+
+    config = simulation_config_from_sampler(_shipped_nim_sampler())
+
+    assert config.bb_ca.step.sc_scale_noise == 0.3
+    assert config.bb_ca.step.t_lim_ode == 0.98
+    assert config.bb_ca.step.tsr_scaled_score_drift is False
+    assert config.local_latents.step.tsr_sigma == 8.0
+    assert simulation_config_from_sampler(SamplerSpec()).bb_ca.step.tsr_scaled_score_drift is True
+
+
+def test_the_two_tsr_noise_laws_exclude_each_other() -> None:
+    from bionemo_ir.models.rfproteina.components.sampler import StepSpec
+
+    with pytest.raises(ValidationError, match="exclusive"):
+        StepSpec(tsr_matched_noise=True)
+    assert StepSpec(tsr_matched_noise=True, tsr_scaled_score_drift=False).tsr_matched_noise
+
+
+def test_a_coupled_start_time_short_of_the_clean_endpoint_stays_short_of_it() -> None:
+    times = resolve_partial_times(_explicit(t_backbone=0.99999999, couple=True))
+
+    assert times["bb_ca"] == 0.99999999
+    assert all(time < 1.0 for time in times.values())

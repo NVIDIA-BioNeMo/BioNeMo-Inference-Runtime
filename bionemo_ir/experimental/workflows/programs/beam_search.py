@@ -157,7 +157,7 @@ class BeamSearch(Program):
     lookahead rollout to the end of the plan, or when ``lookahead=False`` (``use_clean_prediction``)
     on the engine's clean prediction (``readout(..., what="clean")``). Rewards are clipped,
     normalized, weighted into ``search.reward``, and the best ``beam_width`` children form the next
-    beam.
+    beam. Equal scores prefer the lower branch index, then the lower parent rank.
 
     A checkpoint at the schedule end (``num_steps``) is optional. When omitted, every survivor of
     the last configured checkpoint finishes once without additional branching or selection (and
@@ -200,7 +200,14 @@ class BeamSearch(Program):
         save_states_dir: Optional directory where surviving beam states are saved as ``.pt`` files
             after each non-final checkpoint (requires ``engine.dump_state``).
         resume_from: Optional path to a saved checkpoint state ``.pt`` file to resume beam search
-            from (mutually exclusive with ``partial_t``; requires ``engine.load_state``).
+            from (mutually exclusive with ``partial_t``; requires ``engine.load_state``). One path is
+            cloned into every beam slot. A sequence of exactly ``beam_width`` paths gives each slot its
+            own state, so a beam chosen elsewhere resumes as chosen.
+        export_children: Stop at the first checkpoint the run reaches, before pruning. Every child
+            (``n_branch`` per kept state, in rank order) is scored as usual and returned, and its state is
+            saved to ``save_states_dir`` (required) as ``{task}_step{step}_child{i}.pt``. The paths, in
+            candidate order, are ``info["exported_states"]["paths"]``. A caller that ranks the children itself
+            passes the chosen ones back through ``resume_from``.
         engine_name: Named engine slot to drive when multiple engines are supplied.
     """
 
@@ -216,7 +223,8 @@ class BeamSearch(Program):
         save_criteria: Mapping[str, ThresholdSpec | Mapping[str, Any]] | None = None,
         partial_t: float | None = None,
         save_states_dir: str | Path | None = None,
-        resume_from: str | Path | None = None,
+        resume_from: str | Path | Sequence[str | Path] | None = None,
+        export_children: bool = False,
         engine_name: str | None = None,
     ) -> None:
         if isinstance(beam_width, bool) or beam_width < 1 or isinstance(n_branch, bool) or n_branch < 1:
@@ -225,6 +233,22 @@ class BeamSearch(Program):
             raise ValueError("save_criteria requires save_rollouts=True")
         if partial_t is not None and resume_from is not None:
             raise ValueError("partial_t and resume_from are mutually exclusive")
+        if export_children and save_states_dir is None:
+            raise ValueError("export_children requires save_states_dir")
+        self.resume_from: Path | list[Path] | None = None
+        if isinstance(resume_from, str | Path):
+            if not resume_from:
+                raise ValueError("resume_from requires a non-empty path")
+            self.resume_from = Path(resume_from)
+        elif resume_from is not None:
+            if any(not path for path in resume_from):
+                raise ValueError("resume_from requires non-empty paths")
+            self.resume_from = [Path(path) for path in resume_from]
+            if len(resume_from) != beam_width:
+                raise ValueError(
+                    f"resume_from names {len(resume_from)} states and the beam is {beam_width} wide; "
+                    "give one path, or one per beam slot"
+                )
         if partial_t is not None and (
             isinstance(partial_t, bool) or not math.isfinite(partial_t) or not 0.0 <= partial_t < 1.0
         ):
@@ -243,7 +267,7 @@ class BeamSearch(Program):
         self.save_criteria = coerce_thresholds(save_criteria) if save_criteria is not None else {}
         self.partial_t = None if partial_t is None else float(partial_t)
         self.save_states_dir = None if save_states_dir is None else Path(save_states_dir)
-        self.resume_from = None if resume_from is None else Path(resume_from)
+        self.export_children = export_children
         self.engine_name = engine_name
         self.requires = Capabilities(
             segmentable=True,
@@ -317,21 +341,31 @@ class BeamSearch(Program):
             )
         return method
 
-    def _load_resumed_state(self, engine: Engine, path: Path) -> tuple[State, Any]:
+    def _load_resumed_states(self, engine: Engine) -> list[tuple[State, Any]]:
+        """One ``(state, step)`` per beam slot: the one saved state repeated, or each slot's own."""
         load_state = self._require_engine_method(engine, "load_state", "resume_from")
-        payload = torch.load(path, map_location="cpu", weights_only=True)
-        resumed = load_state(payload)
-        start = getattr(resumed, "step", None)
-        if start is None and isinstance(payload, Mapping):
-            start = payload.get("step")
-        return resumed, start
+        paths = self.resume_from if isinstance(self.resume_from, list) else [self.resume_from] * self.beam_width
+        loaded: dict[Path, tuple[State, Any]] = {}
+        for path in paths:
+            if path in loaded:
+                continue
+            payload = torch.load(path, map_location="cpu", weights_only=True)
+            resumed = load_state(payload)
+            start = getattr(resumed, "step", None)
+            if start is None and isinstance(payload, Mapping):
+                start = payload.get("step")
+            loaded[path] = (resumed, start)
+        steps = {loaded[path][1] for path in paths}
+        if len(steps) > 1:
+            raise ValueError(f"resumed states sit at different steps {sorted(map(str, steps))}; a beam has one step")
+        return [loaded[path] for path in paths]
 
     def run(
         self, tasks: Sequence[Task], engines: EngineInput, scorers: Mapping[str, Scorer], rng: RngPlan
     ) -> list[CandidateSet]:
         """Return, per task, the final beam, best first, plus saved rollouts, and children scored."""
         engine = resolve_engine(engines, self.engine_name)
-        resumed = self._load_resumed_state(engine, self.resume_from) if self.resume_from is not None and tasks else None
+        resumed = self._load_resumed_states(engine) if self.resume_from is not None and tasks else None
         return [self._search(task, engine, scorers, rng, resumed=resumed) for task in tasks]
 
     def _initial_beam(
@@ -343,24 +377,28 @@ class BeamSearch(Program):
         steps: list[int],
         rng: RngPlan,
         *,
-        resumed: tuple[State, Any] | None = None,
+        resumed: list[tuple[State, Any]] | None = None,
     ) -> tuple[list[_Beam], int, list[int], dict[str, Any]]:
         """Initialize the beam from noise, partial corruption, or a saved checkpoint state."""
         num_steps = plan.num_steps
         info: dict[str, Any] = {}
         active_steps = steps
         if self.resume_from is not None:
-            resumed_state, start = (
-                resumed if resumed is not None else self._load_resumed_state(engine, self.resume_from)
-            )
+            slots = resumed if resumed is not None else self._load_resumed_states(engine)
+            start = slots[0][1]
             if isinstance(start, bool) or not isinstance(start, int) or not 0 <= start < num_steps:
                 raise ValueError(f"resumed state step must be an integer in [0, {num_steps}), got {start!r}")
             active_steps = [step for step in steps if step > start]
-            info["resumed_from"] = str(self.resume_from)
+            info["resumed_from"] = (
+                [str(path) for path in self.resume_from]
+                if isinstance(self.resume_from, list)
+                else str(self.resume_from)
+            )
             info["start_step"] = start
+            states = (state for state, _ in slots)
 
             def make_mode() -> InitMode:
-                return InitMode("given", given=resumed_state.clone())
+                return InitMode("given", given=next(states).clone())
         elif self.partial_t is not None:
             start = plan.step_at(self.partial_t)
             if start >= num_steps:
@@ -388,14 +426,14 @@ class BeamSearch(Program):
         return beam, start, active_steps, info
 
     def _save_beam_states(
-        self, task_id: str, engine: Engine, beam: Sequence[_Beam], step: int, save_dir: Path
+        self, task_id: str, engine: Engine, beam: Sequence[_Beam], step: int, save_dir: Path, *, stem: str = "beam"
     ) -> list[str]:
         dump_state = self._require_engine_method(engine, "dump_state", "save_states_dir")
         save_dir.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id) or "task"
         paths: list[str] = []
         for rank, member in enumerate(beam):
-            out_path = save_dir / f"{safe_id}_step{step}_beam{rank}.pt"
+            out_path = save_dir / f"{safe_id}_step{step}_{stem}{rank}.pt"
             torch.save(dump_state(member.state), out_path)
             paths.append(str(out_path))
         return paths
@@ -407,7 +445,7 @@ class BeamSearch(Program):
         scorers: Mapping[str, Scorer],
         rng: RngPlan,
         *,
-        resumed: tuple[State, Any] | None = None,
+        resumed: list[tuple[State, Any]] | None = None,
     ) -> CandidateSet:
         prepared = engine.prepare(task.batch)
         plan = engine.plan(task)
@@ -415,6 +453,7 @@ class BeamSearch(Program):
         steps = self._validate_against_plan_and_scorers(num_steps, scorers)
 
         beam, start, active_steps, info = self._initial_beam(task, engine, prepared, plan, steps, rng, resumed=resumed)
+        rng = rng.for_search(start, active_steps)
         considered, kept, saved_rollouts = 0, [], []
         for k, end in enumerate(active_steps):
             cp = self.checkpoints[end]
@@ -432,11 +471,18 @@ class BeamSearch(Program):
             scored, selection_scores = self._score_candidates(scored, cp)
             considered += len(scored)
 
-            parents = self.selector.select(
-                selection_scores,
+            if self.export_children:
+                return self._export(task, engine, children, scored, end, num_steps, considered, info)
+
+            # Expansion and scoring visit each parent's children together. Upstream flattens the
+            # score matrix by branch first, so present that order to the stable top-k selector.
+            order = [i for branch in range(branch_count) for i in range(branch, len(scored), branch_count)]
+            selected = self.selector.select(
+                [selection_scores[i] for i in order],
                 None,
                 rng.context(task.task_id, k, "select"),
             )
+            parent_indices = [order[i] for i in selected.indices]
 
             if cp.continuation_criteria:
                 passes = evaluate_thresholds(
@@ -444,14 +490,14 @@ class BeamSearch(Program):
                     cp.continuation_criteria,
                     context=f"continuation_criteria at step {end}",
                 )
-                continuing = any(passes[idx] for idx in parents.indices)
+                continuing = any(passes[idx] for idx in parent_indices)
             else:
                 continuing = True
 
             if continuing and not any(math.isfinite(score) for score in selection_scores):
                 raise ValueError(f"No finite rewards at checkpoint step {end} for task {task.task_id!r}")
 
-            survivor_indices = set(parents.indices) if end == num_steps else set()
+            survivor_indices = set(parent_indices) if end == num_steps else set()
             if self.save_rollouts and (end == num_steps or cp.lookahead):
                 save_mask = (
                     evaluate_thresholds(
@@ -480,12 +526,12 @@ class BeamSearch(Program):
                 return CandidateSet(task.task_id, saved_rollouts, considered=considered, info=info)
 
             if end != num_steps:
-                beam = [children[i] for i in parents.indices]
+                beam = [children[i] for i in parent_indices]
                 if self.save_states_dir is not None:
                     info.setdefault("saved_states", {})[end] = self._save_beam_states(
                         task.task_id, engine, beam, end, self.save_states_dir
                     )
-            kept = [scored[i] for i in parents.indices]
+            kept = [scored[i] for i in parent_indices]
             del children, scored
             start = end
 
@@ -509,6 +555,25 @@ class BeamSearch(Program):
             considered += len(kept)
 
         return CandidateSet(task.task_id, [*kept, *saved_rollouts], considered=considered, info=info)
+
+    def _export(
+        self,
+        task: Task,
+        engine: Engine,
+        children: Sequence[_Beam],
+        scored: list[Candidate],
+        end: int,
+        num_steps: int,
+        considered: int,
+        info: dict[str, Any],
+    ) -> CandidateSet:
+        """Return every scored child, unpruned, with each one's state saved for a later ``resume_from``."""
+        if end == num_steps:
+            raise ValueError(f"export_children needs a checkpoint before the plan's end {num_steps}, got {end}")
+        assert self.save_states_dir is not None  # checked in the constructor
+        paths = self._save_beam_states(task.task_id, engine, children, end, self.save_states_dir, stem="child")
+        info["exported_states"] = {"step": end, "paths": paths}
+        return CandidateSet(task.task_id, list(scored), considered=considered, info=info)
 
     def _score_candidates(
         self, candidates: Sequence[Candidate], cp: BeamCheckpoint
@@ -550,12 +615,7 @@ class BeamSearch(Program):
     ) -> tuple[list[_Beam], list[Candidate]]:
         total_children = len(beam) * branch_count
         stack_fn = getattr(type(beam[0].state), "stack", None) if beam else None
-        if (
-            total_children > 1
-            and engine.capabilities.batched
-            and callable(stack_fn)
-            and getattr(rng, "mode", None) != "compat"
-        ):
+        if total_children > 1 and engine.capabilities.batched and callable(stack_fn) and rng.mode == "keyed":
             return self._expand_batched(
                 task, engine, prepared, beam, stack_fn, k, start, end, num_steps, branch_count, rng, cp
             )

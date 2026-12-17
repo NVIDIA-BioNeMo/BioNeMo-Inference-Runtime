@@ -1098,12 +1098,38 @@ _OTHER_CHEM_TYPE = "OTHER"
 #: Three-letter names of the twenty standard amino acids.
 STANDARD_AMINO_ACIDS: tuple[str, ...] = tuple(sorted(_ROWS))
 
+
+def default_formal_charges(res_name: np.ndarray, atom_name: np.ndarray) -> np.ndarray:
+    """Return the formal charge each atom has in its component, for a file that states none.
+
+    A residue of the twenty gives its atom the charge of the component, such as ``+1`` on the ``NZ`` of a lysine. Any
+    other residue and any atom the component does not list has none.
+
+    Args:
+        res_name: Residue name for each atom in input order.
+        atom_name: Atom names aligned with the residue names.
+
+    Returns:
+        One integer charge per input atom.
+    """
+    names, atoms = np.asarray(res_name, dtype=str), np.asarray(atom_name, dtype=str)
+    charge = np.zeros(len(names), dtype=np.int64)
+    for residue in np.unique(names).tolist():
+        if residue not in _ROWS:
+            continue
+        table = {atom.name: atom.charge for atom in standard_component(residue).atoms}
+        for position in np.flatnonzero(names == residue).tolist():
+            charge[position] = table.get(str(atoms[position]), 0)
+    return charge
+
+
 __all__ = [
     "ONE_LETTER",
     "STANDARD_AMINO_ACIDS",
     "Component",
     "ComponentAtom",
     "ComponentBond",
+    "default_formal_charges",
     "dictionary_component",
     "standard_component",
 ]

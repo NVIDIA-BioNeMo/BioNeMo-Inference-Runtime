@@ -97,6 +97,9 @@ all = [
   "kalign-python==3.6.0",
   "scipy>=1.13.1,<2",
   "gemmi==0.7.5",  # First release with cp313/cp314 and aarch64 wheels; README links its source.
+  # Optional interchain and accessibility metrics in data/tools/atomworks_metrics.py import AtomWorks
+  # lazily. The core install provides both transforms without the ML extra (numba).
+  "atomworks>=3.0.4,<4",
 ]
 
 # Rendered as the sidebar links on the PyPI project page, which is built from

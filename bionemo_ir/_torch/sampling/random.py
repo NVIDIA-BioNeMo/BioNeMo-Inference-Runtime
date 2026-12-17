@@ -24,6 +24,24 @@ from contextvars import ContextVar
 import torch
 
 _GENERATOR: ContextVar[torch.Generator | None] = ContextVar("bionemo_ir_generator", default=None)
+_PERMUTATION_GENERATOR: ContextVar[torch.Generator | None] = ContextVar(
+    "bionemo_ir_permutation_generator", default=None
+)
+
+
+@contextmanager
+def use_permutation_generator(generator: torch.Generator | None) -> Iterator[None]:
+    """Draw the feature permutations of this scope from ``generator`` instead of the rollout stream.
+
+    A host whose reference draws noise and permutations from two streams, as a service does that seeds the process-wide
+    generator for its permutations and passes the sampler its own, needs the two apart: with one stream every
+    permutation moves the noise that follows it. ``None`` leaves the permutations on the rollout stream.
+    """
+    token = _PERMUTATION_GENERATOR.set(generator)
+    try:
+        yield
+    finally:
+        _PERMUTATION_GENERATOR.reset(token)
 
 
 @contextmanager
@@ -51,9 +69,12 @@ def randperm(
     Args:
         n: Number of elements in the permutation.
         device: Device on which to draw.
-        generator: Stream overriding the scoped generator; None uses the scope, then the device default.
+        generator: Stream overriding the scoped generator; None uses the permutation stream of the scope, then the
+            rollout stream, then the device default.
     """
-    return torch.randperm(n, device=device, generator=generator if generator is not None else _GENERATOR.get())
+    if generator is None:
+        generator = _PERMUTATION_GENERATOR.get() or _GENERATOR.get()
+    return torch.randperm(n, device=device, generator=generator)
 
 
 def randn(

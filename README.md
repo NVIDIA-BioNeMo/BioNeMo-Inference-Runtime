@@ -195,7 +195,9 @@ every listed template.
   model's trunk recycle, diffusion step, and confidence Pairformer (OpenFold2:
   trunk recycle only) for inputs up to 1024 tokens, or 2048 for the diffusion
   step on GPUs with at least 64 GiB; larger inputs run those regions eagerly.
-  The results below were measured 2026-10-14.
+  OpenFold3 and Protenix use BioIR's default `frame_reuse_period="auto"`, while
+  Boltz-2 runs exact (`frame_reuse_period=0`). The results below were measured
+  2026-12-16 on BioIR 0.3.0.
 - OSS runs its own inference script: eager always, plus `torch.compile` when it
   passes a dynamic-shape probe.
 - Runtime knobs match on both sides — 200 sampling steps, 3 or 5 diffusion
@@ -207,18 +209,18 @@ every listed template.
 
 <!-- BEGIN generated: benchmark summary -->
 
-| Model                           | H100          | H200          |
-| ------------------------------- | ------------- | ------------- |
-| Boltz-2                         | 3.81x / 6.35x | 4.33x / 6.19x |
-| OpenFold3                       | 6.27x / 8.20x | 5.63x / 7.93x |
-| OpenFold2 / AlphaFold2 monomer  | 6.08x / 5.70x | 5.98x / 6.02x |
-| OpenFold2 / AlphaFold2 multimer | 5.27x / 6.03x | 5.25x / 6.09x |
-| Protenix                        | — / 5.37x     | — / 5.03x     |
+| Model                           | H100            | H200            |
+| ------------------------------- | --------------- | --------------- |
+| Boltz-2                         | 4.83x / 8.44x   | 4.68x / 7.58x   |
+| OpenFold3                       | 7.94x / 11.15x  | 7.34x / 10.48x  |
+| OpenFold2 / AlphaFold2 monomer  | 13.73x / 13.51x | 12.56x / 12.80x |
+| OpenFold2 / AlphaFold2 multimer | 6.06x / 6.99x   | 5.84x / 6.85x   |
+| Protenix                        | — / 6.62x       | — / 6.05x       |
 
-Geomean speedup, `vs OSS torch.compile / vs OSS PyTorch eager`; above 1 favours
-BioIR. Protenix has no `torch.compile` path. Twelve GPUs, per-model accuracy
-and peak memory, and how to reproduce any of it:
-[`docs/ref/benchmark.md`](docs/ref/benchmark.md).
+Geomean speedup, `vs OSS torch.compile / vs OSS PyTorch eager`; above 1 favors
+BioIR. Protenix has no `torch.compile` path. Sixteen GPUs (including Blackwell
+and Vera Rubin), per-model accuracy and peak memory, RFProteína results, and
+how to reproduce any of it: [`docs/ref/benchmark.md`](docs/ref/benchmark.md).
 
 <!-- END generated: benchmark summary -->
 

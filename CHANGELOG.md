@@ -25,24 +25,29 @@ candidates are not listed.
   upper bounds now allow `biotite` 2.x and `cuEquivariance` 0.14.0, and the
   unused `datasets` dependency is removed.
 
-### Breaking Changes
+### Installation and Default Behavior Changes
+
+Existing customer Python API calls remain compatible. The changes below affect
+only package installation for data-pipeline users and default sampler settings
+on Protenix and OpenFold3:
 
 - **Model-only base install.** `pip install bionemo-ir` now installs only the
-  models. Running the data pipelines (input parsing, featurization, Ray
-  serving, and CIF output) requires `pip install "bionemo-ir[all]"`, which
-  installs the same packages a plain install previously pulled.
-  `bionemo-ir[core]` names the model-only install explicitly. Without the
-  `all` extra, importing a pipeline module fails with an error naming the
-  install command, so images and scripts that run data pipelines must switch
-  to `bionemo-ir[all]`.
+  models; model-only callers need no changes. Running the data pipelines
+  (input parsing, featurization, Ray serving, and CIF output) requires
+  `pip install "bionemo-ir[all]"`, which installs the same packages a plain
+  install previously pulled. `bionemo-ir[core]` names the model-only install
+  explicitly. Without the `all` extra, importing a pipeline module fails with
+  an error naming the install command, so container images and install scripts
+  that run data pipelines must switch to `bionemo-ir[all]` (application Python
+  code does not change).
 - **Prediction reuse by default.** `frame_reuse_period` now defaults to
-  `"auto"` on Protenix and OpenFold3. At 100, 150, 200, and 400 sampling
-  steps, both models reuse predictions with period 4 in the churn-free tail
-  and run exact at all other step counts. Because default outputs at those
-  step counts change, set `frame_reuse_period = 0` to restore the exact
-  sampler bit for bit.
+  `"auto"` on Protenix and OpenFold3. Existing API calls continue to work
+  without code changes; at 100, 150, 200, and 400 sampling steps, both models
+  reuse predictions with period 4 in the churn-free tail and run exact at all
+  other step counts. Because default outputs at those step counts change, set
+  `frame_reuse_period = 0` to restore the exact sampler bit for bit.
 
-### Performance
+### Performance Improvements
 
 - **Vera Rubin acceleration.** Folding and design models run fused GPU paths
   tuned for Vera Rubin across triangle attention, pair-biased attention,
@@ -116,7 +121,7 @@ candidates are not listed.
   buckets stay inside the native trunk, so seeds that came from the older
   bucket-padded path can produce different outputs.
 
-### Performance
+### Performance Improvements
 
 - **RFProteína sampling.** On an H200 with 60 steps and 180 trunk passes,
   BioIR is faster than the compiled backend in every configuration we
@@ -142,7 +147,7 @@ candidates are not listed.
   `structure_pairformer` now raise `ValueError`; use the enclosing
   region's role or path instead.
 
-### Performance
+### Performance Improvements
 
 - **Protenix sampling.** An optional frame-reuse mode skips some denoiser
   evaluations during a 200-step rollout. It is off by default and is an
@@ -184,7 +189,7 @@ candidates are not listed.
   conditioning from the coordinate group. A motif supplied only as
   internal coordinates is no longer dropped.
 
-### Performance
+### Performance Improvements
 
 - **Folding replay.** For inputs up to 1024 tokens, Boltz-2, OpenFold3,
   and Protenix record one trunk recycle, one diffusion step, and the

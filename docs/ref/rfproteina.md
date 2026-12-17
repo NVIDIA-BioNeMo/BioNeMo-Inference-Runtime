@@ -391,8 +391,10 @@ start from an existing structure exercise a component this evidence does not
 cover.
 
 **End-to-end latency.** Reported in [Benchmarks](benchmark.md#rfproteína),
-measured in milliseconds per sampling step across thirty sequence lengths,
-together with the memory profile and the caveats that go with both.
+measured as complete design time across 15 sequence lengths (128 to 1,024
+residues) on sixteen GPUs (batch sizes 1, 2, and 4 on GPUs with at least 79 GiB
+of memory; batch size 1 on smaller GPUs and GB10), together with peak allocated
+memory and architecture-specific caveats.
 
 **Earlier design-quality benchmark.** Three unconditional monomer inputs with 50
 replicates each give 150 designs per implementation, with zero failures on both

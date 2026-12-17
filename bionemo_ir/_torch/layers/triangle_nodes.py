@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -28,6 +30,7 @@ from bionemo_ir._torch.utils import CHUNK_REGISTRY, TRIANGLE_ATTENTION, ChunkPol
 from bionemo_ir._torch.utils.common import defer_weight_fold, defer_weight_folds
 from bionemo_ir.dsl_kernels.triton.fused_layer_norm_transpose import layer_norm_transpose
 from bionemo_ir.dsl_kernels.triton.ln_pair_bias import LNPairBias
+from bionemo_ir.logger import logger
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
 from ..attention_backend import AttentionMetadata
@@ -39,7 +42,13 @@ from ..custom_ops.dual_gemm_x0_x1 import (
 )
 from ..custom_ops.dual_gemm_x_x import _invoke_cute_dual_gemm_x_x, _invoke_vanilla_dual_gemm_x_x, get_dual_gemm_x_x_op
 from ..custom_ops.dual_gemm_x_x.ops import _invoke_cute_dual_gemm_x_x_masked
-from ..custom_ops.trimul_kf_k1 import TrimulKFInputFold, TrimulKFK1Op, fold_input_weights, get_trimul_kf_k1_op
+from ..custom_ops.trimul_kf_k1 import (
+    TrimulKFInputFold,
+    TrimulKFK1Op,
+    e4m3_ab_scales,
+    fold_input_weights,
+    get_trimul_kf_k1_op,
+)
 from ..custom_ops.trimul_kf_k1.ops import valid_row_lengths
 from ..custom_ops.trimul_kf_k2 import TrimulKFK2Op, get_trimul_kf_k2_op
 from ..custom_ops.trimul_kf_k3 import TrimulKFK3Op, TrimulKFOutputFold, fold_output_weights, get_trimul_kf_k3_op
@@ -58,6 +67,15 @@ _GEMM_TOKEN_ALIGN = 8
 class TriangleAttentionNodeType(IntEnum):
     STARTING = 0
     ENDING = 1
+
+
+@functools.cache
+def _warn_missing_e4m3_images(sm_version: int, C: int, D: int) -> None:
+    """Say once per shape that the configs name E4M3 a/b planes this build cannot run, so the chain keeps bf16."""
+    logger.warning(
+        f"TriMul KF on SM{sm_version}, C={C}, D={D}: the configs name E4M3 a/b planes, but this build lacks their "
+        "K1 or K2 images; the chain runs bf16 planes"
+    )
 
 
 class TriangleMultiplicationNodeType(IntEnum):
@@ -316,6 +334,14 @@ def _refold_after_load_state_dict(node: "TriangleMultiplicationNode", *args: obj
     node.post_load_weights()
 
 
+class _KFFolds(NamedTuple):
+    """Weights from one load on one device. Invalidate both input precisions together."""
+
+    bf16: TrimulKFInputFold
+    output: TrimulKFOutputFold
+    e4m3: TrimulKFInputFold | None
+
+
 class TriangleMultiplicationNode(nn.Module):
     def __init__(
         self,
@@ -333,6 +359,7 @@ class TriangleMultiplicationNode(nn.Module):
         align_contraction_tokens: bool = True,
         pad_tokens: bool = False,
         norm_bias: bool = True,
+        enable_fp8: bool = False,
     ):
         """Triangle multiplication node.
 
@@ -354,6 +381,8 @@ class TriangleMultiplicationNode(nn.Module):
             norm_bias: Whether the input and output LayerNorms learn a bias.
                 False for checkpoints trained without one, which would
                 otherwise load a bias the weights do not carry.
+            enable_fp8: Allow K1 and K2 to exchange E4M3 planes where both
+                kernels support them. K2 still writes a BF16 product for K3.
         """
         super().__init__()
         if hidden_dim is None:
@@ -362,6 +391,7 @@ class TriangleMultiplicationNode(nn.Module):
             bias_flags = {"p_in": False, "g_in": False, "p_out": False, "g_out": False}
         self.dtype = dtype
         self.high_precision = high_precision
+        self.enable_fp8 = enable_fp8
         self.mean_normalization = mean_normalization
         self.pair_mask_left_aligned = pair_mask_left_aligned
         self.align_contraction_tokens = align_contraction_tokens
@@ -411,7 +441,7 @@ class TriangleMultiplicationNode(nn.Module):
         self._ops_device = torch.cuda.current_device() if torch.cuda.is_available() else None
         self._select_dual_gemms(self._ops_device)
         self._kf_ops: tuple[TrimulKFK1Op, TrimulKFK2Op, TrimulKFK3Op] | None = None
-        self._kf_folds: tuple[TrimulKFInputFold, TrimulKFOutputFold] | None = None
+        self._kf_folds: _KFFolds | None = None
         self.set_token_padding(pad_tokens)
         self.register_load_state_dict_post_hook(_refold_after_load_state_dict)
 
@@ -488,6 +518,11 @@ class TriangleMultiplicationNode(nn.Module):
         """
         return self._kf_ops is not None
 
+    @property
+    def _kf_e4m3_fold(self) -> TrimulKFInputFold | None:
+        """The optional scaled fold, absent until both input precisions are ready."""
+        return None if self._kf_folds is None else self._kf_folds.e4m3
+
     def set_token_padding(self, enabled: bool) -> None:
         """Set whether the owning model pads token axes to multiples of 8.
 
@@ -512,7 +547,7 @@ class TriangleMultiplicationNode(nn.Module):
             return None
         outgoing = self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING
         ops = (
-            get_trimul_kf_k1_op(self.dtype, self.dim, self.hidden_dim),
+            get_trimul_kf_k1_op(self.dtype, self.dim, self.hidden_dim, allow_e4m3=self.enable_fp8),
             get_trimul_kf_k2_op(self.dtype, self.hidden_dim, outgoing),
             get_trimul_kf_k3_op(self.dtype, self.dim, self.hidden_dim),
         )
@@ -529,48 +564,50 @@ class TriangleMultiplicationNode(nn.Module):
         for the scope to exit. The LayerNorms may still be on the CPU
         then; the fold reads every weight on ``device``. The input fold is
         centred where K1 drops the LayerNorm mean term
-        (``TrimulKFK1Op.centred``).
+        (``TrimulKFK1Op.centred``). When the model opts in and both K1 and
+        K2 support E4M3 planes, the node also keeps a second input fold
+        whose projection rows carry the planes' per-channel scales
+        (``e4m3_ab_scales``).
         """
+        self._kf_folds = None
         projections = (self.p_in, self.g_in, self.p_out, self.g_out)
         if self._kf_ops is None or not all(layer._weights_created for layer in projections):
-            self._kf_folds = None
             return
         if any(
             layer.weight.is_meta or isinstance(layer.weight, FakeTensor)
             for layer in (*projections, self.norm_in, self.norm_out)
         ):
-            self._kf_folds = None
             return
         if device is None:
             if defer_weight_fold(self, self._prepare_kf_weights):
-                self._kf_folds = None
                 return
             device = self.p_in.weight.device
 
         def on(weight: torch.Tensor | None) -> torch.Tensor | None:
             return None if weight is None else weight.to(device)
 
-        self._kf_folds = (
-            fold_input_weights(
-                on(self.norm_in.weight),
-                on(self.norm_in.bias),
-                on(self.p_in.weight),
-                on(self.g_in.weight),
-                on(self.p_in.bias),
-                on(self.g_in.bias),
-                centred=self._kf_ops[0].centred,
-            ),
-            fold_output_weights(
-                on(self.norm_out.weight),
-                on(self.norm_out.bias),
-                on(self.norm_in.weight),
-                on(self.norm_in.bias),
-                on(self.p_out.weight),
-                on(self.g_out.weight),
-                on(self.p_out.bias),
-                on(self.g_out.bias),
-            ),
+        k1, k2, _ = self._kf_ops
+        norm = on(self.norm_in.weight), on(self.norm_in.bias)
+        proj, bias = on(self.p_in.weight), on(self.p_in.bias)
+        inputs = (*norm, proj, on(self.g_in.weight), bias, on(self.g_in.bias))
+        centred = k1.centred
+        bf16 = fold_input_weights(*inputs, centred=centred)
+        e4m3 = None
+        if k1.runs_e4m3 and k2.runs_e4m3:
+            scale = e4m3_ab_scales(*norm, proj, bias)
+            e4m3 = fold_input_weights(*inputs, centred=centred, ab_scale=scale)
+        elif k1.offers_e4m3 and k2.offers_e4m3:
+            _warn_missing_e4m3_images(k2.backend.sm_version, k1.C, k1.D)
+        output = fold_output_weights(
+            on(self.norm_out.weight),
+            on(self.norm_out.bias),
+            *norm,
+            on(self.p_out.weight),
+            on(self.g_out.weight),
+            on(self.p_out.bias),
+            on(self.g_out.bias),
         )
+        self._kf_folds = _KFFolds(bf16, output, e4m3)
 
     def post_load_weights(self) -> None:
         """Refold the KF chain's weights from the loaded ones."""
@@ -601,7 +638,7 @@ class TriangleMultiplicationNode(nn.Module):
         if not k1.accepts(x, seqlen):
             return None
         folds = self._kf_folds
-        if folds is None or folds[0].device != x.device:
+        if folds is None or folds.bf16.device != x.device:
             with torch.cuda.device(x.device):
                 self._prepare_kf_weights(x.device)
                 folds = self._kf_folds
@@ -610,18 +647,20 @@ class TriangleMultiplicationNode(nn.Module):
                 if torch.cuda.is_current_stream_capturing():
                     # Replay fills these tensors. Do not hand them to an eager caller before then.
                     self._kf_folds = None
-        fold_in, fold_out = folds
-        a, b, stats = k1(x, seqlen, fold_in, self.eps)
-        # Where K1 pads its planes, K2 writes the product at their pitch for a K3 that reads it.
-        return k3(
-            k2(a, b, pitched=k3.reads_pitch(x.shape[1], residual)),
-            x,
-            fold_out,
-            stats,
-            self.eps,
-            residual=residual,
-            actual_seqlen=seqlen if residual else None,
-        )
+
+        n = x.shape[1]
+        fold = folds.e4m3
+        tile = k2.e4m3_tile(n) if fold is not None else None
+        transpose = tile is not None and k2.transpose_e4m3
+        selection = k1.select(n, transpose_ab=transpose)
+        if fold is None or tile is None or selection.ab_dtype != "e4m3":
+            fold, tile, transpose = folds.bf16, k2.select(n), False
+        # The node checked x and the lengths once. K1 produces exactly the physical planes K2 reads.
+        launch = selection.planes(n, fold.ab_dtype, transpose)
+        a, b, stats = k1._run_selected(x, seqlen, fold, self.eps, launch)
+        pitched = a.stride(2) != n and k3.reads_pitch(n, residual)
+        prod = k2._run_selected(a, b, tile, pitched, fold.prod_scale)
+        return k3._run_selected(prod, x, folds.output, stats, self.eps, k3.select(n), seqlen if residual else None)
 
     def _einsum_compute(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         if self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING:

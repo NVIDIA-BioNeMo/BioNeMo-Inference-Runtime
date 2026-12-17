@@ -16,18 +16,21 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+import math
 from dataclasses import dataclass, field
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from bionemo_ir._torch.utils.weight_centring import centre_rows
 from bionemo_ir.utils import get_sm_version
 
 from ._config import TrimulKFK1Selection, ab_pitch
 from .cutedsl import MAX_LAUNCH_ROWS, TrimulKFK1CuTe, TrimulKFK1Output
 
 _SUPPORTED_DTYPE = torch.bfloat16
+#: Largest finite E4M3 value.
+E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 #: Token counts must keep every channel-major row 16-byte aligned for TMA.
 TOKEN_ALIGN = 8
 # One backend per SM version, so a process that drives GPUs of different SMs gets each its own configs.
@@ -67,6 +70,10 @@ class TrimulKFInputFold:
             ``W_p @ ln_bias + p_bias``, then the same two terms of the gate.
         centred: Whether every folded row is centred (sums to about zero), as a K1 that drops the
             LayerNorm mean term needs; any K1 reads a centred fold correctly.
+        ab_scale: fp32 ``[2D]`` power-of-two scale every projection row was divided by (:func:`e4m3_ab_scales`),
+            for a K1 writing E4M3 planes, or ``None`` for bf16 planes.
+        prod_scale: fp32 ``[D]`` product of the ``a`` and ``b`` scales of every channel, which K2 multiplies
+            back into the product of E4M3 planes; ``None`` without ``ab_scale``.
     """
 
     proj: torch.Tensor
@@ -74,29 +81,43 @@ class TrimulKFInputFold:
     interleaved: torch.Tensor
     vec: torch.Tensor
     centred: bool = False
+    ab_scale: torch.Tensor | None = None
     C: int = field(init=False)
     D: int = field(init=False)
     device: torch.device = field(init=False)
+    prod_scale: torch.Tensor | None = field(init=False)
 
     def __post_init__(self) -> None:
         rows, C = self.proj.shape
         D = rows // 2
+        weights = (self.proj, self.gate, self.interleaved)
         if (
             rows != 2 * D
             or self.gate.shape != (rows, C)
             or self.interleaved.shape != (2 * rows, C)
             or self.vec.shape != (8 * D,)
             or self.vec.dtype != torch.float32
-            or any(w.dtype != _SUPPORTED_DTYPE for w in (self.proj, self.gate, self.interleaved))
-            or any(
-                not t.is_contiguous() or t.device != self.proj.device for t in (self.gate, self.interleaved, self.vec)
-            )
-            or not self.proj.is_contiguous()
+            or any(w.dtype != _SUPPORTED_DTYPE for w in weights)
+            or any(not t.is_contiguous() or t.device != self.proj.device for t in (*weights, self.vec))
         ):
             raise ValueError("TrimulKFInputFold needs the contiguous bf16 folds and fp32 terms of fold_input_weights")
+        if self.ab_scale is not None and (
+            self.ab_scale.shape != (rows,)
+            or self.ab_scale.dtype != torch.float32
+            or self.ab_scale.device != self.proj.device
+            or not self.ab_scale.is_contiguous()
+        ):
+            raise ValueError(f"TrimulKFInputFold needs a contiguous fp32 ab_scale [{rows}] beside the folds")
         object.__setattr__(self, "C", C)
         object.__setattr__(self, "D", D)
         object.__setattr__(self, "device", self.proj.device)
+        prod_scale = None if self.ab_scale is None else (self.ab_scale[:D] * self.ab_scale[D:]).contiguous()
+        object.__setattr__(self, "prod_scale", prod_scale)
+
+    @property
+    def ab_dtype(self) -> str:
+        """The planes a K1 reading this fold writes: ``e4m3`` with :attr:`ab_scale`, else ``bf16``."""
+        return "bf16" if self.ab_scale is None else "e4m3"
 
 
 def _centred_rows_bf16(w: torch.Tensor, passes: int = _CENTRE_PASSES) -> torch.Tensor:
@@ -126,6 +147,45 @@ def _centred_rows_bf16(w: torch.Tensor, passes: int = _CENTRE_PASSES) -> torch.T
     return r.contiguous()
 
 
+def pow2_ceil(x: torch.Tensor) -> torch.Tensor:
+    """The smallest power of two at least finite non-negative ``x``, elementwise in fp32, exactly; 1 where ``x``
+    is zero. No host synchronization, so a fold under graph capture records none."""
+    x = x.float()
+    # x == m * 2**e with m in [0.5, 1): a power of two has m == 0.5 and is its own ceiling
+    mantissa, exponent = torch.frexp(x)
+    exponent = torch.where(mantissa == 0.5, exponent - 1, exponent)
+    return torch.where(x == 0, torch.ones_like(x), torch.ldexp(torch.ones_like(x), exponent))
+
+
+def e4m3_ab_scales(
+    norm_in_weight: torch.Tensor,
+    norm_in_bias: torch.Tensor | None,
+    p_in_weight: torch.Tensor,
+    p_in_bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The fp32 ``[2D]`` power-of-two scale per ``a``/``b`` channel under which E4M3 planes never saturate.
+
+    A LayerNorm row has ``||(x - mean) * rstd||_2 <= sqrt(C)`` and the gate is at most 1, so channel ``c``
+    stays within ``bound_c = sqrt(C) * ||gamma * W_c||_2 + |W_c . beta| + |bias_c|``. The scale is
+    ``2**ceil(log2(bound_c / 448))``: the planes hold ``a / s`` in E4M3's range, and dividing the
+    projection rows by a power of two rounds nothing. Computed in fp32, once per fold.
+
+    Args:
+        norm_in_weight: ``[C]`` LayerNorm weight ``gamma``.
+        norm_in_bias: ``[C]`` LayerNorm bias ``beta``, or ``None``.
+        p_in_weight: ``[2D, C]`` projection weight.
+        p_in_bias: Optional ``[2D]`` projection bias.
+    """
+    gamma = norm_in_weight.float()
+    w = p_in_weight.float()
+    bound = math.sqrt(w.shape[1]) * torch.linalg.vector_norm(w * gamma, dim=-1)
+    if norm_in_bias is not None:
+        bound = bound + (w @ norm_in_bias.float()).abs()
+    if p_in_bias is not None:
+        bound = bound + p_in_bias.float().abs()
+    return pow2_ceil(bound / E4M3_MAX).contiguous()
+
+
 def fold_input_weights(
     norm_in_weight: torch.Tensor,
     norm_in_bias: torch.Tensor | None,
@@ -134,6 +194,7 @@ def fold_input_weights(
     p_in_bias: torch.Tensor | None = None,
     g_in_bias: torch.Tensor | None = None,
     centred: bool = False,
+    ab_scale: torch.Tensor | None = None,
 ) -> TrimulKFInputFold:
     """Fold the input LayerNorm, and any projection biases, into K1's weights.
 
@@ -151,13 +212,21 @@ def fold_input_weights(
         p_in_bias: Optional ``[2D]`` projection bias.
         g_in_bias: Optional ``[2D]`` gate bias.
         centred: Centre every folded row (:func:`_centred_rows_bf16`).
+        ab_scale: Optional fp32 ``[2D]`` powers of two (:func:`e4m3_ab_scales`) to divide every projection row
+            and bias by before folding, so K1 writes ``a / s`` as E4M3 planes and K2 scales the product back.
     """
     gamma = norm_in_weight.float()
     beta = torch.zeros_like(gamma) if norm_in_bias is None else norm_in_bias.float()
     rows, C = p_in_weight.shape
+    if ab_scale is not None:
+        ab_scale = ab_scale.to(device=p_in_weight.device, dtype=torch.float32).contiguous()
+        if ab_scale.shape != (rows,):
+            raise ValueError(f"fold_input_weights needs an ab_scale [{rows}], got {tuple(ab_scale.shape)}")
+        p_in_weight = p_in_weight.float() / ab_scale[:, None]
+        p_in_bias = None if p_in_bias is None else p_in_bias.float() / ab_scale
     # one pass over the projection and gate rows together: centring costs the same for twice the rows
-    scaled = torch.cat((p_in_weight, g_in_weight)).float() * gamma
-    folded = _centred_rows_bf16(scaled) if centred else scaled.to(torch.bfloat16)
+    scaled = torch.cat((p_in_weight.float(), g_in_weight.float())) * gamma
+    folded = centre_rows(scaled, _CENTRE_PASSES, _centred_rows_bf16) if centred else scaled.to(torch.bfloat16)
 
     def fold(
         folded: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None
@@ -169,9 +238,9 @@ def fold_input_weights(
 
     proj, proj_sum, proj_shift = fold(folded[:rows], p_in_weight, p_in_bias)
     gate, gate_sum, gate_shift = fold(folded[rows:], g_in_weight, g_in_bias)
-    interleaved = torch.stack((proj.view(-1, 8, C), gate.view(-1, 8, C)), dim=1).reshape(2 * rows, C)
+    pairs = torch.stack((proj.view(-1, 8, C), gate.view(-1, 8, C)), dim=1).reshape(2 * rows, C)
     vec = torch.cat((proj_sum, proj_shift, gate_sum, gate_shift)).contiguous()
-    return TrimulKFInputFold(proj, gate, interleaved, vec, centred)
+    return TrimulKFInputFold(proj, gate, pairs, vec, centred, ab_scale)
 
 
 @dataclass(frozen=True)
@@ -181,19 +250,32 @@ class TrimulKFK1Op:
     backend: TrimulKFK1CuTe
     C: int
     D: int
-    _selections: dict[int, TrimulKFK1Selection] = field(default_factory=dict, init=False, repr=False, compare=False)
+    allow_e4m3: bool = True
+    # Source and forced-CUBIN calls can support different plane layouts and dtypes on the same op.
+    _selections: dict[tuple[int, bool, bool], TrimulKFK1Selection] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
-    def select(self, n: int) -> TrimulKFK1Selection:
-        """The anchor, variant and a/b layout a call over ``n`` tokens runs: which fold it reads, whether it
-        writes stats. A layout this build cannot write falls back to dense planes."""
-        selection = self._selections.get(n)
+    def select(self, n: int, *, transpose_ab: bool = False) -> TrimulKFK1Selection:
+        """Select the K1 variant, BF16 layout and available plane dtype for ``n`` tokens.
+
+        Set ``transpose_ab`` for incoming E4M3 to check the transposed image. A missing BF16 layout
+        falls back to dense planes and a missing E4M3 image falls back to BF16.
+        """
+        key = (n, transpose_ab, self.backend.force_cubin())
+        selection = self._selections.get(key)
         if selection is None:
             selection = self.backend.select(self.C, self.D, n)
             if selection is None:
                 raise ValueError(f"trimul KF K1 ships no config for C={self.C}, D={self.D}")
-            if not self.backend.supports(self.C, self.D, selection.kernel_variant, selection.ab_layout, selection.tile):
+            variant, tile = selection.kernel_variant, selection.tile
+            if not self.backend.supports(self.C, self.D, variant, selection.ab_layout, tile):
                 selection = selection._replace(ab_layout="dense")
-            self._selections[n] = selection
+            if selection.ab_dtype == "e4m3":
+                layout = selection.planes(n, "e4m3", transpose_ab).ab_layout
+                if not self.allow_e4m3 or not self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3"):
+                    selection = selection._replace(ab_dtype="bf16")
+            self._selections[key] = selection
         return selection
 
     @property
@@ -201,6 +283,16 @@ class TrimulKFK1Op:
         """Whether a variant this op runs drops the LayerNorm mean term, so its fold must be centred
         (``fold_input_weights(..., centred=True)``)."""
         return self.backend.centred(self.C, self.D)
+
+    @property
+    def offers_e4m3(self) -> bool:
+        """Whether this op allows E4M3 planes and an anchor names them."""
+        return self.allow_e4m3 and self.backend.offers_e4m3(self.C, self.D)
+
+    @property
+    def runs_e4m3(self) -> bool:
+        """Whether this op allows E4M3 and all three layouts are available before graph capture."""
+        return self.allow_e4m3 and self.backend.runs_e4m3(self.C, self.D)
 
     def _launch_size_ok(self, batch: int, n: int) -> bool:
         planes = 1 if self.backend.chunks_batches else batch
@@ -236,45 +328,72 @@ class TrimulKFK1Op:
         return self.accepts_pair(x) and valid_row_lengths(actual_seqlen, x.device, x.shape[0] * x.shape[1])
 
     def __call__(
-        self, x: torch.Tensor, actual_seqlen: torch.Tensor, fold: TrimulKFInputFold, eps: float
+        self,
+        x: torch.Tensor,
+        actual_seqlen: torch.Tensor,
+        fold: TrimulKFInputFold,
+        eps: float,
+        *,
+        transpose_ab: bool = False,
     ) -> TrimulKFK1Output:
         """``a``, ``b`` and the row statistics K3 reads, for the variant tuned for ``x``'s token count.
 
         Args:
             x: bf16 ``[B, N, N, C]`` pair representation, ``N`` a multiple of 8.
             actual_seqlen: int32 prefix lengths, one per ``(b, i)`` row of ``x``.
-            fold: The input weights folded by :func:`fold_input_weights`, centred when :attr:`centred`.
+            fold: The input weights folded by :func:`fold_input_weights`, centred when :attr:`centred`. A fold
+                with an ``ab_scale`` makes K1 write E4M3 planes, which only a selection whose ``ab_dtype`` is
+                ``e4m3`` can.
             eps: The input LayerNorm's epsilon.
+            transpose_ab: For incoming SM90 E4M3, store i contiguously while preserving the logical
+                (i, j) indices of the returned views and the original order of K3's statistics.
 
         Returns:
-            Channel-major bf16 ``a`` and ``b`` ``[B, D, N, N]`` (views of ``[B, D, P, P]`` planes, ``P``
-            the selection's row pitch), and fp32 row statistics when the variant hands them to K3
-            (``select(N).writes_stats``), else ``None``.
+            Channel-major ``a`` and ``b`` ``[B, D, N, N]`` (views of ``[B, D, P, P]`` planes, ``P`` the
+            selection's row pitch) in bf16, or in E4M3 holding ``a / s`` for the fold's scales ``s``, and fp32
+            row statistics when the variant hands them to K3 (``select(N).writes_stats``), else ``None``.
         """
         if not self.accepts(x, actual_seqlen):
             raise ValueError(
                 f"trimul KF K1 needs a non-empty contiguous bf16 CUDA x [B, N, N, {self.C}] with N a multiple of "
                 f"{TOKEN_ALIGN} and int32 actual_seqlen [B, N] beside it"
             )
+        n = x.shape[1]
+        selection = self.select(n, transpose_ab=transpose_ab)
+        launch = selection.planes(n, fold.ab_dtype, transpose_ab)
+        planes = self._run_selected(x, actual_seqlen, fold, eps, launch)
+        if transpose_ab:
+            return TrimulKFK1Output(planes.a.mT, planes.b.mT, planes.stats)
+        return planes
+
+    def _run_selected(
+        self,
+        x: torch.Tensor,
+        actual_seqlen: torch.Tensor,
+        fold: TrimulKFInputFold,
+        eps: float,
+        launch: TrimulKFK1Selection,
+    ) -> TrimulKFK1Output:
+        """Launch on accepted inputs, keeping the planes in K2's physical order."""
         if fold.C != self.C or fold.D != self.D or fold.device != x.device:
             raise ValueError(f"trimul KF K1 needs the C={self.C}, D={self.D} fold on x's device")
-        selection = self.select(x.shape[1])
-        if selection.centred and not fold.centred:
-            raise ValueError(f"trimul KF K1 {selection.kernel_variant} needs fold_input_weights(..., centred=True)")
-        w_in, w_gate_in = (fold.interleaved, None) if selection.interleaved else (fold.proj, fold.gate)
+        if launch.centred and not fold.centred:
+            raise ValueError(f"trimul KF K1 {launch.kernel_variant} needs fold_input_weights(..., centred=True)")
+        w_in, w_gate_in = (fold.interleaved, None) if launch.interleaved else (fold.proj, fold.gate)
         if any(t.data_ptr() % 16 for t in (w_in, w_gate_in, fold.vec) if t is not None):
             raise ValueError("trimul KF K1 needs 16-byte-aligned folded weights and terms")
-        # Source compilation as well as launch must see the operand's device.
-        with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
-            return self.backend.run(x, actual_seqlen, w_in, w_gate_in, fold.vec, float(eps), selection)
+        return self.backend.run(x, actual_seqlen, w_in, w_gate_in, fold.vec, float(eps), launch)
 
 
-def get_trimul_kf_k1_op(dtype: torch.dtype | None, dim: int, hidden_dim: int) -> TrimulKFK1Op | None:
+def get_trimul_kf_k1_op(
+    dtype: torch.dtype | None, dim: int, hidden_dim: int, *, allow_e4m3: bool = True
+) -> TrimulKFK1Op | None:
     """Return K1 when this build ships it for ``(dim, hidden_dim)`` on the current GPU, else ``None``.
 
     The kernels run in bf16 on SM90, SM100, SM103, SM107 and SM120, from source in a private checkout and from
-    packaged CUBINs otherwise: a source-free build or ``CUTEDSL_FORCE_CUBIN=1`` without every image the
-    shape's configs name gets ``None`` and keeps the caller's regular path.
+    packaged CUBINs otherwise. A missing E4M3 image leaves the BF16 path available.
+    Set ``allow_e4m3=False`` to skip E4M3 image lookups and weight folding for this caller.
+    The backend is shared across models, so the precision choice belongs to the bound op.
     """
     if dtype != _SUPPORTED_DTYPE or not torch.cuda.is_available():
         return None
@@ -285,4 +404,4 @@ def get_trimul_kf_k1_op(dtype: torch.dtype | None, dim: int, hidden_dim: int) ->
         backend = _trimul_kf_k1_instances.setdefault(sm_version, TrimulKFK1CuTe(sm_version))
     if not backend.ships(dim, hidden_dim):
         return None
-    return TrimulKFK1Op(backend, dim, hidden_dim)
+    return TrimulKFK1Op(backend, dim, hidden_dim, allow_e4m3=allow_e4m3)

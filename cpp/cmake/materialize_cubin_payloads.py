@@ -204,6 +204,9 @@ class _Sm90Spec:
     # as a rank-0 map.
     optional: tuple[tuple[str, int | tuple[int, ...]], ...] = ()
 
+    byte_field: str = ""
+    byte_operands: tuple[str, ...] = ()
+
     @property
     def declared_operands(self) -> tuple[str, ...]:
         """Every operand the C++ launch record declares, the optional ones last."""
@@ -690,6 +693,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("store_warps", _COUNT, "std::uint32_t store_warps;", suffix="U", default=0),
             _Field("epi_groups", _COUNT, "std::uint32_t epi_groups;", suffix="U", default=0),
             _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("planes_e4m3", _BOOL, "bool planes_e4m3;", default=False),
+            _Field("transposed", _BOOL, "bool transposed;", default=False),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -705,10 +710,17 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "split",
             "store_warps",
             "epi_groups",
+            "planes_e4m3",
+            "transposed",
         ),
         # A padded image also loads x one row chunk at a time through its x_chunk map.
         sm90=_Sm90Spec(
-            "enabled", ("x", "w_proj", "w_gate", "a", "b"), ranks=(2, 2, 2, 3, 3), optional=(("x_chunk", 3),)
+            "enabled",
+            ("x", "w_proj", "w_gate", "a", "b"),
+            ranks=(2, 2, 2, 3, 3),
+            optional=(("x_chunk", 3),),
+            byte_field="planes_e4m3",
+            byte_operands=("a", "b"),
         ),
         # x loads dense rows (rank 3) or, padded, row chunks (rank 4). K1_B0 stores both plane sets through one
         # planes map; K1_B1 stores a and b apart, rank 3 dense and rank 4 padded.
@@ -749,6 +761,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("blocks_per_sm", _COUNT, "std::uint32_t blocks_per_sm;", suffix="U", default=0),
             _Field("epi_n", _COUNT, "std::uint32_t epi_n;", suffix="U", default=0),
             _Field("epi_stages", _COUNT, "std::uint32_t epi_stages;", suffix="U", default=0),
+            _Field("ab_e4m3", _BOOL, "bool ab_e4m3;", default=False),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -770,8 +783,9 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "blocks_per_sm",
             "epi_n",
             "epi_stages",
+            "ab_e4m3",
         ),
-        sm90=_Sm90Spec("enabled", ("a", "b", "prod"), rank=3),
+        sm90=_Sm90Spec("enabled", ("a", "b", "prod"), rank=3, byte_field="ab_e4m3", byte_operands=("a", "b")),
         # K2_B2 also loads its narrow tails of b (b_tail) and of a (a_tail), b in a's place (b_as_a), and stores
         # the transposed product (prod_t).
         sm100=_Sm100Spec(
@@ -913,6 +927,7 @@ _DTYPE_CODES = {"fp16": 0, "bf16": 1, "fp32": 2}
 _TMA_DATA_TYPE = {
     "float16": "CU_TENSOR_MAP_DATA_TYPE_FLOAT16",
     "bfloat16": "CU_TENSOR_MAP_DATA_TYPE_BFLOAT16",
+    "uint8": "CU_TENSOR_MAP_DATA_TYPE_UINT8",
 }
 _TMA_INTERLEAVE = {"none": "CU_TENSOR_MAP_INTERLEAVE_NONE"}
 _TMA_SWIZZLE = {
@@ -1092,7 +1107,10 @@ def _read_index(path: Path) -> tuple[dict[str, object], bytes]:
     return _as_object(value, str(path)), raw
 
 
-def _validate_tma_descriptor(value: object, where: str, dtype: str, rank: int | tuple[int, ...]) -> dict[str, object]:
+def _validate_tma_descriptor(
+    value: object, where: str, dtype: str, rank: int | tuple[int, ...], byte: bool = False
+) -> dict[str, object]:
+    """Check one TMA descriptor record; a ``byte`` operand maps 1-byte (E4M3) elements as ``uint8``."""
     descriptor = _as_object(value, where)
     _exact_keys(
         descriptor,
@@ -1113,9 +1131,9 @@ def _validate_tma_descriptor(value: object, where: str, dtype: str, rank: int | 
     rank = _integer(descriptor["rank"], f"{where}.rank", minimum=1, maximum=5)
     if rank not in accepted:
         _fail(f"{where}.rank must be {accepted[0] if len(accepted) == 1 else f'one of {list(accepted)}'}")
-    expected_dtype = "bfloat16" if dtype == "bf16" else "float16"
+    expected_dtype = "uint8" if byte else "bfloat16" if dtype == "bf16" else "float16"
     if _string(descriptor["data_type"], f"{where}.data_type") != expected_dtype:
-        _fail(f"{where}.data_type does not match dtype {dtype}")
+        _fail(f"{where}.data_type does not match {'a byte operand' if byte else f'dtype {dtype}'}")
     order = _integer_array(descriptor["global_dim_order"], f"{where}.global_dim_order", length=rank)
     if sorted(order) != list(range(rank)):
         _fail(f"{where}.global_dim_order must be a permutation of [0, {rank})")
@@ -1133,7 +1151,9 @@ def _validate_tma_descriptor(value: object, where: str, dtype: str, rank: int | 
     return descriptor
 
 
-def _validate_sm90_launch(spec: _Sm90Spec, value: object, where: str, dtype: str, kernel_sm: int) -> None:
+def _validate_sm90_launch(
+    spec: _Sm90Spec, value: object, where: str, dtype: str, kernel_sm: int, byte: bool = False
+) -> None:
     if kernel_sm != 90:
         if value is not None:
             _fail(f"{where} must be null for a non-SM90 kernel ABI")
@@ -1159,7 +1179,9 @@ def _validate_sm90_launch(spec: _Sm90Spec, value: object, where: str, dtype: str
     ranks = spec.ranks or (spec.rank,) * len(spec.operands)
     for name, rank in (*zip(spec.operands, ranks, strict=True), *spec.optional):
         if name in descriptors:
-            _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank)
+            _validate_tma_descriptor(
+                descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, byte and name in spec.byte_operands
+            )
 
 
 def _validate_sm100_launch(
@@ -1329,7 +1351,12 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
         _validate_runtime_aliases(metadata["runtime_aliases"], f"{where}.runtime_aliases", spec.alias.keys)
     if spec.sm90 is not None:
         _validate_sm90_launch(
-            spec.sm90, metadata["sm90_launch"], f"{where}.sm90_launch", variant.dtype, variant.kernel_sm
+            spec.sm90,
+            metadata["sm90_launch"],
+            f"{where}.sm90_launch",
+            variant.dtype,
+            variant.kernel_sm,
+            bool(spec.sm90.byte_field and metadata.get(spec.sm90.byte_field, False)),
         )
     if spec.sm100 is not None:
         _validate_sm100_launch(

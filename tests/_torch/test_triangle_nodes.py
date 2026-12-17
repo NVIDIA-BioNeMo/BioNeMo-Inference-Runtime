@@ -430,6 +430,23 @@ def _kf_shape(dim: int, hidden_dim: int, tokens: int, bias: bool, name: str) -> 
     return pytest.param(dim, hidden_dim, tokens, bias, id=name, marks=pytest.mark.xdist_group(f"trimul-kf-{name}"))
 
 
+def _e4m3_reference(
+    node: TriangleMultiplicationNode, x: torch.Tensor, mask: torch.Tensor, residual: bool
+) -> torch.Tensor:
+    """Use the unscaled, centred BF16 weights and round only the gated planes to E4M3 before contraction."""
+    fold = node._kf_folds.bf16
+    _, p_bias, _, g_bias = fold.vec.chunk(4)
+    rstd = torch.rsqrt(x.float().var(dim=-1, correction=0, keepdim=True) + node.eps)
+    proj = F.linear(x.float(), fold.proj.float()) * rstd + p_bias
+    gate = F.linear(x.float(), fold.gate.float()) * rstd + g_bias
+    scale = node._kf_e4m3_fold.ab_scale
+    planes = ((proj * gate.sigmoid() * mask[..., None]) / scale).to(torch.float8_e4m3fn)
+    a, b = (planes.float() * scale).chunk(2, dim=-1)
+    product = node._einsum_compute(a, b).bfloat16()
+    output = node._output_gate(node.norm_in(x), node.norm_out(product))
+    return (x + output).masked_fill(~mask[..., None], 0) if residual else output
+
+
 @pytest.mark.parametrize("residual", [False, True], ids=["update", "residual"])
 @pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
 @pytest.mark.parametrize(
@@ -459,6 +476,8 @@ def test_trimul_kf_chain_matches_dual_gemm_path(
         multiplication_type=multiplication_type,
         bias_flags=dict.fromkeys(("p_in", "g_in", "p_out", "g_out"), bias),
     )
+    assert node._kf_e4m3_fold is None
+    assert node._kf_ops[0].select(tokens).ab_dtype == "bf16"
     x, pair_mask, metadata = _kf_inputs(tokens, dim)
 
     with torch.inference_mode():
@@ -473,6 +492,141 @@ def test_trimul_kf_chain_matches_dual_gemm_path(
     assert _relative_l2(actual, expected) < 1e-2
     if residual:
         assert torch.count_nonzero(actual[~pair_mask]) == 0
+
+
+def _runs_e4m3(node: TriangleMultiplicationNode, tokens: int) -> bool:
+    k1, k2, _ = node._kf_ops
+    return (
+        node._kf_e4m3_fold is not None
+        and k1.select(tokens, transpose_ab=k2.transpose_e4m3).ab_dtype == "e4m3"
+        and k2.e4m3_tile(tokens) is not None
+    )
+
+
+@pytest.mark.parametrize("residual", [False, True], ids=["update", "residual"])
+@pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
+@pytest.mark.parametrize(("tokens", "bias"), [(264, False), (520, True), (504, True)])
+def test_sm90_trimul_fp8_matches_rounded_reference(
+    tokens: int, bias: bool, multiplication_type: TriangleMultiplicationNodeType, residual: bool
+) -> None:
+    """Check the opt-in path on the same C384 inputs as the default BF16 chain."""
+    if SM_VERSION != 90:
+        pytest.skip("SM90 TriMul precision selection")
+    torch.manual_seed(31)
+    node = _kf_trimul_node(
+        dim=384,
+        hidden_dim=256,
+        multiplication_type=multiplication_type,
+        bias_flags=dict.fromkeys(("p_in", "g_in", "p_out", "g_out"), bias),
+        enable_fp8=True,
+    )
+    k1, k2, _ = node._kf_ops
+    if not (k1.runs_e4m3 and k2.runs_e4m3):
+        pytest.skip("this build lacks the SM90 E4M3 images")
+    assert _runs_e4m3(node, tokens)
+    x, mask, metadata = _kf_inputs(tokens, 384)
+    with torch.inference_mode():
+        actual = node(x, mask, metadata, residual=residual)
+        expected = _e4m3_reference(node, x, mask, residual)
+    assert actual.shape == x.shape and actual.dtype == torch.bfloat16
+    assert _relative_l2(actual, expected) < 1e-2
+    if residual:
+        assert torch.count_nonzero(actual[~mask]) == 0
+
+
+@pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
+def test_sm90_trimul_e4m3_planes_feed_bf16_residual_k3(multiplication_type: TriangleMultiplicationNodeType) -> None:
+    """With FP8 enabled, N304 must match E4M3 K1/K2 followed by the masked BF16 K3 exactly."""
+    if SM_VERSION != 90:
+        pytest.skip("SM90 TriMul precision selection")
+    torch.manual_seed(71)
+    tokens = 304
+    node = _kf_trimul_node(dim=384, hidden_dim=256, multiplication_type=multiplication_type, enable_fp8=True)
+    k1, k2, k3 = node._kf_ops
+    assert k1.offers_e4m3 and k2.offers_e4m3
+    if not (k1.runs_e4m3 and k2.runs_e4m3):
+        pytest.skip("this build lacks the SM90 E4M3 images")
+    assert not _runs_e4m3(node, 224)
+    assert _runs_e4m3(node, tokens)
+    x, mask, metadata = _kf_inputs(tokens, 384)
+    lengths = metadata.outgoing_actual_seqlen
+    fold = node._kf_e4m3_fold
+    output_fold = node._kf_folds.output
+    with torch.inference_mode():
+        actual = node(x, mask, metadata, residual=True)
+        a, b, stats = k1(x, lengths, fold, node.eps, transpose_ab=k2.transpose_e4m3)
+        assert a.dtype == b.dtype == torch.float8_e4m3fn
+        product = k2(a, b, pitched=k3.reads_pitch(tokens, True), scale=fold.prod_scale)
+        assert product.dtype == output_fold.w_out.dtype == output_fold.w_gate.dtype == torch.bfloat16
+        expected = k3(product, x, output_fold, stats, node.eps, residual=True, actual_seqlen=lengths)
+
+    assert actual.dtype == torch.bfloat16
+    assert torch.equal(actual, expected)
+    assert torch.count_nonzero(actual[~mask]) == 0
+
+
+@pytest.mark.parametrize(
+    ("flag", "warm"),
+    [("planes_e4m3", False), ("ab_e4m3", False), ("transposed", True), ("ab_e4m3", True)],
+    ids=["k1", "k2", "force-k1-incoming", "force-k2"],
+)
+def test_kf_chain_falls_back_to_bf16_planes_without_e4m3_images(
+    flag: str, warm: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing image must give the BF16 residual exactly, even after source mode selected E4M3."""
+    if SM_VERSION != 90:
+        pytest.skip("SM90 TriMul precision selection")
+    from bionemo_ir._torch.custom_ops.trimul_kf_k1 import cutedsl as k1_cutedsl
+    from bionemo_ir._torch.custom_ops.trimul_kf_k2 import cutedsl as k2_cutedsl
+    from bionemo_ir._torch.utils.kernel import _cutedsl_kernel_library as library_runtime
+
+    direction = (
+        TriangleMultiplicationNodeType.INCOMING if flag == "transposed" else TriangleMultiplicationNodeType.OUTGOING
+    )
+    torch.manual_seed(67)
+    node = _kf_trimul_node(dim=384, hidden_dim=256, multiplication_type=direction)
+    tokens = 520
+    assert node._kf_e4m3_fold is None
+    try:
+        library = library_runtime._load_kernel_library()
+    except library_runtime.CuTeDSLKernelLibraryError:
+        pytest.skip("this build has no CUBIN library")
+    launcher = getattr(library, "trimul_kf_k2" if flag == "ab_e4m3" else "trimul_kf_k1")
+    make = launcher.make_kernel_config
+
+    def without_e4m3(*args: object, **kwargs: object) -> object:
+        if kwargs.get(flag):
+            raise ValueError("no E4M3 image")
+        return make(*args, **kwargs)
+
+    def missing(package: str) -> None:
+        raise ImportError(package)
+
+    monkeypatch.setattr(launcher, "make_kernel_config", without_e4m3)
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    for module in (k1_cutedsl, k2_cutedsl):
+        # Only probe source availability. The forward pass below uses real CUBINs.
+        monkeypatch.setattr(module, "load_source_module", (lambda _: object()) if warm else missing)
+    monkeypatch.setattr(k1_cutedsl.TrimulKFK1CuTe, "_compiled_cache", {})
+    monkeypatch.setattr(k2_cutedsl.TrimulKFK2CuTe, "_compiled_cache", {})
+    torch.manual_seed(67)
+    fallback = _kf_trimul_node(dim=384, hidden_dim=256, multiplication_type=direction, enable_fp8=True)
+    k1, k2, _ = fallback._kf_ops
+    if warm:
+        assert _runs_e4m3(fallback, tokens)
+        monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
+    else:
+        assert fallback._kf_e4m3_fold is None
+    assert not _runs_e4m3(fallback, tokens)
+    if flag == "ab_e4m3":
+        assert not k2.runs_e4m3 and k2.e4m3_tile(tokens) is None
+    else:
+        assert not k1.runs_e4m3 and k1.select(tokens, transpose_ab=k2.transpose_e4m3).ab_dtype == "bf16"
+    x, pair_mask, metadata = _kf_inputs(tokens, 384)
+    with torch.inference_mode():
+        expected = node(x, pair_mask, metadata, residual=True)
+        actual = fallback(x, pair_mask, metadata, residual=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
@@ -551,20 +705,25 @@ def test_trimul_kf_node_holds_its_folds_from_construction(monkeypatch: pytest.Mo
         if node._kf_ops is None:
             pytest.skip("this build ships no TriMul KF kernels for the node")
         assert node._kf_folds is not None
-        fold_in, _ = node._kf_folds
+        fold_in = node._kf_folds.bf16
         assert fold_in.centred == node._kf_ops[0].centred == (dim >= 256)
         assert fold_in.device == node.p_in.weight.device
     assert TriangleMultiplicationNode(**(_KF_NODE | {"skip_create_weights": True}))._kf_folds is None
 
     torch.manual_seed(47)
-    node = _kf_trimul_node(dim=384, hidden_dim=256)
+    node = _kf_trimul_node(dim=384, hidden_dim=256, enable_fp8=True)
     folds = node._kf_folds
+    scaled = node._kf_e4m3_fold
     x, pair_mask, metadata = _kf_inputs(264, 384)
     monkeypatch.setattr(node, "_prepare_kf_weights", lambda *_: pytest.fail("refolded on the same device"))
     with torch.inference_mode():
         actual = node._kf_forward_if_supported(x, pair_mask, metadata, True)
-        expected = node._forward_impl(x, pair_mask, metadata, residual=True)
+        if _runs_e4m3(node, 264):
+            expected = _e4m3_reference(node, x, pair_mask, True)
+        else:
+            expected = node._forward_impl(x, pair_mask, metadata, residual=True)
     assert node._kf_folds is folds
+    assert node._kf_e4m3_fold is scaled
     assert _relative_l2(actual, expected) < 1e-2
 
 
@@ -718,6 +877,8 @@ def test_split_pair_bias_proj_moves_the_bias_segment() -> None:
 def _fold_tensors(folds: tuple) -> list[torch.Tensor]:
     tensors = []
     for fold in folds:
+        if fold is None:
+            continue
         for name in sorted(fold.__dataclass_fields__):
             value = getattr(fold, name)
             values = value if isinstance(value, tuple) else (value,)
@@ -747,7 +908,7 @@ def test_deferred_kf_folds_fold_once_from_the_final_weights(monkeypatch: pytest.
         node.load_state_dict(reference.state_dict())
         assert node._kf_folds is None and folds == []
     assert sorted(folds) == ["fold_input_weights", "fold_output_weights"]
-    assert node._kf_folds[0].device == node.p_in.weight.device
+    assert node._kf_folds.bf16.device == node.p_in.weight.device
     actual, expected = _fold_tensors(node._kf_folds), _fold_tensors(reference._kf_folds)
     assert len(actual) == len(expected) > 0
     for a, e in zip(actual, expected, strict=True):
@@ -806,7 +967,7 @@ def test_kf_only_residual_fallback_applies_mask(dim: int, fault: str, monkeypatc
         }[fault],
         incoming_actual_seqlen=metadata.incoming_actual_seqlen,
     )
-    monkeypatch.setattr(type(node._kf_ops[0]), "__call__", lambda *_: pytest.fail("started K1 with invalid lengths"))
+    monkeypatch.setattr(node._kf_ops[0].backend, "run", lambda *_: pytest.fail("started K1 with invalid lengths"))
     assert node.can_fuse_residual(x)
     with torch.inference_mode():
         expected = (clean + node._forward_impl(clean, pair_mask, metadata)).masked_fill_(~pair_mask.unsqueeze(-1), 0)
@@ -1017,10 +1178,19 @@ def test_trimul_placeholders_do_not_launch_or_fold() -> None:
         )
 
 
-def test_trimul_first_fold_in_graph_is_not_an_eager_cache() -> None:
+@pytest.mark.parametrize("enable_fp8", [False, True], ids=["bf16", "sm90-e4m3"])
+def test_trimul_first_fold_in_graph_is_not_an_eager_cache(enable_fp8: bool) -> None:
     torch.manual_seed(67)
-    node = _kf_trimul_node(dim=32)
-    x, mask, metadata = _kf_inputs(64, 32)
+    if enable_fp8:
+        if SM_VERSION != 90:
+            pytest.skip("SM90 TriMul precision selection")
+        node = _kf_trimul_node(dim=384, hidden_dim=256, enable_fp8=True)
+        if not _runs_e4m3(node, 256):
+            pytest.skip("this build lacks the SM90 E4M3 images")
+        x, mask, metadata = _kf_inputs(256, 384)
+    else:
+        node = _kf_trimul_node(dim=32)
+        x, mask, metadata = _kf_inputs(64, 32)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.inference_mode():
@@ -1031,7 +1201,7 @@ def test_trimul_first_fold_in_graph_is_not_an_eager_cache() -> None:
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             captured = node(x, mask, metadata)
-        assert node._kf_folds is None
+        assert node._kf_folds is None and node._kf_e4m3_fold is None
         torch.testing.assert_close(node(x, mask, metadata), expected, atol=0, rtol=0)
         graph.replay()
         torch.testing.assert_close(captured, expected, atol=0, rtol=0)

@@ -16,13 +16,12 @@
 
 from __future__ import annotations
 
-import threading
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from bionemo_ir._torch.utils.weight_centring import centre_rows
 from bionemo_ir.utils import get_sm_version
 
 from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, stats_rows
@@ -68,58 +67,7 @@ def centre_rows_bf16(w: torch.Tensor, passes: int = _CENTRE_PASSES) -> torch.Ten
     by one. The graph runs the same kernels on the same values, so the result is bit-identical. Calls from
     several threads or streams take turns with the graph's buffers.
     """
-    if w.is_cuda and w.is_contiguous() and not isinstance(w, FakeTensor):
-        with nullcontext() if w.get_device() == torch.cuda.current_device() else torch.cuda.device(w.device):
-            if not torch.cuda.is_current_stream_capturing():
-                return _centre_rows_replayed(w, passes)
-    return _centre_rows(w, passes)
-
-
-# One captured centring per input shape, dtype, device and pass count: (graph, input, output, done), where
-# ``done`` follows the last call's read of the output. The buffers are created outside ``inference_mode``: a
-# call inside it may refill a normal tensor, but a call outside it may not refill an inference tensor.
-_centre_graphs: dict[tuple, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Event]] = {}
-# Held while a call captures or enqueues its use of a graph's buffers.
-_centre_lock = threading.Lock()
-
-
-def _centre_rows_replayed(w: torch.Tensor, passes: int) -> torch.Tensor:
-    key = (tuple(w.shape), w.dtype, w.device, passes)
-    with torch.cuda.device(w.device), _centre_lock:
-        entry = _centre_graphs.get(key)
-        if entry is None:
-            entry = _centre_graphs[key] = _capture_centring(w, passes)
-        graph, static_in, static_out, done = entry
-        # A call on another stream may still be reading the output: wait for it before refilling the input.
-        torch.cuda.current_stream().wait_event(done)
-        static_in.copy_(w)
-        graph.replay()
-        centred = static_out.clone()
-        done.record()
-        return centred
-
-
-def _capture_centring(
-    w: torch.Tensor, passes: int
-) -> tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Event]:
-    # inference_mode(False) alone turns autograd back on; no_grad keeps the capture free of it.
-    with torch.inference_mode(False), torch.no_grad():
-        static_in = w.clone()
-        graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            # Load every kernel eagerly first: a capture records launches, not module loads.
-            _centre_rows(static_in, passes)
-            # capture_begin, unlike torch.cuda.graph, leaves the caching allocator and the GC alone; a
-            # thread-local capture leaves other threads' CUDA work alone too.
-            graph.capture_begin(capture_error_mode="thread_local")
-            try:
-                static_out = _centre_rows(static_in, passes)
-            finally:
-                graph.capture_end()
-        torch.cuda.current_stream().wait_stream(stream)
-    return graph, static_in, static_out, torch.cuda.Event()
+    return centre_rows(w, passes, _centre_rows)
 
 
 def _centre_rows(w: torch.Tensor, passes: int) -> torch.Tensor:
@@ -277,7 +225,7 @@ class TrimulKFK3Op:
     C: int
     D: int
     _selections: dict[int, TrimulKFK3Selection] = field(default_factory=dict, init=False, repr=False, compare=False)
-    _pitched: dict[tuple[str, bool], bool] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _pitched: dict[tuple[str, bool, bool], bool] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def select(self, n: int) -> TrimulKFK3Selection:
         """The anchor and variant a call over ``n`` tokens runs, including whether it reads K1's statistics."""
@@ -292,10 +240,11 @@ class TrimulKFK3Op:
     def reads_pitch(self, n: int, residual: bool) -> bool:
         """Whether a call over ``n`` tokens takes K2's ``pitched`` product: its anchor's rule reads one at ``n``
         (``select(n).reads_pitch``) and this build ships that image with or without the residual."""
-        if not self.select(n).reads_pitch:
+        selection = self.select(n)
+        if not selection.reads_pitch:
             return False
-        variant = self.select(n).kernel_variant
-        key = (variant, residual)
+        variant = selection.kernel_variant
+        key = (variant, residual, self.backend.force_cubin())
         supported = self._pitched.get(key)
         if supported is None:
             supported = self._pitched[key] = self.backend.supports_pitch(self.C, self.D, variant, residual)
@@ -387,13 +336,7 @@ class TrimulKFK3Op:
                 f"trimul KF K3 needs non-empty contiguous bf16 CUDA x [B, N, N, {self.C}] with N a multiple of {TOKEN_ALIGN} "
                 f"and prod [B, {self.D}, N, N], dense or pitched as K2 writes it for a variant that reads a pitch"
             )
-        B, N = x.shape[0], x.shape[1]
-        selection = self.select(N)
-        if (stats is not None) != selection.reads_stats:
-            raise ValueError(
-                f"trimul KF K3 {selection.kernel_variant} {'reads' if selection.reads_stats else 'takes no'} "
-                "row statistics; pair it with the K1 variant selected for the same token count"
-            )
+        B, N, _, _ = x.shape
         if stats is not None and (
             stats.dtype != torch.float32
             or stats.shape != (B, stats_rows(N), 2)
@@ -407,6 +350,25 @@ class TrimulKFK3Op:
             raise ValueError("trimul KF K3 masks the fused residual: pass actual_seqlen exactly with residual")
         if actual_seqlen is not None and not valid_row_lengths(actual_seqlen, x.device, B * N):
             raise ValueError("trimul KF K3 needs contiguous int32 actual_seqlen [B, N] on x's device")
+        return self._run_selected(prod, x, fold, stats, eps, self.select(N), actual_seqlen, out)
+
+    def _run_selected(
+        self,
+        prod: torch.Tensor,
+        x: torch.Tensor,
+        fold: TrimulKFOutputFold,
+        stats: torch.Tensor | None,
+        eps: float,
+        selection: TrimulKFK3Selection,
+        actual_seqlen: torch.Tensor | None,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Apply K3 to the matching K1 statistics, K2 product and validated input rows."""
+        if (stats is not None) != selection.reads_stats:
+            raise ValueError(
+                f"trimul KF K3 {selection.kernel_variant} {'reads' if selection.reads_stats else 'takes no'} "
+                "row statistics; pair it with the K1 variant selected for the same token count"
+            )
         if fold.C != self.C or fold.D != self.D or fold.device != x.device:
             raise ValueError(f"trimul KF K3 needs the C={self.C}, D={self.D} fold on x's device")
         weights = fold.weights(selection)
@@ -437,8 +399,7 @@ class TrimulKFK3Op:
                     raise ValueError(f"trimul KF K3 output must not alias {name}")
             if _overlaps_product(start, end, prod):
                 raise ValueError("trimul KF K3 output must not alias prod")
-        with nullcontext() if x.get_device() == torch.cuda.current_device() else torch.cuda.device(x.device):
-            return self.backend.run(prod, x, *weights, stats, actual_seqlen, float(eps), selection, out)
+        return self.backend.run(prod, x, *weights, stats, actual_seqlen, float(eps), selection, out)
 
 
 def get_trimul_kf_k3_op(

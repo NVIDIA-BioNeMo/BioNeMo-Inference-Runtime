@@ -328,6 +328,18 @@ inline CUtensorMapDataType tma_data_type(bool is_bfloat16)
   return is_bfloat16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT16;
 }
 
+/* Bytes per element of a TMA map's data type: 1-byte maps carry 8-bit floats (E4M3) as uint8. */
+inline std::uint64_t tma_item_size(CUtensorMapDataType data_type)
+{
+  switch (data_type)
+  {
+  case CU_TENSOR_MAP_DATA_TYPE_UINT8: return 1;
+  case CU_TENSOR_MAP_DATA_TYPE_FLOAT16:
+  case CU_TENSOR_MAP_DATA_TYPE_BFLOAT16: return 2;
+  default: throw std::invalid_argument("CUBIN has an unsupported TMA data type");
+  }
+}
+
 inline void encode_tma_descriptor(
   CUtensorMap& descriptor,
   TmaDescriptorInfo const& info,
@@ -348,7 +360,7 @@ inline void encode_tma_descriptor(
   std::array<std::uint64_t, kTmaMaxRank> global_dimensions{};
   std::array<std::uint64_t, kTmaMaxRank - 1> global_strides{};
   std::array<bool, kTmaMaxRank> seen_dimensions{};
-  std::uint64_t const item_size = 2;
+  std::uint64_t const item_size = tma_item_size(info.data_type);
   for (std::uint32_t index = 0; index < info.rank; ++index)
   {
     std::uint32_t const source_index = info.global_dim_order[index];

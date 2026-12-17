@@ -307,6 +307,19 @@ so runs on Hopper, Blackwell datacenter GPUs, and Vera Rubin take this path;
 any node that misses a condition falls back to the three-step form in the table
 above.
 
+The chain uses BF16 operands by default. To opt in to FP8, set
+`enable_fp8=True` on `RFProteinaConfig` before constructing the model.
+`RFProteina.from_checkpoints`, `RFProteina.from_bundle`, and
+`RFProteina.from_reference_state_dicts` accept the same keyword. The model
+factory reads it from `engine_kwargs`.
+
+With this option enabled on SM90, K1 writes and K2 reads FP8 E4M3
+operands at widths `(384, 256)` when the padded token count exceeds 224.
+K2 accumulates in FP32 and writes a BF16 product for K3.
+Rounding to E4M3 can change the result. SM100, SM103, SM107, and SM120
+keep BF16 operands even with FP8 enabled. On SM90 the chain also keeps
+BF16 if either kernel lacks FP8 support for the shape or layout.
+
 ### Dual-GEMM gates
 
 The triangle multiplicative update and the SwiGLU transition share a shape:

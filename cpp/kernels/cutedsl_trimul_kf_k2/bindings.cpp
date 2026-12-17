@@ -56,7 +56,8 @@ void bind(nb::module_& parent)
     .def_ro("warp_n", &KernelSpec::warp_n)
     .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
     .def_ro("epi_n", &KernelSpec::epi_n)
-    .def_ro("epi_stages", &KernelSpec::epi_stages);
+    .def_ro("epi_stages", &KernelSpec::epi_stages)
+    .def_ro("ab_e4m3", &KernelSpec::ab_e4m3);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -78,6 +79,7 @@ void bind(nb::module_& parent)
     .def_rw("prod_pitch", &LaunchParams::prod_pitch)
     .def_rw("prod_plane", &LaunchParams::prod_plane)
     .def_rw("counter", &LaunchParams::counter)
+    .def_rw("scale", &LaunchParams::scale)
     .def_rw("stream", &LaunchParams::stream);
 
   module.def("kernel_specs", &kernel_specs, "Return every registered trimul KF K2 variant.");
@@ -95,7 +97,8 @@ void bind(nb::module_& parent)
     "dynamic"_a = false,
     "cluster_n"_a = 0U,
     "clc"_a = false,
-    "tail_w"_a = 0U);
+    "tail_w"_a = 0U,
+    "ab_e4m3"_a = false);
   module.def(
     "make_sm120_kernel_config",
     &make_sm120_kernel_config,

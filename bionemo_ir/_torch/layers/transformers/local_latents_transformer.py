@@ -139,6 +139,7 @@ class LocalLatentsTransformer(nn.Module):
         heads: nn.Module | None = None,
         dtype: str = "bfloat16",
         attention_backend: str = "SDPA",
+        enable_fp8: bool = False,
         device: torch.device | str | None = None,
     ) -> "LocalLatentsTransformer":
         """Load an inference trunk without an autoencoder, feature builder or simulator.
@@ -149,6 +150,7 @@ class LocalLatentsTransformer(nn.Module):
                 ``forward(single, pair, padding_mask, emit_masks)``. Omit to use released heads.
             dtype: Numerical precision of the trunk and its readouts.
             attention_backend: BioIR pairwise-attention backend.
+            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions.
             device: Optional device to place the loaded module on.
         """
         from bionemo_ir.models.rfproteina.convert import (
@@ -159,7 +161,7 @@ class LocalLatentsTransformer(nn.Module):
         )
 
         config = rfproteina_trunk_config_from_weights(
-            weights, dtype=dtype, pairwise_attention_backend=attention_backend
+            weights, dtype=dtype, pairwise_attention_backend=attention_backend, enable_fp8=enable_fp8
         )
         module = cls(config, heads=heads)
         report = load_rfproteina_trunk_checkpoint(module, weights)
@@ -167,7 +169,7 @@ class LocalLatentsTransformer(nn.Module):
         module.eval()
         return module if device is None else module.to(device)
 
-    def __init__(self, config: BaseConfig, heads: nn.Module | None = None) -> None:
+    def __init__(self, config: BaseConfig, heads: nn.Module | None = None, *, enable_fp8: bool | None = None) -> None:
         """
         Args:
             config: a :class:`~bionemo_ir.configs.BaseConfig` carrying the
@@ -178,6 +180,7 @@ class LocalLatentsTransformer(nn.Module):
                 expansions, ``use_qk_norm`` / ``use_insertion_head`` /
                 ``enable_token_pad`` toggles, ``pairwise_attention_backend``,
                 and ``dtype`` / ``norm_epsilon``.
+            enable_fp8: Override the trunk config's FP8 setting for this instance.
         """
         super().__init__()
         self.config = config
@@ -235,6 +238,7 @@ class LocalLatentsTransformer(nn.Module):
                     pair_write=config.pair_write,
                     pair_mask_left_aligned=config.pair_mask_left_aligned,
                     trimul_high_precision=config.trimul_high_precision,
+                    enable_fp8=config.enable_fp8 if enable_fp8 is None else enable_fp8,
                     eps=config.norm_epsilon,
                     dtype=self.dtype,
                     trimul_bias=config.trimul_bias,

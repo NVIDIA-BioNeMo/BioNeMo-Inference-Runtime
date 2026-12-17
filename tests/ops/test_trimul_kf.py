@@ -40,6 +40,7 @@ from bionemo_ir._torch.custom_ops.trimul_kf_k2 import cutedsl as k2_cutedsl
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _config as k3_config
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _cubin as k3_cubin
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import cutedsl as k3_cutedsl
+from bionemo_ir._torch.utils import weight_centring as centring
 from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryExecutable, CuTeDSLKernelVariantUnavailable
 from bionemo_ir._torch.utils.kernel import _cutedsl_kernel_library as library_runtime
 from tests._torch import (
@@ -233,12 +234,13 @@ def _run_chain(problem: dict, outgoing: bool, residual: bool, pitched: bool | No
 
 
 def _run_chain_stages(
-    problem: dict, outgoing: bool, residual: bool, pitched: bool | None = None
+    problem: dict, outgoing: bool, residual: bool, pitched: bool | None = None, e4m3: bool = False
 ) -> tuple[torch.Tensor | None, ...]:
     """``a``, ``b``, ``stats``, the product and the output of the op chain.
 
     K2 writes the product at K1's a/b pitch when ``pitched``; by default where the node does, for a K3 that reads a
-    pitch.
+    pitch. ``e4m3`` folds the input weights with :func:`k1.e4m3_ab_scales`, so K1 writes E4M3 planes and K2 runs
+    its E4M3 tile.
     """
     x = problem["x"]
     C, D = _widths(problem)
@@ -254,6 +256,11 @@ def _run_chain_stages(
         problem["p_in_bias"],
         problem["g_in_bias"],
         centred=op1.centred,
+        ab_scale=k1.e4m3_ab_scales(
+            problem["norm_in_weight"], problem["norm_in_bias"], problem["p_in_weight"], problem["p_in_bias"]
+        )
+        if e4m3
+        else None,
     )
     fold_out = k3.fold_output_weights(
         problem["norm_out_weight"],
@@ -265,8 +272,13 @@ def _run_chain_stages(
         problem["p_out_bias"],
         problem["g_out_bias"],
     )
-    a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS)
-    prod = op2(a, b, pitched=op3.reads_pitch(x.shape[1], residual) if pitched is None else pitched)
+    a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS, transpose_ab=e4m3 and op2.transpose_e4m3)
+    prod = op2(
+        a,
+        b,
+        pitched=op3.reads_pitch(x.shape[1], residual) if pitched is None else pitched,
+        scale=fold_in.prod_scale,
+    )
     out = op3(
         prod,
         x,
@@ -548,6 +560,71 @@ def test_chain_matches_reference(mode, case, monkeypatch):
     _assert_matches_reference(out, problem, outgoing, residual)
 
 
+@pytest.mark.parametrize("mode", _CUTEDSL_MODES)
+@pytest.mark.parametrize("N", [256, 504])
+def test_sm90_e4m3_incoming_preserves_logical_planes_and_stats(
+    mode: str, N: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """K1 can switch which axis is contiguous without changing a single masked value or row statistic."""
+    skip_if_not_sm90()
+    _use_mode(mode, monkeypatch)
+    C, D, B = 384, 256, 2
+    if mode == "cubin" and not k1.get_trimul_kf_k1_op(torch.bfloat16, C, D).runs_e4m3:
+        pytest.skip("this library predates the SM90 K1 E4M3 images")
+    problem = _problem(B, N, C, True, "random", seed=N, D=D)
+    incoming = k2.get_trimul_kf_k2_op(torch.bfloat16, D, False)
+    outgoing = k2.get_trimul_kf_k2_op(torch.bfloat16, D, True)
+    if mode == "cubin" and not all(op.e4m3_tile(N) for op in (incoming, outgoing)):
+        pytest.skip("this library lacks the SM90 K2 E4M3 images")
+    assert incoming.transpose_e4m3 and not outgoing.transpose_e4m3
+    assert incoming.e4m3_tile(224) is None
+    assert incoming.e4m3_tile(N).ab_dtype == "e4m3"
+    a, b, stats, _, _ = _run_chain_stages(problem, True, True, e4m3=True)
+    at, bt, stats_t, _, _ = _run_chain_stages(problem, False, True, e4m3=True)
+    assert at.dtype == bt.dtype == torch.float8_e4m3fn
+    assert at.stride(-2) == bt.stride(-2) == a.stride(-1) == b.stride(-1) == 1
+    assert torch.equal(a.view(torch.uint8), at.view(torch.uint8))
+    assert torch.equal(b.view(torch.uint8), bt.view(torch.uint8))
+    assert torch.equal(stats[:, : N * N], stats_t[:, : N * N])
+    assert not incoming.accepts(a, b) and not outgoing.accepts(at, bt)
+    scale = torch.linspace(0.125, 2.0, D, device="cuda")
+    for op, lhs, rhs in ((incoming, at, bt), (outgoing, a, b)):
+        prod = op(lhs, rhs, pitched=True, scale=scale)
+        assert prod.dtype == torch.bfloat16 and prod.stride(-2) == at.stride(-1)
+        # Sample across both batches, including the channel wrap at D, against the stored E4M3 values.
+        channels = [0, 1, D // 2, D - 1]
+        left, right = (t.view(torch.uint8)[:, channels].view(t.dtype).float() for t in (a, b))
+        expected = (left @ right.mT if op.outgoing else left.mT @ right) * scale[channels, None, None]
+        relative_l2 = (prod[:, channels].float() - expected).norm() / expected.norm()
+        assert relative_l2 < 0.004, relative_l2.item()
+
+
+@pytest.mark.parametrize("outgoing", [True, False], ids=["out", "in"])
+@pytest.mark.parametrize("N", [256, 552, 776, 1024])
+def test_sm90_e4m3_cubin_chain_matches_source_chain_bitwise(
+    N: int, outgoing: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The selected FP8 chain gives the same residual from the CUBIN library and source."""
+    skip_if_not_sm90()
+    if set(_CUTEDSL_MODES) != {"source", "cubin"}:
+        pytest.skip("needs BIOIR_TEST_CUTEDSL_MODES=source,cubin")
+    C, D, B = 384, 256, 1
+    problem = _problem(B, N, C, True, "random", seed=N, D=D)
+    outputs = []
+    for mode in ("source", "cubin"):
+        with monkeypatch.context() as patch:
+            caches = _use_mode(mode, patch)
+            op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, D)
+            op2 = k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing)
+            if op1.select(N, transpose_ab=op2.transpose_e4m3).ab_dtype != "e4m3" or op2.e4m3_tile(N) is None:
+                pytest.skip(f"this build runs no E4M3 TriMul KF chain for C={C}, N={N} from {mode}")
+            a, b, _, _, out = _run_chain_stages(problem, outgoing, True, e4m3=True)
+            assert a.dtype == b.dtype == torch.float8_e4m3fn
+            outputs.append(out.clone())
+            _assert_dispatched(caches, mode)
+    assert torch.equal(outputs[0], outputs[1])
+
+
 # Dense and padded K1 planes at C = 128, 256 and 384 (a pitched product at C = 384), K3 with and without the
 # residual, and each K2 tile list's widths.
 _BITWISE_CASES = [
@@ -705,6 +782,24 @@ def test_k3_takes_k2s_pitched_product_and_rejects_other_strides():
     assert not op3.accepts(torch.empty(2, 2 * D, N, 512, device="cuda", dtype=torch.bfloat16)[:, :D, :, :N], x)
 
 
+@pytest.mark.parametrize("sm", [90, 100, 103, 107, 120])
+def test_k2_bf16_launcher_rejects_product_scale(sm: int) -> None:
+    """Reject a scale before device dispatch so one GPU can check every packaged architecture."""
+    if "cubin" not in _CUTEDSL_MODES:
+        pytest.skip("needs BIOIR_TEST_CUTEDSL_MODES to include cubin")
+    library = require_cubin_library()
+    if not library_carries("trimul_kf_k2", sm):
+        pytest.skip(f"this library carries no SM{sm} K2 images")
+    backend = k2_cutedsl.TrimulKFK2CuTe(sm)
+    _, tile = backend.select(256, 256)
+    executable = backend._load_cubin_executable(backend._key(True, tile), True, tile)
+    params = library.trimul_kf_k2.LaunchParams()
+    scale = torch.ones(256, device="cuda")
+    params.scale = library_runtime.tensor_flat(library, scale)
+    with pytest.raises(ValueError, match="product scale for E4M3 operands only"):
+        library.trimul_kf_k2.launch(executable._config, params)
+
+
 def test_k3_resident_launcher_rejects_n_off_the_token_alignment():
     """K3_4 loads each slab as two 64-row units that must not straddle batch items, so its launcher needs 8 | n."""
     skip_if_not_sm90()
@@ -732,19 +827,25 @@ def test_k3_resident_launcher_rejects_n_off_the_token_alignment():
 
 
 @pytest.mark.parametrize("mode", _CUTEDSL_MODES)
-def test_graph_replay_feeds_each_k1_the_x_its_k3_wrote(mode, monkeypatch):
+@pytest.mark.parametrize("e4m3", [False, True], ids=["bf16", "sm90-e4m3"])
+def test_graph_replay_feeds_each_k1_the_x_its_k3_wrote(mode: str, e4m3: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """tri_mul_out's K3 writes the x tri_mul_in's K1 reads; replay must not let K1 read it early.
 
     The node folds its weights once, so in the trunk K1 follows the previous K3 directly. At N = 64
-    K3 leaves SMs free, and a K1 overlapping it would read the previous replay's x.
+    K3 leaves SMs free, and a K1 overlapping it would read the previous replay's x. The RFD4
+    case also switches from dense to transposed E4M3 planes inside the same graph.
     """
+    if e4m3:
+        skip_if_not_sm90()
     _skip_unless_chain_runs(mode)
     caches = _use_mode(mode, monkeypatch)
-    problem = _problem(1, 64, 256, True, "full")
-    C = problem["x"].shape[-1]
-    op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, C)
-    op2 = {outgoing: k2.get_trimul_kf_k2_op(torch.bfloat16, C, outgoing) for outgoing in (True, False)}
-    op3 = k3.get_trimul_kf_k3_op(torch.bfloat16, C, C, True)
+    N, C, D = (304, 384, 256) if e4m3 else (64, 256, 256)
+    problem = _problem(1, N, C, True, "full", D=D)
+    op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, D)
+    op2 = {outgoing: k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing) for outgoing in (True, False)}
+    op3 = k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, True)
+    if e4m3 and not (op1.runs_e4m3 and all(op.e4m3_tile(N) is not None for op in op2.values())):
+        pytest.skip("this build lacks an E4M3 image for graph replay")
     fold_in = k1.fold_input_weights(
         problem["norm_in_weight"],
         problem["norm_in_bias"],
@@ -753,6 +854,11 @@ def test_graph_replay_feeds_each_k1_the_x_its_k3_wrote(mode, monkeypatch):
         problem["p_in_bias"],
         problem["g_in_bias"],
         centred=op1.centred,
+        ab_scale=k1.e4m3_ab_scales(
+            problem["norm_in_weight"], problem["norm_in_bias"], problem["p_in_weight"], problem["p_in_bias"]
+        )
+        if e4m3
+        else None,
     )
     fold_out = k3.fold_output_weights(
         problem["norm_out_weight"],
@@ -768,8 +874,9 @@ def test_graph_replay_feeds_each_k1_the_x_its_k3_wrote(mode, monkeypatch):
     def out_then_in(x: torch.Tensor, sync: bool) -> torch.Tensor:
         """tri_mul_out then tri_mul_in on ``x``; ``sync`` finishes each chain before the next starts."""
         for outgoing in (True, False):
-            a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS)
-            prod = op2[outgoing](a, b)
+            op = op2[outgoing]
+            a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS, transpose_ab=e4m3 and op.transpose_e4m3)
+            prod = op(a, b, scale=fold_in.prod_scale)
             x = op3(prod, x, fold_out, stats, _EPS, residual=True, actual_seqlen=problem["out_seqlen"])
             if sync:
                 torch.cuda.synchronize()
@@ -786,7 +893,7 @@ def test_graph_replay_feeds_each_k1_the_x_its_k3_wrote(mode, monkeypatch):
         out = out_then_in(static, sync=False)
     _assert_dispatched(caches, mode)
     for seed in range(1, 4):
-        x = _problem(1, 64, C, True, "full", seed=seed)["x"]
+        x = _problem(1, N, C, True, "full", seed=seed, D=D)["x"]
         static.copy_(x)
         graph.replay()
         torch.testing.assert_close(out, out_then_in(x, sync=True), rtol=0, atol=0)
@@ -897,6 +1004,13 @@ def test_k2_tiles_fill_their_clusters_and_deferred_stores(D):
             _, tile = k2_config.select(90, D, n, outgoing)
             assert -(-n // tile.tile_n) % tile.cluster_n == 0, (n, tile)
             assert tile.defer_kmin <= -(-n // k2_config.TILE_K), (n, tile)
+            scaled = k2_config.select(90, D, n, outgoing, "e4m3")
+            if D == 256 and n > 224:
+                _, fp8 = scaled
+                assert fp8.kernel_variant == "K2_0" and fp8.ab_dtype == "e4m3"
+                assert fp8.defer_kmin <= -(-n // (2 * k2_config.TILE_K)), (n, fp8)
+            else:
+                assert scaled is None
     paired = k2_config.TrimulKFK2Tile("K2_1", 192)
     assert k2_config.runtime_tile(paired, 392) == k2_config.TrimulKFK2Tile("K2_1", 128)
     assert k2_config.runtime_tile(paired, 384) == paired
@@ -909,6 +1023,17 @@ def test_shipped_shapes():
     assert k1_config.shipped_shapes(120) == shapes == k3_config.shipped_shapes(120)
     assert k2_config.shipped_widths(120) == {32, 64, 128, 256}
     assert k1_config.shipped_shapes(80) == frozenset()
+    assert {(C, D) for C, D in shapes if k1_config.select(90, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
+
+
+@pytest.mark.parametrize("sm", [100, 103, 107, 120])
+def test_rfd4_trimul_keeps_bf16_outside_sm90(sm: int) -> None:
+    """Every non-Hopper RFD4 anchor uses BF16 planes in both directions."""
+    assert set(k1_config.ab_dtypes(sm, 384, 256).values()) == {"bf16"}
+    for outgoing in (True, False):
+        for n in k2_config.anchors(sm, 256, outgoing):
+            assert k2_config.select(sm, 256, n, outgoing)[1].ab_dtype == "bf16"
+            assert k2_config.select(sm, 256, n, outgoing, "e4m3") is None
 
 
 def test_centred_input_fold_rows_sum_to_about_zero():
@@ -1102,6 +1227,32 @@ def test_forced_cubin_ships_only_what_the_library_carries(
     assert all(isinstance(cache[key], _LibraryImage) for key in keys)
 
 
+def test_e4m3_selections_follow_force_cubin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same ops must fall back when forced to use a library without E4M3, then recover in source mode."""
+    op1 = k1.TrimulKFK1Op(k1_cutedsl.TrimulKFK1CuTe(90), 384, 256)
+    op2 = k2.TrimulKFK2Op(k2_cutedsl.TrimulKFK2CuTe(90), 256, True)
+    probes = []
+
+    def missing_image(key: tuple, *_args: object, **_kwargs: object) -> None:
+        probes.append(key)
+        raise CuTeDSLKernelVariantUnavailable("no E4M3 image")
+
+    for module, op in ((k1_cutedsl, op1), (k2_cutedsl, op2)):
+        monkeypatch.setattr(module, "load_source_module", lambda _: object())
+        monkeypatch.setattr(op.backend, "_load_cubin_executable", missing_image)
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    assert op1.select(304).ab_dtype == "e4m3"
+    assert op2.e4m3_tile(304) is not None
+    monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
+    for _ in range(2):
+        assert op1.select(304).ab_dtype == "bf16"
+        assert op2.e4m3_tile(304) is None
+    assert len(probes) == 2
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN")
+    assert op1.select(304).ab_dtype == "e4m3"
+    assert op2.e4m3_tile(304) is not None
+
+
 def test_sm120_unforced_stripped_build_requires_actual_images(monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing source adapter implies library mode even if the user did not force it."""
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
@@ -1286,11 +1437,29 @@ def test_source_kernels_never_request_programmatic_dependent_launch():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_k1_reuses_centring_for_both_input_folds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The BF16 and E4M3 folds share one graph, but each keeps its own centred rows."""
+    monkeypatch.setattr(centring, "_centre_graphs", {})
+    generator = torch.Generator(device="cuda").manual_seed(83)
+    proj, gate = torch.randn(2, 512, 384, device="cuda", generator=generator, dtype=torch.bfloat16).unbind()
+    gamma = torch.randn(384, device="cuda", generator=generator)
+    proj.mul_(0.05)
+    scale = k1.e4m3_ab_scales(gamma, None, proj)
+    bf16 = k1.fold_input_weights(gamma, None, proj, gate, centred=True)
+    e4m3 = k1.fold_input_weights(gamma, None, proj, gate, centred=True, ab_scale=scale)
+    assert len(centring._centre_graphs) == 1
+    for fold, weight in ((bf16, proj.float()), (e4m3, proj.float() / scale[:, None])):
+        expected = k1.ops._centred_rows_bf16(torch.cat((weight, gate.float())) * gamma)
+        assert torch.equal(fold.proj.view(torch.int16), expected[:512].view(torch.int16))
+        assert torch.equal(fold.gate.view(torch.int16), expected[512:].view(torch.int16))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("shape", [(128, 128), (256, 128), (384, 64)])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float64])
 def test_replayed_centring_matches_eager_bitwise(shape, dtype, monkeypatch):
     """The graph each shape replays reproduces the eager passes bit for bit, input after input."""
-    monkeypatch.setattr(k3.ops, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_graphs", {})
     generator = torch.Generator(device="cuda").manual_seed(59)
     for _ in range(3):
         w = (torch.randn(shape, device="cuda", generator=generator, dtype=torch.float64) * 0.05).to(dtype)
@@ -1298,17 +1467,17 @@ def test_replayed_centring_matches_eager_bitwise(shape, dtype, monkeypatch):
         eager = k3.ops._centre_rows(w, k3.ops._CENTRE_PASSES)
         assert replayed.dtype == eager.dtype == torch.bfloat16
         assert torch.equal(replayed.view(torch.int16), eager.view(torch.int16))
-    assert len(k3.ops._centre_graphs) == 1
+    assert len(centring._centre_graphs) == 1
     # A non-contiguous input and a capture both take the eager passes.
     assert torch.equal(k3.ops.centre_rows_bf16(w.t().contiguous().t()).view(torch.int16), eager.view(torch.int16))
-    assert len(k3.ops._centre_graphs) == 1
+    assert len(centring._centre_graphs) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("captured", [False, True], ids=["threads-capture", "threads-replay"])
 def test_replayed_centring_is_safe_across_threads_and_streams(captured, monkeypatch):
     """Threads centring weights of one shape on their own streams each get their own weights' result."""
-    monkeypatch.setattr(k3.ops, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_graphs", {})
     generator = torch.Generator(device="cuda").manual_seed(61)
     weights = [(torch.randn(256, 256, device="cuda", generator=generator) * 0.05).bfloat16() for _ in range(4)]
     expected = [k3.ops._centre_rows(w, k3.ops._CENTRE_PASSES) for w in weights]
@@ -1326,14 +1495,14 @@ def test_replayed_centring_is_safe_across_threads_and_streams(captured, monkeypa
 
     with ThreadPoolExecutor(max_workers=len(weights)) as pool:
         assert list(pool.map(centre, range(len(weights)))) == [0] * len(weights)
-    assert len(k3.ops._centre_graphs) == 1
+    assert len(centring._centre_graphs) == 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("first", [torch.inference_mode, torch.no_grad], ids=["inference-first", "no-grad-first"])
 def test_replayed_centring_across_inference_mode(first, monkeypatch):
     """A refold in a forward runs under inference_mode, a construction fold under no_grad: either may come first."""
-    monkeypatch.setattr(k3.ops, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_graphs", {})
     generator = torch.Generator(device="cuda").manual_seed(73)
     w = (torch.randn(128, 128, device="cuda", generator=generator, dtype=torch.float64) * 0.05).bfloat16()
     eager = k3.ops._centre_rows(w, k3.ops._CENTRE_PASSES)
@@ -1341,6 +1510,6 @@ def test_replayed_centring_across_inference_mode(first, monkeypatch):
     for mode in modes + modes:
         with mode():
             assert torch.equal(k3.ops.centre_rows_bf16(w).view(torch.int16), eager.view(torch.int16)), mode
-    assert len(k3.ops._centre_graphs) == 1
-    (_graph, static_in, static_out, _done) = next(iter(k3.ops._centre_graphs.values()))
+    assert len(centring._centre_graphs) == 1
+    (_graph, static_in, static_out, _done) = next(iter(centring._centre_graphs.values()))
     assert not static_in.is_inference() and not static_out.is_inference()

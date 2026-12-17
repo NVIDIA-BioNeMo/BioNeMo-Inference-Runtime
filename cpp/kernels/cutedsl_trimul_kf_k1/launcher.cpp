@@ -128,8 +128,14 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("trimul KF K1 CUBIN has an invalid Hopper variant");
     if (spec.padded && config.embedded_image->sm90.x_chunk.rank == 0)
       throw std::invalid_argument("padded trimul KF K1 CUBIN is missing its x row-chunk TMA metadata");
+    if (spec.planes_e4m3 && (spec.kernel_variant != kStatsVariant || spec.C != 384 || spec.D != 256))
+      throw std::invalid_argument("Hopper E4M3 planes require trimul KF K1_2 with C=384 and D=256");
+    if (spec.transposed && !(spec.padded && spec.planes_e4m3))
+      throw std::invalid_argument("transposed trimul KF K1 requires E4M3 planes and a row-chunk map");
     return;
   }
+  if (spec.planes_e4m3 || spec.transposed)
+    throw std::invalid_argument("E4M3 trimul KF K1 requires Hopper");
   if (config.cubin.kernel_sm == 100 && abi != nullptr && std::strcmp(abi, kSM100LaunchAbi) == 0)
   {
     embedded::SM100LaunchInfo const& sm100 = config.embedded_image->sm100;
@@ -194,14 +200,16 @@ TmaTensorSource channel_major_source(
 }
 
 /* Flat x [rows, C] as the padded kernel's (n, C, rows / n) TMA source: one x row of n positions
- * per (b, i), so a row chunk reaching past n, or a chunk row past the batch, loads zeros.
+ * per (b, i). Incoming E4M3 instead loads columns with stride n*C. The third coordinate
+ * then holds the flattened base index b*n*n + j of each column.
  */
-TmaTensorSource row_chunk_source(FlatTensorView const& view, std::int64_t n, std::int64_t C, std::int64_t x_rows)
+TmaTensorSource
+row_chunk_source(FlatTensorView const& view, std::int64_t n, std::int64_t C, std::int64_t x_rows, bool transposed)
 {
   return TmaTensorSource{
     view.data,
     {static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(C), static_cast<std::uint64_t>(x_rows), 0},
-    {static_cast<std::uint64_t>(C), 1, static_cast<std::uint64_t>(n * C), 0},
+    {static_cast<std::uint64_t>(transposed ? n * C : C), 1, static_cast<std::uint64_t>(transposed ? C : n * C), 0},
   };
 }
 
@@ -224,6 +232,8 @@ void launch_k1(
   bool const pingpong = spec.kernel_variant != 0;
   std::int64_t const w_rows = (pingpong ? 4 : 2) * D;
   std::int64_t const pitch = ab_pitch(n, spec.padded);
+  if (spec.planes_e4m3 && pitch % 16 != 0)
+    throw std::invalid_argument("trimul KF K1 E4M3 plane pitch must be a multiple of 16");
   std::int64_t const ab_positions = n * pitch;
   /* Each batch's rows fill whole 128-row tiles, the last running past them, as do its row statistics. */
   std::uint64_t const batch_tiles = ceil_div(static_cast<std::uint64_t>(n * n), kTileRows);
@@ -267,6 +277,7 @@ void launch_k1(
 
   embedded::SM90LaunchInfo const& metadata = config.embedded_image->sm90;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
+  CUtensorMapDataType const plane_dtype = spec.planes_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::SM90Params device_params{};
   /* The stores cover the first n * P positions of each plane: the n rows, pad columns included (K2
    * never reads them); the pad rows stay unwritten.
@@ -277,8 +288,8 @@ void launch_k1(
   TmaTensorSource const b_source = channel_major_source(params.b, ab_positions, plane, D, nb);
   encode_tma_descriptor(device_params.x_tma, metadata.x, expected_dtype, x_source, "x");
   encode_tma_descriptor(device_params.w_proj_tma, metadata.w_proj, expected_dtype, w_proj_source, "w_in");
-  encode_tma_descriptor(device_params.a_tma, metadata.a, expected_dtype, a_source, "a");
-  encode_tma_descriptor(device_params.b_tma, metadata.b, expected_dtype, b_source, "b");
+  encode_tma_descriptor(device_params.a_tma, metadata.a, plane_dtype, a_source, "a");
+  encode_tma_descriptor(device_params.b_tma, metadata.b, plane_dtype, b_source, "b");
   finalize_sm90_tma_atom(device_params.x_tma, sm90_tma_operation_tag(x_source));
   finalize_sm90_tma_atom(device_params.w_proj_tma, sm90_tma_operation_tag(w_proj_source));
   finalize_sm90_tma_atom(device_params.a_tma, sm90_tma_operation_tag(a_source));
@@ -291,10 +302,11 @@ void launch_k1(
   }
   if (spec.padded)
   {
-    TmaTensorSource const x_chunk_source = row_chunk_source(params.x, n, C, nb * n);
+    std::int64_t const chunk_bases = spec.transposed ? rows : nb * n;
+    TmaTensorSource const x_chunk_source = row_chunk_source(params.x, n, C, chunk_bases, spec.transposed);
     encode_tma_descriptor(device_params.x_chunk_tma, metadata.x_chunk, expected_dtype, x_chunk_source, "x row chunks");
     finalize_sm90_tma_atom(device_params.x_chunk_tma, sm90_tma_operation_tag(x_chunk_source));
-    device_params.x_chunk_coord = CoordTensorS2{{static_cast<std::int32_t>(n), static_cast<std::int32_t>(nb * n)}};
+    device_params.x_chunk_coord = CoordTensorS2{{static_cast<std::int32_t>(n), static_cast<std::int32_t>(chunk_bases)}};
   }
   device_params.x_coord = CoordTensorS1{{static_cast<std::int32_t>(rows)}};
   device_params.a_coord = CoordTensorS2{{static_cast<std::int32_t>(ab_positions), static_cast<std::int32_t>(nb)}};
@@ -578,6 +590,8 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.num_threads,
     image_tile(image),
     image.blocks_per_sm,
+    image.planes_e4m3,
+    image.transposed,
   };
 }
 
@@ -588,7 +602,9 @@ embedded::CubinImage const& find_embedded_cubin(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool padded,
-  KernelTile const& tile)
+  KernelTile const& tile,
+  bool planes_e4m3,
+  bool transposed)
 {
   bool const is_bfloat16 = dtype == DType::kBFloat16;
   embedded::RegistryView const registry = embedded::registry();
@@ -597,8 +613,9 @@ embedded::CubinImage const& find_embedded_cubin(
     embedded::CubinImage const& image = registry.images[index];
     if (
       cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16 && image.C == C && image.D == D
-      && image.kernel_variant == kernel_variant && image.padded == padded
-      && image_tile(image) == tile
+      && image.kernel_variant == kernel_variant && image.padded == padded && image_tile(image) == tile
+      && image.planes_e4m3 == planes_e4m3
+      && image.transposed == transposed
       // an image with a split predates the unit shares and reads total as work items, not units
       && image.split == 0)
       return image;
@@ -606,7 +623,8 @@ embedded::CubinImage const& find_embedded_cubin(
   throw std::invalid_argument(
     "No embedded trimul KF K1 CUBIN for SM" + std::to_string(target_sm) + ", C=" + std::to_string(C)
     + ", D=" + std::to_string(D) + ", variant " + std::to_string(kernel_variant) + (padded ? ", padded a/b" : "")
-    + (tile.ctas != 0 ? ", bnc=" + std::to_string(tile.bnc) + ", ctas=" + std::to_string(tile.ctas) : ""));
+    + (tile.ctas != 0 ? ", bnc=" + std::to_string(tile.bnc) + ", ctas=" + std::to_string(tile.ctas) : "")
+    + (planes_e4m3 ? ", E4M3 planes" : "") + (transposed ? ", transposed" : ""));
 }
 
 std::size_t preload_kernels(CUcontext context, std::int32_t device_sm)
@@ -645,9 +663,12 @@ KernelConfig make_kernel_config(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool padded,
-  KernelTile const& tile)
+  KernelTile const& tile,
+  bool planes_e4m3,
+  bool transposed)
 {
-  embedded::CubinImage const& image = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, padded, tile);
+  embedded::CubinImage const& image
+    = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, padded, tile, planes_e4m3, transposed);
   KernelConfig config{make_kernel_spec(image), dtype, image.cubin, &image};
   /* Reject an image of an older launch ABI here rather than at launch, so callers fall back. */
   validate_image(config);

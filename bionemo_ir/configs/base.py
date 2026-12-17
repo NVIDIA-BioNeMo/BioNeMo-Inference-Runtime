@@ -49,6 +49,10 @@ class BaseConfig(BaseModel):
     """
 
     dtype: str = "float32"
+    enable_fp8: bool = Field(
+        default=False,
+        description="Allow supported operators to use FP8 operands. Other operations keep their configured precision.",
+    )
     norm_epsilon: float = 1e-5
     mask_inf: float = 1e9
     skip_create_weights: bool = False
@@ -99,6 +103,14 @@ class BaseConfig(BaseModel):
                 x.dtype = torch_dtype_to_str(value)
             else:
                 x.dtype = value
+
+        self._recursive_set(setter)
+
+    def set_enable_fp8(self, value: bool) -> None:
+        """Set the FP8 opt-in on this config and its sub-configs without changing their dtypes."""
+
+        def setter(config: "BaseConfig") -> None:
+            config.enable_fp8 = value
 
         self._recursive_set(setter)
 

@@ -61,6 +61,11 @@ walk the tree **by value**. Class defaults are not what a run uses —
 `runtime_args` (`recycling_steps`, …) are a workflow dict, not fields
 on this tree.
 
+`BaseConfig.enable_fp8` defaults to `False`. Call
+`config.set_enable_fp8(True)` before model construction to allow FP8
+throughout a config tree. Only operators with an FP8 implementation use
+the flag. Each module keeps its configured `dtype`.
+
 `EngineConfig` does **not** inherit `BaseConfig`. It wraps one:
 
 ```mermaid

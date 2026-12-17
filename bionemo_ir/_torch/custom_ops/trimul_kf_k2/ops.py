@@ -24,7 +24,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 from bionemo_ir.utils import get_sm_version
 
-from ._config import COUNTER_WORDS, K2Tile
+from ._config import COUNTER_WORDS, K2Tile, anchors
 from .cutedsl import TrimulKFK2CuTe, ab_layout_ok, schedule_fits_i32
 
 _SUPPORTED_DTYPE = torch.bfloat16
@@ -51,8 +51,9 @@ def work_counter(device: torch.device) -> torch.Tensor:
     another capture, since a stream captures one sequence at a time. Repeated captures thus hold one counter per
     stream rather than one per graph.
     """
-    stream = torch.cuda.current_stream(device).cuda_stream
-    key = (device.index, stream, *_capture_id(stream))
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    stream = torch._C._cuda_getCurrentRawStream(index)
+    key = (index, stream, *_capture_id(stream))
     counter = _work_counters.get(key)
     if counter is None:
         if len(key) > 2:
@@ -81,9 +82,12 @@ class TrimulKFK2Op:
     D: int
     outgoing: bool
     _tiles: dict[int, K2Tile] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _e4m3_tiles: dict[tuple[int, bool], K2Tile | None] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def select(self, n: int) -> K2Tile:
-        """The tile a call over ``n`` tokens runs."""
+        """The tile a call over ``n`` tokens on bf16 planes runs."""
         tile = self._tiles.get(n)
         if tile is None:
             selected = self.backend.select(self.D, n, self.outgoing)
@@ -92,9 +96,44 @@ class TrimulKFK2Op:
             tile = self._tiles[n] = selected[1]
         return tile
 
+    @property
+    def offers_e4m3(self) -> bool:
+        """Whether the configs name an E4M3 tile for this width and direction at any anchor."""
+        entries = anchors(self.backend.sm_version, self.D, self.outgoing) or {}
+        return any(tile.ab_dtype == "e4m3" for tiles in entries.values() for tile in tiles)
+
+    @property
+    def runs_e4m3(self) -> bool:
+        """Whether this build runs an E4M3 tile the configs name for this width and direction. Loads every E4M3
+        image the configs name, so that :meth:`e4m3_tile` loads none later; call it outside graph capture."""
+        entries = anchors(self.backend.sm_version, self.D, self.outgoing) or {}
+        named = dict.fromkeys(tile for tiles in entries.values() for tile in tiles if tile.ab_dtype == "e4m3")
+        loaded = [self.backend.supports(self.outgoing, tile) for tile in named]
+        return any(loaded)
+
+    def e4m3_tile(self, n: int) -> K2Tile | None:
+        """The tile a call over ``n`` tokens on E4M3 planes runs, or ``None`` where it stays on bf16: the anchor
+        ``n`` selects names no E4M3 tile, or this build cannot run it."""
+        key = (n, self.backend.force_cubin())
+        if key not in self._e4m3_tiles:
+            selected = self.backend.select(self.D, n, self.outgoing, "e4m3")
+            tile = None if selected is None else selected[1]
+            self._e4m3_tiles[key] = tile if tile is not None and self.backend.supports(self.outgoing, tile) else None
+        return self._e4m3_tiles[key]
+
+    @property
+    def transpose_e4m3(self) -> bool:
+        """SM90 FP8 WGMMA needs K-major inputs. Ask K1 for unit stride along i for incoming."""
+        return not self.outgoing and self.backend.sm_version == 90
+
     def accepts(self, a: torch.Tensor, b: torch.Tensor) -> bool:
         """Whether a call on channel-major ``a`` and ``b`` ``[B, D, N, N]`` can run."""
-        if a.dim() != 4 or a.dtype != _SUPPORTED_DTYPE or not a.is_cuda or isinstance(a, FakeTensor):
+        if (
+            a.dim() != 4
+            or a.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or not a.is_cuda
+            or isinstance(a, FakeTensor)
+        ):
             return False
         B, D, N, N_k = a.shape
         # b shares a's strides, so a's layout check covers both; only b's base address is left to check
@@ -104,45 +143,80 @@ class TrimulKFK2Op:
             and 0 < N == N_k
             and N % TOKEN_ALIGN == 0
             and b.shape == a.shape
-            and b.dtype == _SUPPORTED_DTYPE
+            and b.dtype == a.dtype
             and b.device == a.device
             and not isinstance(b, FakeTensor)
             and get_sm_version(a.device) == self.backend._sm_version
             and b.stride() == a.stride()
-            and ab_layout_ok(a)
+            and ab_layout_ok(a.mT if a.dtype == torch.float8_e4m3fn and self.transpose_e4m3 else a)
             and b.data_ptr() % 16 == 0
+            and (a.dtype == _SUPPORTED_DTYPE or self.e4m3_tile(N) is not None)
             # A tile covers at least one element. Only larger problems need their exact scheduler counts.
-            and (a.numel() < 1 << 31 or schedule_fits_i32(N, B * D, self.select(N)))
+            and (
+                a.numel() < 1 << 31
+                or schedule_fits_i32(N, B * D, self.select(N) if a.dtype == _SUPPORTED_DTYPE else self.e4m3_tile(N))
+            )
         )
 
-    def __call__(self, a: torch.Tensor, b: torch.Tensor, pitched: bool = False) -> torch.Tensor:
+    def __call__(
+        self, a: torch.Tensor, b: torch.Tensor, pitched: bool = False, scale: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """The bf16 product ``[B, D, N, N]`` of K1's ``a`` and ``b``, for the tile tuned for ``N``.
 
         Args:
-            a: bf16 ``[B, D, N, N]`` channel-major operand, dense or a view of K1's padded planes.
+            a: bf16 or E4M3 ``[B, D, N, N]`` channel-major operand, dense or a view of K1's padded planes. E4M3
+                planes run where :meth:`e4m3_tile` names a tile. Pass ``transpose_ab=True`` to K1 when
+                :attr:`transpose_e4m3` holds.
             b: ``a``'s partner, laid out the same way.
             pitched: Write the product's rows at ``a``'s row pitch ``P``, channels ``N`` rows apart: a
                 ``[B, D, N, N]`` view of a ``[B, D, N, P]`` buffer, whose rows start on 128-byte lines when
                 K1 pads its planes. Only a K3 that reads a pitched product takes it (``reads_pitch``).
                 Dense otherwise.
+            scale: For E4M3 planes, fp32 ``[D]`` contiguous on ``a``'s device: channel ``d``'s product is
+                ``scale[d]`` times the contraction of the stored planes (``TrimulKFInputFold.prod_scale``).
+                ``None`` for bf16 planes.
         """
         if not self.accepts(a, b):
             raise ValueError(
-                f"trimul KF K2 needs non-empty bf16 CUDA a and b [B, {self.D}, N, N] with N a multiple of "
-                f"{TOKEN_ALIGN}, dense or K1's padded planes (same strides, unit column stride, row pitch and plane "
-                f"stride multiples of 8 elements), on one device, with N, B * D and tile count fitting int32"
+                f"trimul KF K2 needs non-empty bf16 (or, where E4M3 tiles ship, E4M3) CUDA a and b [B, {self.D}, N, "
+                f"N] with N a multiple of {TOKEN_ALIGN}, dense or K1's padded planes (same strides, unit stride along i "
+                "for incoming SM90 E4M3 or j otherwise, "
+                "row pitch and plane stride whole 16-byte multiples)"
             )
         N = a.shape[2]
-        tile = self.select(N)
+        if a.dtype == _SUPPORTED_DTYPE:
+            if scale is not None:
+                raise ValueError("trimul KF K2 takes a product scale for E4M3 planes only")
+            tile = self.select(N)
+        else:
+            if (
+                scale is None
+                or scale.shape != (self.D,)
+                or scale.dtype != torch.float32
+                or scale.device != a.device
+                or isinstance(scale, FakeTensor)
+                or not scale.is_contiguous()
+            ):
+                raise ValueError(f"trimul KF K2 on E4M3 planes needs a contiguous fp32 scale [{self.D}] beside them")
+            tile = self.e4m3_tile(N)
+            if self.transpose_e4m3:
+                a, b = a.mT, b.mT
+        return self._run_selected(a, b, tile, pitched, scale)
+
+    def _run_selected(
+        self, a: torch.Tensor, b: torch.Tensor, tile: K2Tile, pitched: bool, scale: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Contract K1's physical planes with the selected tile and its matching product scale."""
         counter = work_counter(a.device) if tile.dynamic else None
-        return self.backend.run(a, b, self.outgoing, tile, a.stride(2) if pitched else N, counter)
+        pitch = a.stride(2) if pitched else a.shape[2]
+        return self.backend.run(a, b, self.outgoing, tile, pitch, counter, scale)
 
 
 def get_trimul_kf_k2_op(dtype: torch.dtype | None, hidden_dim: int, outgoing: bool) -> TrimulKFK2Op | None:
     """Return K2 when this build ships it for ``hidden_dim`` and the direction on the current GPU, else ``None``.
 
     SM90, SM100, SM103, SM107 and SM120 can run it from source or packaged CUBINs. A source-free build or
-    ``CUTEDSL_FORCE_CUBIN=1`` requires an image for every tile the width's configs name or fall back to.
+    ``CUTEDSL_FORCE_CUBIN=1`` requires every BF16 tile and fallback. E4M3 images are optional.
     """
     if dtype != _SUPPORTED_DTYPE or not torch.cuda.is_available():
         return None

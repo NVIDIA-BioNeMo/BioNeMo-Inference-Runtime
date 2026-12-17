@@ -22,7 +22,7 @@ here must keep working with it absent.
 
 from ._config import AB_LAYOUTS, TrimulKFK1Selection, TrimulKFK1Tile, ab_pitch, shipped_shapes
 from .cutedsl import TrimulKFK1Output
-from .ops import TrimulKFInputFold, TrimulKFK1Op, fold_input_weights, get_trimul_kf_k1_op
+from .ops import TrimulKFInputFold, TrimulKFK1Op, e4m3_ab_scales, fold_input_weights, get_trimul_kf_k1_op
 
 __all__ = [
     "AB_LAYOUTS",
@@ -32,6 +32,7 @@ __all__ = [
     "TrimulKFK1Selection",
     "TrimulKFK1Tile",
     "ab_pitch",
+    "e4m3_ab_scales",
     "fold_input_weights",
     "get_trimul_kf_k1_op",
     "shipped_shapes",

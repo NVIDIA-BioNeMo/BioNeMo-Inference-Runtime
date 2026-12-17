@@ -67,7 +67,8 @@ struct CubinImage;
  * a and b are [B, D, P, P] planes stored flat over their first N * P positions: P = N for a dense
  * image; P = N rounded up to 64 for a padded one, which loads x one 64-position row chunk at a time
  * through x_chunk_tma. A dense image declares the chunk-load pair too, never reads it, and receives
- * x_tma and x_coord in it.
+ * x_tma and x_coord in it. K1_2 may store E4M3 bytes instead of bf16. Its incoming image uses
+ * x_chunk_tma for columns, with x_chunk_coord (n, rows) and no change to the stats layout.
  *
  * v4 tiles each batch on its own (v3 tiled a launch's rows flat): num_tiles counts every batch's
  * whole 128-row tiles, or pairs of row chunks, so one launch serves any number of batches.
@@ -336,7 +337,7 @@ inline bool operator==(KernelTile const& left, KernelTile const& right)
  * K1_<kernel_variant>: variants 1 and 2 read the interleaved weight fold, and variant 2 also writes the
  * row statistics. On SM100 and SM103 (kernel_sm 100) kernel_variant 0 is K1_B0, which takes a tile, and 1
  * is K1_B1. On SM120, variants 0 and 1 are K1_S0 and K1_S1, both dense. padded writes a and b as [N, N]
- * views of [P, P] planes.
+ * views of [P, P] planes. K1_2 can store E4M3 planes transposed for incoming K2.
  */
 struct KernelSpec
 {
@@ -349,6 +350,8 @@ struct KernelSpec
   std::uint32_t num_threads;
   KernelTile tile;
   std::uint32_t blocks_per_sm;
+  bool planes_e4m3;
+  bool transposed;
 };
 
 struct KernelConfig
@@ -371,7 +374,8 @@ inline std::uint32_t dynamic_smem_bytes(KernelConfig const& config)
  * interleaved fold; w_gate_in the [2D * C] gate fold, read by K1_0 and both SM100 variants; vec_in the
  * fp32 [8D] folded bias terms, which carry the LayerNorm shift and any projection biases; a and b the
  * bf16 [nb * D * P * P] channel-major outputs; planes, read by SM100 K1_B0 in their place, the
- * [2 * nb * D * P * P] a planes of every batch followed by the b planes; stats the fp32 row statistics,
+ * [2 * nb * D * P * P] a planes of every batch followed by the b planes, bf16 or, for a planes_e4m3
+ * image, E4M3 bytes; stats the fp32 row statistics,
  * written by K1_2 alone and sized for rows rounded up to whole 128-row tiles.
  */
 struct LaunchParams
@@ -401,7 +405,9 @@ KernelConfig make_kernel_config(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool padded,
-  KernelTile const& tile = {});
+  KernelTile const& tile = {},
+  bool planes_e4m3 = false,
+  bool transposed = false);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

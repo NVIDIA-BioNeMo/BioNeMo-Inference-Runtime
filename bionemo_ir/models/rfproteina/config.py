@@ -619,10 +619,11 @@ class RFProteinaConfig(BaseConfig):
     def _propagate_trunk_fields(self) -> "RFProteinaConfig":
         """Settle the fields the sub-configs cannot agree on by themselves.
 
-        The trunk runs at the top-level ``dtype``, and owns the latent width
-        because that comes from the checkpoint; the representation follows.
+        The trunk follows the model's ``dtype`` and ``enable_fp8`` settings.
+        The representation takes its latent width from the trunk.
         """
         self.trunk.set_dtype(self.dtype)
+        self.trunk.enable_fp8 = self.enable_fp8
         self.representation.latent_dim = self.trunk.latent_dim
         return self
 

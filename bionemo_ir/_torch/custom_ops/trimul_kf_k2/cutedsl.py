@@ -64,41 +64,70 @@ class TrimulKFK2CuTe(CuteKernelCache):
         self._sm_version = sm_version
         self._kernel_abi = KERNEL_ABIS.get(sm_version)
 
-    def select(self, D: int, n: int, outgoing: bool = True) -> tuple[int, K2Tile] | None:
-        """The anchor a call over ``n`` tokens selects and the tile that runs it in that direction, or ``None`` if
-        ``D`` does not ship."""
-        return select(self._sm_version, D, n, outgoing)
+    @property
+    def sm_version(self) -> int:
+        """The SM whose configs and kernels this backend uses."""
+        return self._sm_version
+
+    def select(self, D: int, n: int, outgoing: bool = True, ab_dtype: str = "bf16") -> tuple[int, K2Tile] | None:
+        """The anchor a call over ``n`` tokens on ``ab_dtype`` planes selects and the tile that runs it in that
+        direction, or ``None`` if ``D`` (or, for ``e4m3``, that anchor) ships no such tile."""
+        return select(self._sm_version, D, n, outgoing, ab_dtype)
 
     def ships(self, D: int, outgoing: bool) -> bool:
-        """Whether this build can run width ``D`` in one direction, from source or from packaged CUBINs: a
-        source-free build, or ``CUTEDSL_FORCE_CUBIN=1``, needs an image for every tile the configs name or fall
-        back to."""
+        """Whether this build can run width ``D`` in one direction on bf16 planes, from source or from packaged
+        CUBINs: a source-free build, or ``CUTEDSL_FORCE_CUBIN=1``, needs an image for every bf16 tile the configs
+        name or fall back to. E4M3 tiles are optional (:meth:`supports`)."""
         entries = anchors(self._sm_version, D, outgoing)
         if not entries:
             return False
-        if not self.force_cubin():
-            try:
-                load_source_module(__package__)
-            except ImportError:
-                pass
-            else:
-                return True
+        if self._has_source():
+            return True
+        if self._kernel_abi is None:
+            return False
         try:
             for tile in shipped_tiles(list(entries.values())):
-                self._load_cubin_executable(self._key(outgoing, tile), outgoing, tile)
+                if tile.ab_dtype == "bf16":
+                    self._load_cubin_executable(self._key(outgoing, tile), outgoing, tile)
         except (CuTeDSLKernelLibraryError, RuntimeError):
             return False
         return True
 
+    def supports(self, outgoing: bool, tile: K2Tile) -> bool:
+        """Whether this build runs ``tile`` in one direction: from source, or from a packaged CUBIN."""
+        if self._has_source():
+            return True
+        if self._kernel_abi is None:
+            return False
+        try:
+            self._load_cubin_executable(self._key(outgoing, tile), outgoing, tile)
+        except (CuTeDSLKernelLibraryError, RuntimeError):
+            return False
+        return True
+
+    def _has_source(self) -> bool:
+        """Whether tiles compile from source here: the sources ship and ``CUTEDSL_FORCE_CUBIN`` is unset."""
+        if self.force_cubin():
+            return False
+        try:
+            load_source_module(__package__)
+        except ImportError:
+            return False
+        return True
+
     def _key(self, outgoing: bool, tile: K2Tile) -> tuple:
+        if self._sm_version == 90 and tile.ab_dtype == "bf16":
+            return (self._sm_version, outgoing, *tile[:-1])
         return (self._sm_version, outgoing, *tile)
 
     def _load_cubin_executable(
         self, key: tuple, outgoing: bool, tile: K2Tile, source_error: Exception | None = None
     ) -> Any:
-        # A cached source build from an older backend is not evidence that this library ships the tile.
-        if not isinstance(self._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
-            self._compiled_cache.pop(key, None)
+        cached = self._compiled_cache.get(key)
+        if isinstance(cached, CuTeDSLKernelLibraryExecutable):
+            return cached
+        # An older backend may have stored a source executable under the CUBIN key.
+        self._compiled_cache.pop(key, None)
         if isinstance(tile, TrimulKFK2Sm120Tile):
             executable_type = TrimulKFK2Sm120CubinExecutable
         elif isinstance(tile, TrimulKFK2Sm100Tile):
@@ -127,9 +156,6 @@ class TrimulKFK2CuTe(CuteKernelCache):
         # The Driver launcher resolves its module in the current context. A source executable holds a device
         # module and its host wrapper bakes in the active SM count, even for two GPUs with the same compute capability.
         if self.force_cubin():
-            executable = self._compiled_cache.get(key)
-            if isinstance(executable, CuTeDSLKernelLibraryExecutable):
-                return executable
             return self._load_cubin_executable(key, outgoing, tile)
         device = torch.cuda.current_device()
         source_key = ("source", device, *key)
@@ -163,6 +189,7 @@ class TrimulKFK2CuTe(CuteKernelCache):
                     tile.split_epi,
                     num_sms,
                     tile.dynamic,
+                    tile.ab_dtype,
                 )
             self.save_to_cache(disk_key, executable)
         self._compiled_cache[source_key] = executable
@@ -176,10 +203,11 @@ class TrimulKFK2CuTe(CuteKernelCache):
         tile: K2Tile,
         prod_pitch: int | None = None,
         counter: torch.Tensor | None = None,
+        scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Contract ``a`` and ``b`` ``[B, D, N, N]`` with ``tile``; the caller has validated the operands.
 
-        ``a`` and ``b`` may be views of K1's padded planes. The product is a ``[B, D, N, N]`` view of a
+        ``a`` and ``b`` may be views of K1's padded planes. The product is a bf16 ``[B, D, N, N]`` view of a
         ``[B, D, N, prod_pitch]`` buffer: rows ``prod_pitch`` elements apart (``N``, dense, by default),
         channels ``N`` rows apart; its pad columns hold zeros wherever a column tile reaches them. A dynamic tile
         takes ``counter``, int32 ``[COUNTER_WORDS]`` on ``a``'s device, zero before the call and zero again after
@@ -194,6 +222,8 @@ class TrimulKFK2CuTe(CuteKernelCache):
         dense_only = isinstance(tile, (TrimulKFK2Sm100Tile, TrimulKFK2Sm120Tile))
         if dense_only and prod_pitch != N:
             raise ValueError(f"trimul KF K2 tile {tile} writes a dense product; got pitch {prod_pitch} for N={N}")
+        if (tile.ab_dtype == "e4m3") != (scale is not None):
+            raise ValueError(f"trimul KF K2 tile {tile} {'needs' if scale is None else 'takes no'} a product scale")
         l = B * D  # noqa: E741
         if not schedule_fits_i32(N, l, tile):
             raise ValueError(f"trimul KF K2 needs N, B * D and its tile count to fit int32; got N={N}, B * D={l}")
@@ -205,14 +235,16 @@ class TrimulKFK2CuTe(CuteKernelCache):
         on_device = a.get_device() == torch.cuda.current_device()
         with contextlib.nullcontext() if on_device else torch.cuda.device(a.device):
             executable = self._get_or_compile(outgoing, tile)
-            buffer = torch.empty((B, D, N, prod_pitch), dtype=a.dtype, device=a.device)
+            buffer = torch.empty((B, D, N, prod_pitch), dtype=torch.bfloat16, device=a.device)
             args = [a.as_strided((span,), (1,)), b.as_strided((span,), (1,)), buffer.view(-1), N, l, pitch, plane]
             if not dense_only:
                 args += [prod_pitch, N * prod_pitch]
             if tile.dynamic:
                 args.append(counter)
+            if scale is not None:
+                args.append(scale)
             launch_compiled_kernel(executable, *args)
-        return buffer[..., :N]
+        return buffer if prod_pitch == N else buffer[..., :N]
 
 
 def schedule_fits_i32(n: int, planes: int, tile: K2Tile) -> bool:
@@ -240,15 +272,17 @@ def ab_strides(t: torch.Tensor) -> tuple[int, int]:
 
 
 def ab_layout_ok(t: torch.Tensor) -> bool:
-    """Whether ``t`` ``[B, D, N, N]`` is laid out as K2 reads it; TMA needs 16-byte strides and base."""
+    """Whether ``t`` ``[B, D, N, N]`` is laid out as K2 reads it; TMA needs 16-byte strides and base, so E4M3
+    rows and planes sit a multiple of 16 elements apart."""
     _, D, N, _ = t.shape
     pitch, plane = ab_strides(t)
+    align = 16 // t.element_size()
     return (
         t.stride(3) == 1
         and pitch >= N
-        and pitch % 8 == 0
+        and pitch % align == 0
         and plane >= N * pitch
-        and plane % 8 == 0
+        and plane % align == 0
         and (t.shape[0] == 1 or t.stride(0) == D * plane)
         and t.data_ptr() % 16 == 0
     )

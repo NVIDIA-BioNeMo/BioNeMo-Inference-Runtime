@@ -52,6 +52,10 @@ past ``N`` and the columns tail tiles save, and ties go to the wider tile, then 
 ``K2_B0`` tile on paired CTAs runs them unpaired where ``N`` takes an odd number of its column tiles, as anchors
 sit at multiples of 8 and a pair would otherwise compute a whole column tile past ``N``: its :func:`fallback`,
 which shipped bundles therefore also compile.
+
+SM90 ``K2_0`` tiles with ``"ab_dtype": "e4m3"`` contract K1's E4M3 planes and rescale the BF16
+product per channel. A call uses E4M3 only when the nearest anchor has a matching tile for its
+direction and both kernels are available. Each anchor retains its BF16 tiles.
 """
 
 from __future__ import annotations
@@ -84,7 +88,7 @@ _SM120_KEYS = frozenset(
         "epi_stages",
     }
 )
-#: Contraction k-block, fixed by every variant.
+#: SM90 bf16 contraction k-block. E4M3 fits twice as many elements in the same 128 bytes.
 TILE_K = 64
 #: Words of a dynamic tile's work counter (one used; the rest keep it on its own 16-byte line).
 COUNTER_WORDS = 4
@@ -102,6 +106,8 @@ _SM100_KEYS = {
 }
 #: Keys an SM100 variant may add to its required ones.
 _SM100_OPTIONAL = {"K2_B0": frozenset({"cluster_n"})}
+#: Operand types of the a/b planes a tile reads: bf16, or E4M3 with a per-channel product scale.
+AB_DTYPES = ("bf16", "e4m3")
 #: SM100 column tiles: whole 32-wide epilogue subtiles, which also split evenly across a CTA pair's halves of B.
 _SM100_TILE_N = range(32, 257, 32)
 #: Rows of a CTA-pair tile, and the column block whose remainder ``K2_B2``'s tail tiles cover.
@@ -118,6 +124,7 @@ class TrimulKFK2Tile(NamedTuple):
     split_epi: bool = False
     #: Clusters claim work units from a global counter (``K2_0`` and ``K2_2``).
     dynamic: bool = False
+    ab_dtype: str = "bf16"
 
     @property
     def cluster_n(self) -> int:
@@ -143,6 +150,11 @@ class TrimulKFK2Sm100Tile(NamedTuple):
     cluster_n: int = 1
     clc: bool = False
     tail_w: int = 0
+
+    @property
+    def ab_dtype(self) -> str:
+        """Blackwell tiles read BF16 planes."""
+        return "bf16"
 
     @property
     def dynamic(self) -> bool:
@@ -175,6 +187,11 @@ class TrimulKFK2Sm120Tile(NamedTuple):
     blocks_per_sm: int
     epi_n: int
     epi_stages: int
+
+    @property
+    def ab_dtype(self) -> str:
+        """Blackwell tiles read BF16 planes."""
+        return "bf16"
 
     @property
     def dynamic(self) -> bool:
@@ -312,10 +329,9 @@ def parse_tile(entry: Any, source: str, kernel_abi: str = "sm90") -> K2Tile:
         return _parse_sm120_tile(entry, source)
     variant = entry.get("kernel_variant")
     if variant in ("K2_0", "K2_2"):
-        if not _K2_0_KEYS <= set(entry) <= _K2_0_KEYS | _K2_0_OPTIONAL:
-            raise ValueError(
-                f"{source}: {variant} takes exactly {sorted(_K2_0_KEYS)}, optionally {sorted(_K2_0_OPTIONAL)}"
-            )
+        optional = _K2_0_OPTIONAL | {"ab_dtype"} if variant == "K2_0" else _K2_0_OPTIONAL
+        if not _K2_0_KEYS <= set(entry) <= _K2_0_KEYS | optional:
+            raise ValueError(f"{source}: {variant} takes exactly {sorted(_K2_0_KEYS)}, optionally {sorted(optional)}")
         tile = TrimulKFK2Tile(
             variant,
             int(entry["tile_n"]),
@@ -323,7 +339,10 @@ def parse_tile(entry: Any, source: str, kernel_abi: str = "sm90") -> K2Tile:
             int(entry["defer_kmin"]),
             bool(entry["split_epi"]),
             bool(entry.get("dynamic", False)),
+            entry.get("ab_dtype", "bf16"),
         )
+        if tile.ab_dtype not in AB_DTYPES:
+            raise ValueError(f"{source}: {variant} takes ab_dtype as one of {AB_DTYPES}, got {tile.ab_dtype!r}")
         clusters = (1, 2) if variant == "K2_0" else (2,)
         if tile.tile_n not in _K2_0_TILE_N or tile.cluster_m not in clusters or tile.defer_kmin < 0:
             raise ValueError(f"{source}: unsupported {variant} tile {tile}")
@@ -341,21 +360,23 @@ def parse_tile(entry: Any, source: str, kernel_abi: str = "sm90") -> K2Tile:
 
 
 def parse_tiles(entry: Any, source: str, kernel_abi: str = "sm90") -> tuple[K2Tile, ...]:
-    """One direction's tile, or the tiles a list names (each padding N its own way), widest first."""
+    """One direction's tile, or the tiles a list names (each padding N its own way among those of one
+    ``ab_dtype``), widest first."""
     if not isinstance(entry, list):
         return (parse_tile(entry, source, kernel_abi),)
     tiles = tuple(
         sorted(
             (parse_tile(item, f"{source}[{i}]", kernel_abi) for i, item in enumerate(entry)),
-            key=lambda t: (-t.tile_n, t.kernel_variant),
+            key=lambda t: (-t.tile_n, t.kernel_variant, t.ab_dtype),
         )
     )
     if kernel_abi == "sm100":
-        if len(tiles) < 2 or len({(tile.tile_n * tile.cluster_n, tile.tail_w) for tile in tiles}) != len(tiles):
+        paddings = {(tile.tile_n * tile.cluster_n, tile.tail_w) for tile in tiles}
+        if len(tiles) < 2 or len(paddings) != len(tiles):
             raise ValueError(f"{source}: a tile list names two or more tiles that pad N differently")
         return tiles
-    if len(tiles) < 2 or len({tile.tile_n for tile in tiles}) != len(tiles):
-        raise ValueError(f"{source}: a tile list names two or more tiles of distinct widths")
+    if len(tiles) < 2 or len({(tile.ab_dtype, tile.tile_n) for tile in tiles}) != len(tiles):
+        raise ValueError(f"{source}: a tile list names two or more tiles of distinct widths per ab_dtype")
     return tiles
 
 
@@ -372,16 +393,16 @@ def parse_entry(entry: Any, source: str, kernel_abi: str = "sm90") -> tuple[tupl
 def parse_configs(
     configs: dict[str, Any], source: str = "configs", outgoing: bool = True, kernel_abi: str = "sm90"
 ) -> dict[int, tuple[K2Tile, ...]]:
-    """``anchor -> tiles`` (widest first) of one direction for one ``kernel_abi`` bundle's ``configs``, in ascending
-    anchor order."""
+    """``anchor -> tiles`` (widest first, of every ``ab_dtype``) of one direction for one ``kernel_abi`` bundle's
+    ``configs``, in ascending anchor order."""
     entries: dict[int, tuple[K2Tile, ...]] = {}
     for key, entry in configs.items():
         match = _KEY_RE.fullmatch(key)
         if match is None:
             raise ValueError(f"{source}: invalid trimul KF K2 config key {key!r}; expected 'S=<anchor>'")
         entries[int(match["bucket"])] = parse_entry(entry, f"{source}: {key}", kernel_abi)[0 if outgoing else 1]
-    if not entries:
-        raise ValueError(f"{source}: declares no K2 tile")
+    if not entries or any(not any(tile.ab_dtype == "bf16" for tile in tiles) for tiles in entries.values()):
+        raise ValueError(f"{source}: each anchor needs a bf16 K2 tile {'outgoing' if outgoing else 'incoming'}")
     return dict(sorted(entries.items()))
 
 
@@ -429,7 +450,8 @@ def runtime_tile(tile: K2Tile, n: int) -> K2Tile:
         return alternate if alternate is not None and -(-n // tile.tile_n) % tile.cluster_n else tile
     if tile.cluster_n > 1 and -(-n // tile.tile_n) % tile.cluster_n:
         tile = fallback(tile)
-    if tile.defer_kmin > -(-n // TILE_K):
+    tile_k = 2 * TILE_K if tile.ab_dtype == "e4m3" else TILE_K
+    if tile.defer_kmin > -(-n // tile_k):
         raise ValueError(f"trimul KF K2 tile {tile} defers {tile.defer_kmin} k-blocks; N={n} has fewer")
     return tile
 
@@ -457,14 +479,18 @@ def nearest_bucket(buckets: tuple[int, ...] | list[int], seqlen: int) -> int:
     return min(buckets, key=lambda anchor: (abs(anchor - seqlen), anchor))
 
 
-def select(sm: int, D: int, n: int, outgoing: bool = True) -> tuple[int, K2Tile] | None:
-    """The anchor a call over ``n`` tokens selects and the tile that runs it in that direction, or ``None`` if ``D``
-    does not ship."""
+def select(sm: int, D: int, n: int, outgoing: bool = True, ab_dtype: str = "bf16") -> tuple[int, K2Tile] | None:
+    """The anchor a call over ``n`` tokens on ``ab_dtype`` planes selects and the tile that runs it in that direction,
+    or ``None`` if ``D`` does not ship or, for ``e4m3``, the nearest anchor names no E4M3 tile for the direction."""
+    if ab_dtype not in AB_DTYPES:
+        raise ValueError(f"unknown trimul KF K2 ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
     entries = anchors(sm, D, outgoing)
     if not entries:
         return None
     bucket = nearest_bucket(list(entries), n)
-    tiles = entries[bucket]
+    tiles = tuple(tile for tile in entries[bucket] if tile.ab_dtype == ab_dtype)
+    if not tiles:
+        return None
     if D == 32 and bucket == 384 and len(tiles) == 2:
         # On the RTX PRO 6000, 64 columns won warm replay only when K=32 eliminated
         # the K=64 tail (N=416). At N=392 and 440, 128 columns won in both directions.

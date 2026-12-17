@@ -243,6 +243,7 @@ class PairUpdateBlock(nn.Module):
         pair_write: Literal["sum", "hadamard"] = "sum",
         use_tri_mult: bool = True,
         trimul_bias: bool = True,
+        enable_fp8: bool = False,
     ) -> None:
         super().__init__()
         if pair_write not in ("sum", "hadamard"):
@@ -266,6 +267,7 @@ class PairUpdateBlock(nn.Module):
             "norm_bias": trimul_bias,
             "dtype": dtype,
             "high_precision": trimul_high_precision,
+            "enable_fp8": enable_fp8,
             "mean_normalization": False,
             "pair_mask_left_aligned": pair_mask_left_aligned,
         }

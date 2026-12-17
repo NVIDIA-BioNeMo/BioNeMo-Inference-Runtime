@@ -52,7 +52,11 @@ class TrimulKFK1CubinExecutable(CuTeDSLKernelLibraryExecutable):
         D: int,
         kernel_variant: str,
         ab_layout: str = "dense",
+        ab_dtype: str = "bf16",
     ) -> None:
+        planes = {"planes_e4m3": True} if ab_dtype == "e4m3" else {}
+        if ab_layout == "transposed":
+            planes["transposed"] = True
         try:
             config = launcher.make_kernel_config(
                 target_sm,
@@ -60,7 +64,8 @@ class TrimulKFK1CubinExecutable(CuTeDSLKernelLibraryExecutable):
                 C,
                 D,
                 int(kernel_variant.removeprefix("K1_")),
-                padded=ab_layout == "padded",
+                padded=ab_layout != "dense",
+                **planes,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(

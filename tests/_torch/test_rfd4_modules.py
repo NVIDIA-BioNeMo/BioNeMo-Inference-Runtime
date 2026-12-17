@@ -59,6 +59,7 @@ from bionemo_ir._torch.layers.triangle_nodes import (
 )
 from bionemo_ir._torch.modules.rfproteina.contracts import RFProteinaConversionReport
 from bionemo_ir._torch.modules.rfproteina.representation_builder import RFProteinaRepresentationBuilder
+from bionemo_ir.configs import BaseConfig
 from bionemo_ir.hubs import resolve_rfproteina_autoencoder_checkpoint, resolve_rfproteina_checkpoint
 from bionemo_ir.hubs.local import LOCAL_CHECKPOINTS, load_local_weights
 from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix
@@ -182,6 +183,7 @@ def test_rfproteina_pretrained_config_selects_attention_backend(monkeypatch: pyt
     )
     config = RFProteina.get_pretrained_config(SupMat.RFProteina)
 
+    assert config.enable_fp8 is False
     assert config.dtype == "bfloat16"
     assert config.trunk.dtype == "bfloat16"
     assert config.decoder.dtype == "float32"
@@ -193,6 +195,58 @@ def test_rfproteina_pretrained_config_selects_attention_backend(monkeypatch: pyt
     assert selected_dtypes == [torch.bfloat16]
     with pytest.raises(ValueError, match="pretrained config not found"):
         RFProteina.get_pretrained_config("unknown")
+
+
+def test_enable_fp8_propagates_without_changing_module_dtypes() -> None:
+    assert BaseConfig().enable_fp8 is False
+    config = RFProteinaConfig()
+    modules = (config, config.trunk, config.representation, config.decoder)
+    dtypes = [module.dtype for module in modules]
+    for enabled in (True, False):
+        config.set_enable_fp8(enabled)
+        assert all(module.enable_fp8 is enabled for module in modules)
+        assert [module.dtype for module in modules] == dtypes
+        assert RFProteinaConfig.model_validate(config.model_dump()).trunk.enable_fp8 is enabled
+
+
+def test_standalone_trunk_respects_enable_fp8_and_explicit_override() -> None:
+    config = _small_config(enable_fp8=True)
+    assert LocalLatentsTransformer(config).pair_update_layers[0].tri_mult_out.enable_fp8
+    assert not LocalLatentsTransformer(config, enable_fp8=False).pair_update_layers[0].tri_mult_out.enable_fp8
+    assert config.enable_fp8
+
+
+@pytest.mark.parametrize("enable_fp8", [False, True])
+def test_rfproteina_enable_fp8_reaches_both_trimul_directions(enable_fp8: bool) -> None:
+    config = RFProteinaConfig(
+        enable_fp8=enable_fp8,
+        trunk=_small_config(pair_dim=384, trimul_hidden_dim=256),
+        decoder=RFProteinaDecoderConfig(token_dim=32, condition_dim=8, latent_dim=4, num_layers=2, num_heads=4),
+    )
+    assert config.trunk.enable_fp8 is enable_fp8
+    model = RFProteina(config)
+    update = model.velocity_model.pair_update_layers[0]
+    for node in (update.tri_mult_out, update.tri_mult_in):
+        assert node.enable_fp8 is enable_fp8
+        assert node.dtype == node.high_precision_dtype == torch.bfloat16
+        if node.kf_available:
+            k1, k2, _ = node._kf_ops
+            assert k1.allow_e4m3 is enable_fp8
+            assert (node._kf_e4m3_fold is not None) == (enable_fp8 and k1.runs_e4m3 and k2.runs_e4m3)
+
+
+@pytest.mark.parametrize("loader", ["from_checkpoints", "from_bundle"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rfproteina_factory_forwards_enable_fp8(loader: str, enabled: bool) -> None:
+    from bionemo_ir.models.rfproteina.factory import RFProteinaFactory
+
+    options: dict[str, object] = {"bundle_path": "bundle"} if loader == "from_bundle" else {}
+    if enabled:
+        options["enable_fp8"] = True
+    RFProteinaFactory.validate_args(options)
+    with patch.object(RFProteina, loader) as load:
+        RFProteinaFactory.create_model(engine_kwargs=options, runtime_args={"path_length_cutoff": 64})
+    assert load.call_args.kwargs["enable_fp8"] is enabled
 
 
 def test_rfproteina_lazy_encoder_inherits_autoencoder_precision(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -349,6 +403,7 @@ def _oss_trunk_shapes(
 
 def test_rfproteina_released_config() -> None:
     config = RFProteinaConfig()
+    assert config.enable_fp8 is False
     assert config.trunk.enable_token_pad
     assert config.trunk.token_dim == 768
     assert config.trunk.pair_dim == 384

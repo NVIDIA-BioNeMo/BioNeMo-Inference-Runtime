@@ -173,7 +173,8 @@ def test_k1_requires_local_lengths_and_aligned_live_folds(monkeypatch: pytest.Mo
     c = d = 32
     n = call.x.shape[1]
     op = TrimulKFK1Op(TrimulKFK1CuTe(SM_VERSION), c, d)
-    op._selections[n] = TrimulKFK1Selection(n, "K1_0")
+    monkeypatch.setattr(op.backend, "select", lambda *_: TrimulKFK1Selection(n, "K1_0"))
+    monkeypatch.setattr(op.backend, "supports", lambda *_: True)
     assert op.accepts(call.x, call.actual_seqlen)
     assert not op.accepts(call.x, call.actual_seqlen.cpu())
     fold = TrimulKFInputFold(
@@ -189,6 +190,42 @@ def test_k1_requires_local_lengths_and_aligned_live_folds(monkeypatch: pytest.Mo
     misaligned = fold.proj.new_empty(fold.proj.numel() + 1)[1:].view_as(fold.proj)
     with pytest.raises(ValueError, match="16-byte-aligned"):
         op(call.x, call.actual_seqlen, replace(fold, proj=misaligned), 1e-5)
+
+
+def test_k1_launch_follows_force_cubin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached padded launch must give way to dense BF16 if only the dense image ships."""
+    call = _k3_call(monkeypatch)
+    backend = TrimulKFK1CuTe(SM_VERSION)
+    op = TrimulKFK1Op(backend, 32, 32)
+    monkeypatch.setattr(backend, "select", lambda c, d, n: TrimulKFK1Selection(n, "K1_0", "padded"))
+    monkeypatch.setattr(backend, "supports", lambda *args: not backend.force_cubin())
+    layouts = []
+    monkeypatch.setattr(backend, "run", lambda *args: layouts.append(args[-1].ab_layout))
+    fold = TrimulKFInputFold(
+        call.x.new_empty(64, 32), call.x.new_empty(64, 32), call.x.new_empty(128, 32), call.stats.new_empty(256)
+    )
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    op(call.x, call.actual_seqlen, fold, 1e-5)
+    monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
+    op(call.x, call.actual_seqlen, fold, 1e-5)
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN")
+    op(call.x, call.actual_seqlen, fold, 1e-5)
+    assert layouts == ["padded", "dense", "padded"]
+
+
+def test_k3_pitched_product_follows_force_cubin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Switching to a library without the pitched K3 image must make K2 write dense products."""
+    backend = TrimulKFK3CuTe(90)
+    op = TrimulKFK3Op(backend, 384, 256)
+    n = 504
+    assert op.select(n).reads_pitch
+    monkeypatch.setattr(backend, "supports_pitch", lambda *_: not backend.force_cubin())
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+    assert op.reads_pitch(n, True)
+    monkeypatch.setenv("CUTEDSL_FORCE_CUBIN", "1")
+    assert not op.reads_pitch(n, True)
+    monkeypatch.delenv("CUTEDSL_FORCE_CUBIN")
+    assert op.reads_pitch(n, True)
 
 
 def test_bound_ops_decline_another_architecture(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,14 +259,15 @@ def test_regular_backend_does_not_reuse_a_foreign_sm(
     assert second._sm_version == 100 and second is not first and second is get()
 
 
-def test_k1_bounds_use_the_actual_plane_pitch() -> None:
+def test_k1_bounds_use_the_actual_plane_pitch(monkeypatch: pytest.MonkeyPatch) -> None:
     n = 520
     max_dense = MAX_LAUNCH_ROWS // (n * n)
     sm120 = TrimulKFK1Op(TrimulKFK1CuTe(120), 64, 64)
     assert sm120._launch_size_ok(max_dense, n)
     assert not sm120._launch_size_ok(max_dense + 1, n)
     sm100 = TrimulKFK1Op(TrimulKFK1CuTe(100), 64, 64)
-    sm100._selections[n] = TrimulKFK1Selection(n, "K1_B0", "padded")
+    monkeypatch.setattr(sm100.backend, "select", lambda *_: TrimulKFK1Selection(n, "K1_B0", "padded"))
+    monkeypatch.setattr(sm100.backend, "supports", lambda *_: True)
     assert not sm100._launch_size_ok(max_dense, n)
 
 

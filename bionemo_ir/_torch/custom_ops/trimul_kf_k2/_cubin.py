@@ -40,7 +40,7 @@ SM100_VARIANTS = ("K2_B0", "K2_B1", "K2_B2")
 class TrimulKFK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
     """Match the CuTeDSL compiled-function call ABI using the C++ launcher.
 
-    A dynamic tile runs its dynamic image, which claims work units from the counter the call passes last. A library
+    A dynamic tile runs its dynamic image, which claims work units from a counter before any E4M3 scale. A library
     built before that image existed (no image, or a launcher without the ``dynamic`` axis) runs the tile's static
     image instead, which ignores the counter: the same product, on the static schedule.
 
@@ -61,15 +61,17 @@ class TrimulKFK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
             tile.defer_kmin,
             tile.split_epi,
         )
+        self._scaled = tile.ab_dtype == "e4m3"
+        operands = {"ab_e4m3": True} if self._scaled else {}
         config = None
         if tile.dynamic:
             try:
-                config = launcher.make_kernel_config(*geometry, dynamic=True)
+                config = launcher.make_kernel_config(*geometry, dynamic=True, **operands)
             except (RuntimeError, TypeError, ValueError):
                 config = None
         if config is None:
             try:
-                config = launcher.make_kernel_config(*geometry)
+                config = launcher.make_kernel_config(*geometry, **operands)
             except (RuntimeError, TypeError, ValueError) as error:
                 raise CuTeDSLKernelVariantUnavailable(
                     f"No trimul KF K2 CUBIN for SM{target_sm}, outgoing={outgoing}, {tile}"
@@ -78,6 +80,7 @@ class TrimulKFK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
         self._launcher = launcher
         self._config = config
         self.dynamic = bool(getattr(config.spec, "dynamic", False))
+        self._counter_arg = tile.dynamic
 
     def __call__(
         self,
@@ -90,8 +93,14 @@ class TrimulKFK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
         ab_plane: int | None = None,
         prod_pitch: int | None = None,
         prod_plane: int | None = None,
-        counter: torch.Tensor | None = None,
+        *extra: torch.Tensor,
     ) -> None:
+        # The source ABI appends the requested schedule's counter, then the optional product scale.
+        # A static fallback still consumes the counter argument but never reads its contents.
+        if len(extra) != int(self._counter_arg) + int(self._scaled):
+            raise CuTeDSLKernelVariantUnavailable("trimul KF K2 CUBIN received the wrong counter or product scale")
+        counter = extra[0] if self._counter_arg else None
+        scale = extra[-1] if self._scaled else None
         library = self._kernel_library
         params = self._launcher.LaunchParams()
         params.a = tensor_flat(library, a)
@@ -106,6 +115,8 @@ class TrimulKFK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
             params.prod_plane = n * n if prod_plane is None else prod_plane
         elif prod_pitch not in (None, n) or prod_plane not in (None, n * n):
             raise CuTeDSLKernelVariantUnavailable("this trimul KF K2 CUBIN library predates pitched products")
+        if scale is not None:
+            params.scale = tensor_flat(library, scale)
         if self.dynamic:
             if counter is None:
                 raise ValueError("a dynamic trimul KF K2 CUBIN claims its work from a counter; pass one")

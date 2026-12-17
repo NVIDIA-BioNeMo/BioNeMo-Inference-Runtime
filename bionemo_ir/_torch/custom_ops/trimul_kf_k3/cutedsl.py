@@ -33,7 +33,7 @@ from bionemo_ir._torch.utils.kernel import (
 from bionemo_ir.dsl_kernels.cute_cache import FORCE_CUBIN_ENV, CuteKernelCache
 from bionemo_ir.logger import logger
 
-from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, batch_chunks
+from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, batch_chunks, flat_batch
 from ._config import KERNEL_ABIS, PITCHED_VARIANTS, TrimulKFK3Selection, anchors, select
 from ._cubin import TrimulKFK3CubinExecutable, TrimulKFK3Sm100CubinExecutable, TrimulKFK3Sm120CubinExecutable
 
@@ -130,9 +130,11 @@ class TrimulKFK3CuTe(CuteKernelCache):
                 f"trimul KF K3 runs from source only on SM{self._sm_version}, and this build has no kernel sources"
             ) from source_error
         product = "pitched" if pitched else "dense"
-        if not isinstance(TrimulKFK3CuTe._compiled_cache.get(key), CuTeDSLKernelLibraryExecutable):
-            # A source build cached under the key would pass for the CUBIN; only the library proves that one ships.
-            TrimulKFK3CuTe._compiled_cache.pop(key, None)
+        cached = self._compiled_cache.get(key)
+        if isinstance(cached, CuTeDSLKernelLibraryExecutable):
+            return cached
+        # An older backend may have stored a source executable under the CUBIN key.
+        self._compiled_cache.pop(key, None)
 
         def make(library: ModuleType, launcher: Any) -> CuTeDSLKernelLibraryExecutable:
             if kernel_abi == "sm90":
@@ -184,7 +186,6 @@ class TrimulKFK3CuTe(CuteKernelCache):
         if executable is not None and (not force_cubin or isinstance(executable, CuTeDSLKernelLibraryExecutable)):
             return executable
         if force_cubin:
-            TrimulKFK3CuTe._compiled_cache.pop(key, None)
             return self._load_cubin_executable(key, C, D, kernel_variant, residual, pitched=pitched)
         try:
             source = load_source_module(__package__)
@@ -233,7 +234,6 @@ class TrimulKFK3CuTe(CuteKernelCache):
         single_launch = KERNEL_ABIS[self._sm_version] in ("sm100", "sm120")
         if single_launch and pitched:
             raise ValueError(f"trimul KF K3 {selection.kernel_variant} reads a dense product; got row pitch {pitch}")
-        seqlen = None if actual_seqlen is None else actual_seqlen.view(B * N)
         w_out = w_out.view(-1)
         w_gate_out = w_gate_out.view(-1)
         # Source compilation sizes its persistent grid on the current device; launch selects that device's stream.
@@ -250,7 +250,7 @@ class TrimulKFK3CuTe(CuteKernelCache):
                     w_out,
                     w_gate_out,
                     vec_out,
-                    seqlen,
+                    None if actual_seqlen is None else actual_seqlen.view(-1),
                     out.view(-1),
                     N,
                     B,
@@ -264,19 +264,19 @@ class TrimulKFK3CuTe(CuteKernelCache):
                     flat_prod = prod[b0:b1].as_strided((span,), (1,))
                     prod_strides = (pitch, plane)
                 else:
-                    flat_prod = prod[b0:b1].view(-1)
+                    flat_prod = flat_batch(prod, B, b0, b1)
                     # a variant that can read a pitch takes none for a dense product
                     prod_strides = (None, None) if selection.kernel_variant in PITCHED_VARIANTS else ()
                 launch_compiled_kernel(
                     executable,
                     flat_prod,
-                    x[b0:b1].view(-1),
+                    flat_batch(x, B, b0, b1),
                     w_out,
                     w_gate_out,
                     vec_out,
-                    None if stats is None else stats[b0:b1].view(-1),
-                    None if seqlen is None else seqlen[b0 * N : b1 * N],
-                    out[b0:b1].view(-1),
+                    None if stats is None else flat_batch(stats, B, b0, b1),
+                    None if actual_seqlen is None else flat_batch(actual_seqlen, B, b0, b1),
+                    flat_batch(out, B, b0, b1),
                     nb * N * N,
                     N,
                     nb,

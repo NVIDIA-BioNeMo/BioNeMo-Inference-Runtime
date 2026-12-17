@@ -49,6 +49,7 @@ _ENGINE_KWARG_KEYS = (
         {
             "bundle_path",
             "attention_backend",
+            "enable_fp8",
             "cuda_graphs",
             "max_graphs",
             "max_tokens",
@@ -265,6 +266,7 @@ class RFProteinaFactory(ModelComponentsFactory):
             "sampler": spec,
             "device": device,
             "attention_backend": ek.get("attention_backend"),
+            "enable_fp8": ek.get("enable_fp8", False),
             "cuda_graphs": bool(ek.get("cuda_graphs", True)),
             "max_graphs": int(ek.get("max_graphs", 2)),
             "max_tokens": ek.get("max_tokens"),

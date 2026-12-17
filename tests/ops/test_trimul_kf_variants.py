@@ -87,7 +87,8 @@ def _k1(problem: dict, layout: str | None = None) -> k1.TrimulKFK1Output:
     fold_in, _ = _folds(problem)
     if layout is None:
         return op1(x, problem["seqlen"], fold_in, _EPS)
-    selection = op1.select(x.shape[1])._replace(ab_layout=layout)
+    # Direct backend calls bypass the op's choice of plane dtype from the fold.
+    selection = op1.select(x.shape[1])._replace(ab_layout=layout, ab_dtype=fold_in.ab_dtype)
     w_in, w_gate_in = (fold_in.interleaved, None) if selection.interleaved else (fold_in.proj, fold_in.gate)
     return op1.backend.run(x, problem["seqlen"], w_in, w_gate_in, fold_in.vec, _EPS, selection)
 
@@ -279,9 +280,10 @@ def test_k2_d256_tail_anchor_keeps_the_large_n_tiles_where_it_took_over():
         entries = k2_config.anchors(90, 256, outgoing)
         assert k2_config.select(90, 256, 741, outgoing)[0] == 776
         assert k2_config.select(90, 256, 989, outgoing)[0] == 1200
+        bf16_tiles = tuple(tile for tile in entries[1200] if tile.ab_dtype == "bf16")
         for n in range(953, 989):
             shipped = k2_config.select(90, 256, n, outgoing)[1]
-            assert shipped == k2_config.runtime_tile(k2_config.least_padding(entries[1200], n), n)
+            assert shipped == k2_config.runtime_tile(k2_config.least_padding(bf16_tiles, n), n)
 
 
 def test_launches_keep_tiles_in_one_batch_and_coordinates_in_int32():
@@ -445,7 +447,7 @@ def test_k1_2_on_its_centred_fold_tracks_the_reference_as_closely_as_a_mean_term
     weights = [problem[name] for name in names]
     a, b, _ = op1(x, seqlen, k1.fold_input_weights(*weights, centred=True), _EPS)
     plain = k1.fold_input_weights(*weights)
-    mean_term = selection._replace(kernel_variant="K1_0", ab_layout="dense")
+    mean_term = selection._replace(kernel_variant="K1_0", ab_layout="dense", ab_dtype=plain.ab_dtype)
     ma, mb, _ = op1.backend.run(x, seqlen, plain.proj, plain.gate, plain.vec, _EPS, mean_term)
     ra, rb = _k1_reference(problem)
     masked = ~(torch.arange(N, device="cuda") < seqlen.reshape(B, 1, N, 1)).expand(B, D, N, N)

@@ -375,6 +375,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         simulation_config: RFProteinaSimulationConfig,
         device: torch.device | str | None = None,
         attention_backend: str | None = None,
+        enable_fp8: bool = False,
         noise_align_chirality: bool = True,
         noise_align_chirality_translate: bool = False,
         lora_alpha: float | None = RELEASED_LORA_ALPHA,
@@ -406,6 +407,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             attention_backend: Pairwise attention backend for the trunk and,
                 when it has a pair track, the autoencoder. ``None`` selects the
                 best one available for the execution dtype.
+            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions in the trunk.
             noise_align_chirality: Whether the network was trained with its
                 chirality vectors rotated onto the noisy state, a checkpoint's
                 ``nn.noise_align_chirality``. Defaults to ``True`` for the
@@ -439,6 +441,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             autoencoder,
             simulation_config=simulation_config,
             pair_backend=pair_backend,
+            enable_fp8=enable_fp8,
             noise_align_chirality=noise_align_chirality,
             noise_align_chirality_translate=noise_align_chirality_translate,
             reference_config=reference_config,
@@ -461,6 +464,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         *,
         simulation_config: RFProteinaSimulationConfig,
         pair_backend: str,
+        enable_fp8: bool,
         noise_align_chirality: bool | None,
         noise_align_chirality_translate: bool | None,
         reference_config: Mapping[str, Any] | None,
@@ -503,6 +507,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         )
         config = RFProteinaConfig(
             dtype=trunk.dtype,
+            enable_fp8=enable_fp8,
             trunk=trunk,
             representation=rfproteina_representation_config_from_weights(
                 flow,
@@ -697,7 +702,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self.dtype = self.config.trunk.torch_dtype
         self.state_dtype = str_dtype_to_torch(self.config.simulation.state_dtype)
         self.representation_builder = RFProteinaRepresentationBuilder(self.config.representation, self.config.trunk)
-        self.velocity_model = LocalLatentsTransformer(self.config.trunk, heads=heads)
+        self.velocity_model = LocalLatentsTransformer(self.config.trunk, heads=heads, enable_fp8=self.config.enable_fp8)
         self.decoder = RFProteinaLatentDecoder(self.config.decoder)
         self.encoder = None if self.config.encoder is None else RFProteinaLatentEncoder(self.config.encoder)
         self.simulator = RFProteinaProductSpaceSimulator(
@@ -1318,13 +1323,17 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         sampler: SamplerSpec | None = None,
         device: torch.device | str | None = None,
         attention_backend: str | None = None,
+        enable_fp8: bool = False,
         lora_alpha: float | None = RELEASED_LORA_ALPHA,
         cuda_graphs: bool = True,
         max_graphs: int = 2,
         max_tokens: int | None = None,
         path_length_cutoff: int | None = None,
     ) -> RFProteina:
-        """Construct an :class:`RFProteina` model from an exported bundle (``config.json`` + ``model.safetensors``)."""
+        """Construct an :class:`RFProteina` model from an exported bundle (``config.json`` + ``model.safetensors``).
+
+        Set ``enable_fp8=True`` to allow FP8 operands for supported SM90 TriMul contractions in the trunk.
+        """
         resolved = bundle_path or os.getenv(_DEFAULT_BUNDLE_ENV)
         if not resolved:
             raise ValueError(f"bundle_path or {_DEFAULT_BUNDLE_ENV} must be set to load an RFProteína bundle")
@@ -1356,6 +1365,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             simulation_config=sim_cfg,
             device=target_device,
             attention_backend=attention_backend,
+            enable_fp8=enable_fp8,
             lora_alpha=lora_alpha,
             reference_config=bundle_cfg.get("nn"),
         )
@@ -1389,6 +1399,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         sampler: SamplerSpec | None = None,
         device: torch.device | str | None = None,
         attention_backend: str | None = None,
+        enable_fp8: bool = False,
         lora_alpha: float | None = _UNSET_LORA_ALPHA,
         use_rslora: bool | None = None,
         cuda_graphs: bool = True,
@@ -1416,6 +1427,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             sampler: Sampler schedule and step configuration; defaults to :class:`SamplerSpec`.
             device: Target device for the model.
             attention_backend: Optional pairwise attention backend override.
+            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions in the trunk.
             lora_alpha: Adapter scaling factor used to merge PEFT LoRA tensors. ``None`` refuses
                 unmerged adapters. When omitted, ``use_checkpoint_config`` applies the recorded scale and
                 otherwise the released one; an explicit value always wins.
@@ -1501,6 +1513,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             autoencoder,
             simulation_config=simulation_config_from_sampler(spec, reference_by_mode),
             pair_backend=pair_backend,
+            enable_fp8=enable_fp8,
             noise_align_chirality=noise_align_chirality,
             noise_align_chirality_translate=noise_align_chirality_translate,
             reference_config=reference_config,

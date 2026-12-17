@@ -47,6 +47,12 @@ at ``S`` and a padding one at ``2 M - S`` pad from ``M`` tokens up. This bundle 
 
     {"kernel_abi": "sm90", "configs": {"S=128": {"kernel_variant": "K1_2"},
                                        "S=896": {"kernel_variant": "K1_2", "ab_layout": "pad_n_mod_16_8"}}}
+
+A ``K1_2`` anchor may also name ``"ab_dtype": "e4m3"`` (default ``bf16``): it then ships a second image that
+writes the planes as E4M3, for K2's E4M3 tiles. The image runs only from a fold that carries the per-channel
+plane scales (``fold_input_weights(..., ab_scale=...)``), and only where K2 runs E4M3 at that token count;
+everywhere else the chain stays bf16. E4M3 rows need a pitch that is a multiple of :data:`E4M3_PITCH_ALIGN`, so
+:meth:`TrimulKFK1Selection.planes` pads dense rows at ``N % 16 == 8``. Incoming E4M3 uses transposed planes.
 """
 
 from __future__ import annotations
@@ -86,6 +92,13 @@ AB_PAD_ALIGN = 64
 PADDED_VARIANTS = frozenset(ABI_VARIANTS["sm90"] + ABI_VARIANTS["sm100"])
 #: Rules an anchor names for its layout, see :func:`ab_layout`.
 AB_LAYOUT_RULES = ("dense", "pad_n_mod_16_8", "pad_n_mod_64_56")
+#: Types an anchor names for its planes.
+AB_DTYPES = ("bf16", "e4m3")
+#: Variants that may write E4M3 planes.
+E4M3_VARIANTS = frozenset({"K1_2"})
+E4M3_LAYOUTS = (*AB_LAYOUTS, "transposed")
+#: Row pitch E4M3 planes need, in elements: K2's TMA reads rows in whole 16-byte units.
+E4M3_PITCH_ALIGN = 16
 _FILE_RE = re.compile(r"^C(?P<C>\d+)_D(?P<D>\d+)_sm(?P<sm>\d+)\.json$")
 _KEY_RE = re.compile(r"^S=(?P<bucket>[1-9]\d*)$")
 
@@ -114,18 +127,19 @@ class TrimulKFK1Tile(NamedTuple):
 
 
 class _Anchor(NamedTuple):
-    """One anchor's variant, its a/b layout rule and, for :data:`TILED_VARIANTS`, its tile."""
+    """One anchor's variant, its a/b layout rule, for :data:`TILED_VARIANTS` its tile, and its plane types."""
 
     kernel_variant: str
     ab_layout: str
     tile: TrimulKFK1Tile | None
+    ab_dtype: str = "bf16"
 
 
 def ab_pitch(n: int, ab_layout: str = "dense") -> int:
     """Row pitch ``P`` of the ``a``/``b`` planes for ``n`` tokens: ``[B, D, N, N]`` views of ``[B, D, P, P]``."""
     if ab_layout == "dense":
         return n
-    if ab_layout == "padded":
+    if ab_layout in ("padded", "transposed"):
         return -(-n // AB_PAD_ALIGN) * AB_PAD_ALIGN
     raise ValueError(f"unknown trimul KF a/b layout {ab_layout!r}; expected one of {AB_LAYOUTS}")
 
@@ -147,13 +161,15 @@ def ab_layout(rule: str, n: int) -> str:
 
 
 class TrimulKFK1Selection(NamedTuple):
-    """The anchor a call selects, the K1 variant tuned for it, the layout of the planes it writes and, for
-    ``K1_B0``, its tile."""
+    """The anchor a call selects, the K1 variant tuned for it, the layout of the bf16 planes it writes, for
+    ``K1_B0`` its tile, and the ``ab_dtype`` ``e4m3`` where it may write E4M3 planes instead (the anchor names
+    them; :meth:`planes` gives their layout)."""
 
     bucket: int
     kernel_variant: str
     ab_layout: str = "dense"
     tile: TrimulKFK1Tile | None = None
+    ab_dtype: str = "bf16"
 
     @property
     def interleaved(self) -> bool:
@@ -173,6 +189,18 @@ class TrimulKFK1Selection(NamedTuple):
     def ab_pitch(self, n: int) -> int:
         """Row pitch of the ``a``/``b`` planes this selection writes for ``n`` tokens."""
         return ab_pitch(n, self.ab_layout)
+
+    def planes(self, n: int, ab_dtype: str, transpose_ab: bool = False) -> TrimulKFK1Selection:
+        """Resolve a checked selection to the physical planes for this fold and direction."""
+        if ab_dtype == "e4m3" and self.ab_dtype != "e4m3":
+            raise ValueError(f"trimul KF K1 writes no E4M3 planes for N={n}; fold without an ab_scale")
+        if transpose_ab:
+            if self.kernel_variant != "K1_2" or ab_dtype != "e4m3":
+                raise ValueError("only SM90 E4M3 planes can be stored transposed")
+            return self._replace(ab_layout="transposed")
+        if ab_dtype == "e4m3" and self.ab_pitch(n) % E4M3_PITCH_ALIGN:
+            return self._replace(ab_layout="padded")
+        return self if self.ab_dtype == ab_dtype else self._replace(ab_dtype=ab_dtype)
 
 
 def parse_tile(entry: dict[str, Any], source: str) -> TrimulKFK1Tile:
@@ -225,13 +253,18 @@ def _parse_anchors(configs: dict[str, Any], source: str, kernel_abi: str) -> dic
         allowed = {"kernel_variant", "ab_layout"}
         if variant in TILED_VARIANTS:
             allowed |= set(TrimulKFK1Tile._fields)
+        if variant in E4M3_VARIANTS:
+            allowed.add("ab_dtype")
         if set(entry) - allowed:
             raise ValueError(f"{source}: {key} names {sorted(set(entry) - allowed)}, which {variant} does not take")
         rule = entry.get("ab_layout", "dense")
         if rule not in AB_LAYOUT_RULES or (rule != "dense" and variant not in PADDED_VARIANTS):
             raise ValueError(f"{source}: {key} names a/b layout rule {rule!r} {variant} cannot follow")
+        ab_dtype = entry.get("ab_dtype", "bf16")
+        if ab_dtype not in AB_DTYPES:
+            raise ValueError(f"{source}: {key} names a/b dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
         tile = parse_tile(entry, f"{source}: {key}") if variant in TILED_VARIANTS else None
-        anchors[int(match["bucket"])] = _Anchor(variant, rule, tile)
+        anchors[int(match["bucket"])] = _Anchor(variant, rule, tile, ab_dtype)
     if not anchors:
         raise ValueError(f"{source}: declares no K1 variant")
     return dict(sorted(anchors.items()))
@@ -252,6 +285,11 @@ def parse_tiles(
 ) -> dict[int, TrimulKFK1Tile | None]:
     """``anchor -> tile`` (``None`` for an untiled variant) for one ``kernel_abi`` bundle's ``configs``."""
     return {bucket: anchor.tile for bucket, anchor in _parse_anchors(configs, source, kernel_abi).items()}
+
+
+def parse_ab_dtypes(configs: dict[str, Any], source: str = "configs", kernel_abi: str = "sm90") -> dict[int, str]:
+    """``anchor -> a/b dtype`` for one ``kernel_abi`` bundle's ``configs``, in ascending anchor order."""
+    return {bucket: anchor.ab_dtype for bucket, anchor in _parse_anchors(configs, source, kernel_abi).items()}
 
 
 def _bundle_anchors(sm: int, C: int, D: int) -> dict[int, _Anchor] | None:
@@ -290,6 +328,12 @@ def tiles(sm: int, C: int, D: int) -> dict[int, TrimulKFK1Tile | None] | None:
     return None if entries is None else {bucket: anchor.tile for bucket, anchor in entries.items()}
 
 
+def ab_dtypes(sm: int, C: int, D: int) -> dict[int, str] | None:
+    """``anchor -> a/b dtype`` shipped for ``(C, D)`` on ``sm``, or ``None``."""
+    entries = _bundle_anchors(sm, C, D)
+    return None if entries is None else {bucket: anchor.ab_dtype for bucket, anchor in entries.items()}
+
+
 def nearest_bucket(buckets: tuple[int, ...] | list[int], seqlen: int) -> int:
     """The anchor closest to ``seqlen``, ties going to the smaller."""
     return min(buckets, key=lambda anchor: (abs(anchor - seqlen), anchor))
@@ -303,7 +347,8 @@ def select(sm: int, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
         return None
     bucket = nearest_bucket(list(entries), n)
     anchor = entries[bucket]
-    return TrimulKFK1Selection(bucket, anchor.kernel_variant, ab_layout(anchor.ab_layout, n), anchor.tile)
+    layout = ab_layout(anchor.ab_layout, n)
+    return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, anchor.ab_dtype)
 
 
 def shipped_shapes(sm: int) -> frozenset[tuple[int, int]]:

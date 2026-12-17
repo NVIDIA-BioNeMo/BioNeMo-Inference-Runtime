@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "763edb739204cc577cb686bc6623d5313ae8f447c184464773bfd2a2188e4aef",
+  "compile_fingerprint": "fb561a4c6e456c206cdd7019cb43a92cb99de98f4eb1353a43d650dfede78908",
   "family": "gated_sigmoid",
   "format": "bioir-cubin-pack-v2",
   "packs": {

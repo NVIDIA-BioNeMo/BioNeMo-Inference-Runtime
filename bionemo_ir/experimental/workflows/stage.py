@@ -47,7 +47,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bionemo_ir._extras import pipeline_extra
@@ -69,7 +68,6 @@ from bionemo_ir.experimental.workflows.collectors.contracts import (
 )
 from bionemo_ir.experimental.workflows.contracts import DEFAULT_ENGINE_NAME, Engine, Scorer, check_capabilities
 from bionemo_ir.logger import logger
-from bionemo_ir.utils import is_device_fatal
 
 if TYPE_CHECKING:
     from bionemo_ir._torch.graph_optimization.coordinator import GraphCacheCoordinator
@@ -80,9 +78,6 @@ if TYPE_CHECKING:
     from bionemo_ir.experimental.workflows.batching.planner import BatchPlanner
     from bionemo_ir.experimental.workflows.collectors.registry import CollectorSpecBase
     from bionemo_ir.experimental.workflows.programs.specs import ProgramSpec
-
-with pipeline_extra():
-    import pyarrow
 
 
 def load_plugins(modules: Sequence[str]) -> None:
@@ -274,9 +269,14 @@ class StatefulStageUDF(metaclass=_PluginLoading):
         1. Row-based (compute_by_rows=True): columnar → rows → UDF → packed columnar.
         2. Batch-based (compute_by_rows=False): direct batch UDF.
         """
-        if isinstance(batch, pyarrow.lib.Table) and batch.num_rows == 0:
-            yield {}
-            return
+        if not isinstance(batch, dict):
+            # Ray can emit empty Arrow tables. Inline batches are dictionaries.
+            with pipeline_extra():
+                import pyarrow
+
+            if isinstance(batch, pyarrow.Table) and batch.num_rows == 0:
+                yield {}
+                return
 
         if self.compute_by_rows:
             rows = self._unpack_rows_from_batch(batch)
@@ -702,6 +702,8 @@ class ProgramStageUDF(StatefulStageUDF):
             raise
 
     def _init_batching(self) -> None:
+        import torch
+
         from bionemo_ir._torch.graph_optimization.coordinator import GraphCacheCoordinator
         from bionemo_ir._torch.memory.budget import MemoryEstimator, VRAMBudget
         from bionemo_ir.experimental.workflows.batching import (
@@ -802,6 +804,7 @@ class ProgramStageUDF(StatefulStageUDF):
         from bionemo_ir.data.columns import SAMPLING_SEED_COLUMN
         from bionemo_ir.experimental.workflows.overrides import row_runtime_args
         from bionemo_ir.experimental.workflows.programs.common import assign_task
+        from bionemo_ir.utils import is_device_fatal
 
         cfg = self.batching_config
         engine = self.engine
@@ -912,6 +915,10 @@ class ProgramStageUDF(StatefulStageUDF):
             if result.error is None:
                 output = self.adapter.to_row(row, result, time.perf_counter() - start)
         except Exception as error:
+            import torch
+
+            from bionemo_ir.utils import is_device_fatal
+
             trace = traceback.format_exc()
             logger.error("the program failed on a row:\n%s", trace)
             record_ids = [row.get(self.RECORD_ID_IN_BATCH_COLUMN)]

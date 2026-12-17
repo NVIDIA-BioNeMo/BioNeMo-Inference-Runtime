@@ -47,7 +47,6 @@ import importlib
 import io
 import pickle
 import re
-import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -1441,10 +1440,12 @@ def rfproteina_reference_laws(config: Mapping[str, Any]) -> dict[str, dict[str, 
 
 
 def _read_restricted(checkpoint: str | Path) -> Any:
+    from bionemo_ir.hubs.local import should_use_checkpoint_mmap
+
     return torch.load(
         str(checkpoint),
         map_location="cpu",
-        mmap=zipfile.is_zipfile(checkpoint),  # A legacy, non-zip file cannot be mapped.
+        mmap=should_use_checkpoint_mmap(checkpoint),
         weights_only=False,  # Guarded by _RestrictedPickleModule, not by torch.
         pickle_module=_RestrictedPickleModule,
     )

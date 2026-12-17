@@ -28,8 +28,8 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache, partial
-from typing import Any
+from functools import cache, lru_cache, partial
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -52,14 +52,31 @@ from bionemo_ir.models.openfold3.const import (
     UNK_IDX,
 )
 
-with pipeline_extra():
+if TYPE_CHECKING:
     import biotite.structure as struc
-    import biotite.structure.info as struc_info
-    from biotite.interface.rdkit import to_mol as biotite_to_mol
-    from rdkit import Chem, rdBase
-    from rdkit.Chem import AllChem
+    from rdkit import Chem
     from rdkit.Chem.rdDistGeom import EmbedParameters
-    from rdkit.Geometry import Point3D
+
+
+@cache
+def _ensure_chem_deps() -> None:
+    """Load optional modules at first use. Python serializes imports of the same module."""
+    global AllChem, Chem, Point3D, biotite_to_mol, rdBase, struc_info
+    with pipeline_extra():
+        import biotite.structure.info as struc_info
+        from biotite.interface.rdkit import to_mol as biotite_to_mol
+        from rdkit import Chem, rdBase
+        from rdkit.Chem import AllChem
+        from rdkit.Geometry import Point3D
+
+
+def __getattr__(name: str) -> Any:
+    """Keep the module's chemistry tools accessible before the first feature request."""
+    if name in {"AllChem", "Chem", "Point3D", "biotite_to_mol", "rdBase", "struc_info"}:
+        _ensure_chem_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 _logger = logging.getLogger(__name__)
 
@@ -127,6 +144,7 @@ def _resolve_msa_char(char: str, mol_type: int) -> int:
 @lru_cache(maxsize=500)
 def _get_residue_from_ccd(ccd_code: str) -> struc.AtomArray:
     """Get a residue AtomArray from Biotite CCD, heavy atoms only, no OXT."""
+    _ensure_chem_deps()
     res = struc_info.residue(ccd_code)
     res = res[res.element != "H"]
     res = res[res.atom_name != "OXT"]
@@ -136,6 +154,7 @@ def _get_residue_from_ccd(ccd_code: str) -> struc.AtomArray:
 @lru_cache(maxsize=500)
 def _get_residue_from_ccd_with_oxt(ccd_code: str) -> struc.AtomArray:
     """Get a residue AtomArray with OXT kept (for RDKit conformer gen)."""
+    _ensure_chem_deps()
     res = struc_info.residue(ccd_code)
     res = res[res.element != "H"]
     return res
@@ -153,6 +172,7 @@ def _get_nucleotide_from_ccd(ccd_code: str) -> struc.AtomArray:
     RNA/DNA polymer linkage leaving atoms are OP3 and O3P. The @lru_cache
     bounds biotite CCD disk-read overhead.
     """
+    _ensure_chem_deps()
     res = struc_info.residue(ccd_code)
     res = res[res.element != "H"]
     res = res[~np.isin(res.atom_name, ["OP3", "O3P"])]
@@ -167,6 +187,7 @@ def _get_nucleotide_from_ccd_with_leaving(ccd_code: str) -> struc.AtomArray:
     RDKit conformer generation, then filtered out in structure building. The
     @lru_cache bounds biotite CCD disk-read overhead.
     """
+    _ensure_chem_deps()
     res = struc_info.residue(ccd_code)
     res = res[res.element != "H"]
     return res
@@ -175,6 +196,7 @@ def _get_nucleotide_from_ccd_with_leaving(ccd_code: str) -> struc.AtomArray:
 @lru_cache(maxsize=500)
 def _nucleotide_rdkit_topology(ccd_code: str) -> tuple[Chem.Mol, np.ndarray]:
     """Cache sanitized CCD connectivity without sharing a conformer."""
+    _ensure_chem_deps()
     res_full = _get_nucleotide_from_ccd_with_leaving(ccd_code)
     mol = biotite_to_mol(res_full, kekulize=True)
     Chem.SanitizeMol(mol)
@@ -226,6 +248,7 @@ if hasattr(os, "register_at_fork"):
 
 
 def _etkdg_params(random_seed: int) -> EmbedParameters:
+    _ensure_chem_deps()
     params = AllChem.ETKDGv3()
     params.randomSeed = random_seed
     params.clearConfs = False
@@ -238,6 +261,7 @@ def _params_key(params: EmbedParameters) -> tuple:
     Bounds matrices, CPCI and coordinate maps are write-only on
     ``EmbedParameters`` and so are not part of the key; no caller sets them.
     """
+    _ensure_chem_deps()
     settings = []
     for name in dir(params):
         if name.startswith("_") or name == "randomSeed":
@@ -308,6 +332,7 @@ class _ConformerCache:
     def put_many(self, items: list[tuple[tuple, Chem.Mol, np.ndarray]]) -> None:
         if self.maxsize <= 0:
             return
+        _ensure_chem_deps()
         entries = [(key, mol.GetConformer().GetPositions(), mol, crop_mask) for key, mol, crop_mask in items]
         with self._lock:
             for key, positions, mol, crop_mask in entries:
@@ -351,6 +376,7 @@ def _embed_conformer(
         The conformer id (-1 on failure), and whether it came from the first,
         seeded attempt; only such a conformer is a function of the seed alone.
     """
+    _ensure_chem_deps()
     if mol_h.GetNumAtoms() == 1:
         conf = Chem.Conformer(1)
         conf.SetAtomPosition(0, Point3D(0.0, 0.0, 0.0))
@@ -401,6 +427,7 @@ def _conformer_templates(
     residue during parallel ETKDG embedding while remaining bit-identical in
     both ``ToBinary`` and ``MolToMolBlock``.
     """
+    _ensure_chem_deps()
     mol, in_crop_mask = topology(ccd_code)
     mol_h_tmpl = Chem.AddHs(Chem.Mol(mol))
     heavy_tmpl = Chem.RemoveHs(Chem.Mol(mol_h_tmpl))
@@ -500,6 +527,7 @@ def _embed_smiles_mol(mol: Chem.Mol) -> Chem.Mol:
     Raises:
         ValueError: If embedding fails even with useRandomCoords.
     """
+    _ensure_chem_deps()
     mol_h = Chem.AddHs(mol)
     conf_id = _embed_conformer_inplace(mol_h)
     if conf_id == -1:
@@ -509,6 +537,7 @@ def _embed_smiles_mol(mol: Chem.Mol) -> Chem.Mol:
 
 @lru_cache(maxsize=500)
 def _residue_rdkit_topology(ccd_code: str) -> tuple[Chem.Mol, np.ndarray]:
+    _ensure_chem_deps()
     res_full = _get_residue_from_ccd_with_oxt(ccd_code)
     mol = biotite_to_mol(res_full, kekulize=True)
     Chem.SanitizeMol(mol)
@@ -666,6 +695,7 @@ def _build_structure_from_polymers(
         placeholder.
     """
     token_resnames: list[str] = []
+    _ensure_chem_deps()
     token_chain_ids: list[str] = []
     token_entity_ids: list[int] = []
     token_mol_types: list[int] = []

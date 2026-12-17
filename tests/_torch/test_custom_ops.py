@@ -452,6 +452,29 @@ def test_pair_injection_class_compile_uses_resolved_config(
     assert compiled.get("num_stages") == expected_stages
 
 
+def test_pair_injection_reuses_each_dtype_across_instances(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Changing the operand dtype should compile only the missing variant, once."""
+    compiled = []
+
+    def compile_for_dtypes(_self: FusedPairInjection, _kernel: object, *, dtypes: list, **kwargs: object) -> dict:
+        compiled.extend(dtypes)
+        return {dtype: object() for dtype in dtypes}
+
+    state = {"current": 0}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: _FakeCudaDeviceContext(device, state, []))
+    monkeypatch.setattr(pair_injection_triton, "get_sm_version", lambda _: 100)
+    monkeypatch.setattr(FusedPairInjection, "_global_cache", {})
+    monkeypatch.setattr(FusedPairInjection, "compile_for_dtypes", compile_for_dtypes)
+    for _ in range(2):
+        op = FusedPairInjection(384, hadamard=True)
+        first = op._ensure_compiled(0, torch.bfloat16)
+        other = op._ensure_compiled(0, torch.float32)
+        assert first.kernel is not other.kernel
+        assert op._ensure_compiled(0, torch.bfloat16) is first
+    assert compiled == [torch.bfloat16, torch.float32]
+
+
 @pytest.mark.parametrize("use_driver", [False, True])
 def test_pair_injection_class_launch_uses_operand_device(
     monkeypatch: pytest.MonkeyPatch,

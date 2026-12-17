@@ -19,8 +19,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import torch
-
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.experimental.workflows.stage import StageConfigBase
 
@@ -113,6 +111,8 @@ def build_engine_stage_map_kwargs(
 
 def get_available_gpu_count() -> int:
     """Return the number of visible CUDA devices, or 1 without CUDA."""
+    import torch
+
     return torch.cuda.device_count() if torch.cuda.is_available() else 1
 
 

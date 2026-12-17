@@ -129,13 +129,14 @@ class FusedSwiGLU(TritonKernelCache):
         if torch.cuda.is_available():
             self._ensure_compiled()
 
-    def _ensure_compiled(self):
-        if self._kernels:
+    def _ensure_compiled(self, dtype: torch.dtype | None = None):
+        target_dtype = dtype or self._dtype
+        if target_dtype in self._kernels:
             return
-        cache_key = (self.d, self.three_way, self._block_size)
+        cache_key = (self.d, self.three_way, self._block_size, target_dtype)
         cached = FusedSwiGLU._global_cache.get(cache_key)
-        if cached:
-            self._kernels = cached
+        if cached is not None:
+            self._kernels[target_dtype] = cached
             return
 
         mul = self._divisor
@@ -143,7 +144,7 @@ class FusedSwiGLU(TritonKernelCache):
         bs = self._block_size
         result = self.compile_for_dtypes(
             _fused_swiglu_kernel,
-            dtypes=[self._dtype, torch.float32, torch.bfloat16, torch.float16],
+            dtypes=[target_dtype],
             make_dummy_args=lambda dt: (
                 torch.empty(1, d, dtype=dt, device="cuda"),
                 d,
@@ -157,9 +158,9 @@ class FusedSwiGLU(TritonKernelCache):
             BLOCK_SIZE=bs,
         )
 
-        if result:
-            self._kernels = result
-            FusedSwiGLU._global_cache[cache_key] = result
+        if result and target_dtype in result:
+            self._kernels[target_dtype] = result[target_dtype]
+            FusedSwiGLU._global_cache[cache_key] = result[target_dtype]
 
     def __call__(
         self,
@@ -176,7 +177,10 @@ class FusedSwiGLU(TritonKernelCache):
         else:
             out_flat = torch.empty((num_rows, d), dtype=z.dtype, device=z.device)
 
-        kernel = self._kernels[z.dtype]
+        kernel = self._kernels.get(z.dtype)
+        if kernel is None:
+            self._ensure_compiled(z.dtype)
+            kernel = self._kernels[z.dtype]
         if kernel.driver is not None:
             values = (out_flat.data_ptr(), out_flat.stride(0), z_flat.data_ptr(), z_flat.stride(0))
             kernel.driver.launch_with(values, num_rows, self._tiles)

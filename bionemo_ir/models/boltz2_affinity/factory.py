@@ -19,8 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-import torch.nn as nn
-
+from bionemo_ir import _type_hints
 from bionemo_ir.experimental.workflows.components import (
     FeatureFactoryBase,
     ModelComponentsFactory,
@@ -68,7 +67,7 @@ class Boltz2AffinityFactory(ModelComponentsFactory):
         }
 
     @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         from bionemo_ir.models.boltz2_affinity import Boltz2Affinity
 
         return Boltz2Affinity
@@ -159,7 +158,7 @@ class Boltz2AffinityFactory(ModelComponentsFactory):
         engine_kwargs: Mapping[str, Any] | None = None,
         device: Any | None = None,
         model_source: str | None = None,
-    ) -> nn.Module:
+    ) -> _type_hints.Module:
         """Instantiate :class:`Boltz2Affinity` on ``device`` ready for inference."""
         import torch
 

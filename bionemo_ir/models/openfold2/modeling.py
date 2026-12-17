@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from bionemo_ir.logger import logger
+from bionemo_ir.runtime.threading import clamped_torch_threads
 
 # isort: off
 import bionemo_ir.models.openfold2.const as residue_constants
@@ -307,6 +308,7 @@ class OpenFold2(nn.Module, OptimizedModuleSetterMixin):
             self.load_weights()
         replace_with_fused_layernorm(self)
 
+    @clamped_torch_threads()
     def load_weights(self, weights: dict = None):
         if weights is None:
             logger.info("Input weights is None, try to load weights from hubs")

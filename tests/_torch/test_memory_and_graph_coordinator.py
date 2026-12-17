@@ -205,3 +205,42 @@ def test_shared_graph_pool_reuses_handle_across_shapes_and_renews_after_full_evi
         assert tracker._shared_graph_pool._handle is not None
         assert tracker._shared_graph_pool._handle != h_first
         torch.testing.assert_close(y3, mod(x1), atol=1e-5, rtol=1e-5)
+
+
+def test_release_unused_graphs_evicts_bloated_stale_shape_and_preserves_same_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bionemo_ir._torch.graph_optimization.config import (
+        CUDAGraphOptimizationConfig,
+        InputAcceptanceDimSpec,
+        InputRoutingConfig,
+        NamedDimTies,
+    )
+    from bionemo_ir._torch.graph_optimization.graph_policy import _release_unused_graphs
+
+    routing = InputRoutingConfig(
+        named_dim_ties=[NamedDimTies(name="num_tokens", input_dims=(("s", (-2,)),))],
+        input_acceptance_dims=[InputAcceptanceDimSpec(name="num_tokens", dim_len_max=1024)],
+    )
+    policy = CUDAGraphOptimizationConfig(input_routing_config=routing, num_graphs_max_for_this_module=2)
+
+    st = _state(3 * GIB)
+    st.cached_input_tensor_shapes_host = {"s_shape": (1, 768, 384)}
+    model = _DummyModel()
+    model.r1.policy = policy
+    model.r1.tracker = _FakeTracker({"k768": st})
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda *_a, **_k: 10 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda *_a, **_k: 2 * GIB)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    # Same-shape hit (raw 766 -> padded 768): must NOT evict.
+    _release_unused_graphs((model.r1,), num_tokens=766)
+    assert "k768" in model.r1.tracker.graph_state_by_key
+
+    # Different shape (856 -> 856/856) with 8 GiB unused reserved: MUST evict stale 768 graph.
+    _release_unused_graphs((model.r1,), num_tokens=856)
+    assert len(model.r1.tracker.graph_state_by_key) == 0

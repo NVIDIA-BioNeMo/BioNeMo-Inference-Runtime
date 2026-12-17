@@ -17,11 +17,11 @@
 ``bionemo_ir.registry`` registers it; the components and the network load only when asked for.
 """
 
+from __future__ import annotations
+
 from typing import Any
 
-import torch.nn as nn
-
-from bionemo_ir.configs import BaseConfig
+from bionemo_ir import _type_hints
 from bionemo_ir.experimental.workflows.components import (
     FeatureFactoryBase,
     ModelComponentsFactory,
@@ -35,7 +35,7 @@ class OpenFold3Factory(ModelComponentsFactory):
     confidence_config_path = ("auxiliary_heads_config",)
 
     @classmethod
-    def compact_confidence_config(cls, config: BaseConfig) -> BaseConfig:
+    def compact_confidence_config(cls, config: _type_hints.BaseConfig) -> _type_hints.BaseConfig:
         """Retain batched confidence when the caller disables per-sample execution."""
         if not config.auxiliary_heads_config.memory_efficient_mode:
             return config
@@ -56,25 +56,25 @@ class OpenFold3Factory(ModelComponentsFactory):
         }
 
     @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         from bionemo_ir.models.openfold3 import OpenFold3
 
         return OpenFold3
 
     @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
+    def get_tokenizer(cls) -> TokenizerBase:
         from bionemo_ir.models.openfold3.components.tokenizer import Tokenizer
 
         return Tokenizer()
 
     @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
+    def get_feature_factory(cls) -> FeatureFactoryBase:
         from bionemo_ir.models.openfold3.components.feature_factory import FeatureFactory
 
         return FeatureFactory()
 
     @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
+    def get_postprocessor(cls) -> type[PostProcessorBase]:
         from bionemo_ir.models.openfold3.components.postprocessor import PostProcessor
 
         return PostProcessor

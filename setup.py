@@ -279,9 +279,8 @@ _PUBLIC_WHEEL = _env_flag(
 def _base_version() -> str:
     """Read ``__version__`` from version.py WITHOUT importing the package.
 
-    ``bionemo_ir/__init__.py`` imports torch/CUDA extensions, which may be
-    unavailable (or slow) during metadata resolution — so parse the trivial
-    assignment directly, mirroring setuptools' own static ``attr:`` extraction.
+    Importing the package checks for a kernel backend. Metadata resolution
+    can run before the build installs one, so read the assignment directly.
     """
     version_file = ROOT_DIR / "bionemo_ir" / "version.py"
     for line in version_file.read_text().splitlines():

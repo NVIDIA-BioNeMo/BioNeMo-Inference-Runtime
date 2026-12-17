@@ -20,21 +20,19 @@ import io
 import os
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, model_validator
 
 from bionemo_ir._extras import pipeline_extra
+
+if TYPE_CHECKING:
+    from biotite.structure import AtomArray
 from bionemo_ir.data.columns import CANDIDATES_COLUMN, CONSIDERED_COLUMN, STAGE_TIMING_COLUMN
 from bionemo_ir.data.schemas.amino_acid_components import STANDARD_AMINO_ACIDS, dictionary_component
-from bionemo_ir.data.schemas.design import AnnotatedStructure
+from bionemo_ir.data.schemas.design import AnnotatedStructure, is_annotated_or_atom_array
 from bionemo_ir.data.writers.design_cif import design_cif_text, legacy_design_annotations, write_cif_text_atomic
 from bionemo_ir.experimental.workflows.stage import StageConfigBase, StatefulStage, StatefulStageUDF
-from bionemo_ir.experimental.workflows.tasks.design.metrics import to_atom_array
-
-with pipeline_extra():
-    from biotite.structure import AtomArray
-    from biotite.structure.io.pdbx import CIFFile, set_structure
 
 _FORMAT_SUFFIX = {
     "cif": ".cif",
@@ -90,6 +88,9 @@ def _supports_annotated_cif_writer(structure: AnnotatedStructure) -> bool:
 
 
 def _generic_cif_text(array: AtomArray, entry_id: str) -> str:
+    with pipeline_extra():
+        from biotite.structure.io.pdbx import CIFFile, set_structure
+
     cif_file = CIFFile()
     set_structure(cif_file, array, data_block=entry_id)
     buf = io.StringIO()
@@ -139,7 +140,7 @@ class DesignWriterUDF(StatefulStageUDF):
 
     def _render_candidate(self, payload: Mapping[str, Any], record_id: str, file_stem: str) -> tuple[str, str | None]:
         structure = payload.get("structure")
-        if not isinstance(structure, AnnotatedStructure | AtomArray):
+        if not is_annotated_or_atom_array(structure):
             raise TypeError(
                 f"design writer expects an AnnotatedStructure or AtomArray on 'structure', got {type(structure)}"
             )
@@ -165,6 +166,11 @@ class DesignWriterUDF(StatefulStageUDF):
                 include_entities=self.include_entities,
             )
         else:
+            with pipeline_extra():
+                from biotite.structure import AtomArray
+
+            from bionemo_ir.experimental.workflows.tasks.design.metrics import to_atom_array
+
             array = structure if isinstance(structure, AtomArray) else to_atom_array(structure)
             cif_text = _generic_cif_text(array, entry_id=entry_id)
         written_path = None if target is None else str(write_cif_text_atomic(cif_text, target))
@@ -206,7 +212,6 @@ class DesignWriterUDF(StatefulStageUDF):
             DEFERRED_RESTORE_KEY,
             materialize_deferred_restore,
         )
-        from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_design_metrics
 
         for idx, entry in enumerate(entries):
             payload = dict(entry.get("payload") or {})
@@ -216,6 +221,8 @@ class DesignWriterUDF(StatefulStageUDF):
                 struct = payload.get("structure")
                 ref = payload.get("input_structure")
                 if isinstance(struct, AnnotatedStructure):
+                    from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_design_metrics
+
                     computed_metrics = compute_design_metrics(
                         struct, ref if isinstance(ref, AnnotatedStructure) else None
                     )

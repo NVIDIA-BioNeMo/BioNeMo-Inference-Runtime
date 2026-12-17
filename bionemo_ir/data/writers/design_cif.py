@@ -280,12 +280,10 @@ def _check_scope(structure: AnnotatedStructure, starts: np.ndarray) -> tuple[lis
     names = [str(name) for name in structure.res_name[starts]]
     # The chemistry of every residue has to come from somewhere: the table of the twenty, the dictionary, or the
     # rows the structure carries for a component it alone defines.
-    unknown = sorted(
-        set(names)
-        - set(ONE_LETTER)
-        - {name for name in set(names) if dictionary_component(name) is not None}
-        - set(_stated_components(structure))
-    )
+    # Check standard 20 AAs and structure-stated components BEFORE touching Biotite's CCD
+    # (which deserializes a ~1 s binary table on first dictionary_component() call).
+    unresolved = set(names) - set(ONE_LETTER) - set(_stated_components(structure))
+    unknown = sorted(name for name in unresolved if dictionary_component(name) is None)
     if unknown:
         raise NotImplementedError(
             f"the design writer reads a residue from the twenty, from the chemical component dictionary or from the "

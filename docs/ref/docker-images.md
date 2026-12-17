@@ -170,6 +170,11 @@ not place it on a filesystem writable by untrusted users. BioIR restricts the
 CuTe DSL cache directory to mode `0700` and ignores cached objects it does not
 own.
 
+The runtime image precompiles Python bytecode when it installs the wheel.
+The development and runtime images set `CUDA_MODULE_LOADING=LAZY` so the
+CUDA driver can defer loading unused kernels. To override this for a
+specific run, pass `--env CUDA_MODULE_LOADING=EAGER` to Docker.
+
 The `devdeps`, `dev` and runtime images set `CUDA_CACHE_MAXSIZE=4294967296`, the
 driver's maximum JIT cache size; CI's GPU jobs run in `devdeps`. A driver newer
 than PyTorch's build can JIT PyTorch's own kernels, over 1 GiB for one model

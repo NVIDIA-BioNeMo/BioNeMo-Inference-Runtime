@@ -605,6 +605,10 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
             self._ensure_compiled()
 
     def _ensure_compiled(self):
+        if self._streaming and self._dtype in _STREAMING_DTYPES:
+            if not self._streaming_kernels:
+                self._ensure_streaming_compiled([self._dtype])
+            return
         if self._kernels:
             return
         base_key = (
@@ -615,8 +619,9 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
             self._heads_per_blk,
             self._rms_norm,
             self._eps,
+            self._dtype,
         )
-        dtypes = [self._dtype, torch.bfloat16, torch.float32]
+        dtypes = [self._dtype]
         common_kwargs = {
             "TILE_J": self._tile_j,
             "TILE_K": self._tile_k,
@@ -641,24 +646,33 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
                 grid=(0,),
                 **common_kwargs,
             )
-            mixed_result = self.compile_for_dtypes(
-                _fused_ln_proj_moveaxis_pad_kernel,
-                dtypes=[dt for dt in dtypes if dt != torch.float32],
-                make_dummy_args=lambda dt: self._make_dummy_args(dt, ln_dtype=torch.float32),
-                grid=(0,),
-                **common_kwargs,
-            )
-            result.update(
-                {(dtype, torch.float32, torch.float32, dtype): kernel for dtype, kernel in mixed_result.items()}
-            )
+            if self._dtype != torch.float32:
+                mixed_result = self.compile_for_dtypes(
+                    _fused_ln_proj_moveaxis_pad_kernel,
+                    dtypes=[self._dtype],
+                    make_dummy_args=lambda dt: self._make_dummy_args(dt, ln_dtype=torch.float32),
+                    grid=(0,),
+                    **common_kwargs,
+                )
+                result.update(
+                    {(dtype, torch.float32, torch.float32, dtype): kernel for dtype, kernel in mixed_result.items()}
+                )
             self._kernels = result
             FusedLNProjMoveaxisPad._global_cache[base_key] = result
         if self._streaming:
             self._ensure_streaming_compiled(dtypes)
 
-    def _ensure_streaming_compiled(self, dtypes: list[torch.dtype]) -> None:
+    def _ensure_streaming_compiled(
+        self,
+        dtypes: list[torch.dtype],
+        *,
+        fp32_projection: bool | None = None,
+    ) -> None:
         tuning = _streaming_tuning(torch.device("cuda", torch.cuda.current_device()))
         self._streaming_tuning = tuning
+        # When fp32_projection=True (e.g. RFProteina shared pair bias), only the folded FP32
+        # variant is needed at init; plain/mixed compile lazily on demand if ever called.
+        folded = self._fp32_projection if fp32_projection is None else fp32_projection
         # The key names the dtypes compiled, so a bfloat16 op cannot leave a float16 one without kernels.
         low_precision = [dt for dt in dict.fromkeys(dtypes) if dt in _STREAMING_DTYPES]
         key = (
@@ -668,12 +682,12 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
             self._num_heads,
             self._rms_norm,
             self._eps,
-            self._fp32_projection,
+            folded,
             *low_precision,
         )
         cached = FusedLNProjMoveaxisPad._global_cache.get(key)
         if cached is not None:
-            self._streaming_kernels = cached
+            self._streaming_kernels.update(cached)
             return
         result = {}
         layernorm = _layernorm_tile(tuning, self._rms_norm, self._dim_d)
@@ -695,24 +709,25 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
                 "num_warps": num_warps,
                 "num_stages": _STREAMING_NUM_STAGES,
             }
-            plain = self._compile_streaming(low_precision, None, common_kwargs)
-            mixed = self._compile_streaming(low_precision, torch.float32, common_kwargs)
-            result.update({(dtype, tile_j, stages): kernel for dtype, kernel in plain.items()})
-            result.update(
-                {
-                    ((dtype, torch.float32, torch.float32, dtype), tile_j, stages): kernel
-                    for dtype, kernel in mixed.items()
-                }
-            )
-            if self._fp32_projection:
-                folded = self._compile_streaming(low_precision, torch.float32, common_kwargs, torch.float32)
+            if not folded:
+                plain = self._compile_streaming(low_precision, None, common_kwargs)
+                result.update({(dtype, tile_j, stages): kernel for dtype, kernel in plain.items()})
+                mixed = self._compile_streaming(low_precision, torch.float32, common_kwargs)
+                result.update(
+                    {
+                        ((dtype, torch.float32, torch.float32, dtype), tile_j, stages): kernel
+                        for dtype, kernel in mixed.items()
+                    }
+                )
+            else:
+                projection = self._compile_streaming(low_precision, torch.float32, common_kwargs, torch.float32)
                 result.update(
                     {
                         ((dtype, torch.float32, torch.float32, torch.float32), tile_j, stages): kernel
-                        for dtype, kernel in folded.items()
+                        for dtype, kernel in projection.items()
                     }
                 )
-        self._streaming_kernels = result
+        self._streaming_kernels.update(result)
         FusedLNProjMoveaxisPad._global_cache[key] = result
 
     def _compile_streaming(
@@ -903,7 +918,17 @@ class FusedLNProjMoveaxisPad(TritonKernelCache):
         tile_j, num_warps, stages = _streaming_variant(
             B * I * J, J_padded, z.device, self._streaming_tuning, self._rms_norm, D
         )
-        streaming = self._streaming_kernels.get((kernel_key, tile_j, stages)) if self.streams(z.dtype) else None
+        streaming = None
+        if self.streams(z.dtype):
+            streaming = self._streaming_kernels.get((kernel_key, tile_j, stages))
+            if streaming is None and torch.cuda.is_available():
+                self._ensure_streaming_compiled(
+                    [z.dtype], fp32_projection=self._fp32_projection and w_proj.dtype == torch.float32
+                )
+                tile_j, num_warps, stages = _streaming_variant(
+                    B * I * J, J_padded, z.device, self._streaming_tuning, self._rms_norm, D
+                )
+                streaming = self._streaming_kernels.get((kernel_key, tile_j, stages))
         kernel = self._kernels.get(kernel_key)
         if row_sumsq is not None and not (
             streaming is not None

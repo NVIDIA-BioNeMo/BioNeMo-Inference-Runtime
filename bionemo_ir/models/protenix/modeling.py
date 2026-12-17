@@ -27,12 +27,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # isort: off
+from bionemo_ir.runtime.threading import clamped_torch_threads
 from bionemo_ir._torch.attention_backend import (
     AttentionMetadata,
     auto_select_pairwise_attention_backend,
     auto_select_triangle_attention_backend,
 )
-from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import eager_graphs
+from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import SharedGraphPool, eager_graphs
 from bionemo_ir._torch.graph_optimization.graph_policy import _release_unused_graphs
 from bionemo_ir._torch.layers.linear import Linear
 from bionemo_ir._torch.layers.normalization import replace_with_fused_layernorm
@@ -273,6 +274,12 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         self.confidence_head = ProtenixConfidenceHead(self.config.confidence_head_config)
         self.confidence_summary = ProtenixConfidenceSummary(self.config.confidence_summary_config)
 
+        # Trunk, diffusion, and confidence run sequentially; share one CUDA graph pool.
+        shared_pool = SharedGraphPool()
+        self.trunk.graph.set_shared_graph_pool(shared_pool)
+        self.diffusion_sampler.graph.set_shared_graph_pool(shared_pool)
+        self.confidence_head.pairformer_graph.set_shared_graph_pool(shared_pool)
+
         if include_load_weights:
             self.load_weights()
         replace_with_fused_layernorm(self)
@@ -312,6 +319,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
                 value._apply(fn, recurse)
         return super()._apply(fn, recurse)
 
+    @clamped_torch_threads()
     def load_weights(self, weights: dict = None) -> None:
         """Load ported-module weights from a protenix-v2 checkpoint (or hub)."""
         if weights is None:

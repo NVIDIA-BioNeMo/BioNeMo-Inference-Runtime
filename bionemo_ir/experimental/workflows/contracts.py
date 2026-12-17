@@ -31,8 +31,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, runtime_checkable
 
-import torch
-
+from bionemo_ir import _type_hints
 from bionemo_ir.experimental.workflows.candidates import Candidate, CandidateSet
 
 if TYPE_CHECKING:
@@ -217,7 +216,7 @@ class Task:
 class RngContext(Protocol):
     """Random context a program hands to an engine. ``SamplingContext`` satisfies it."""
 
-    generator: torch.Generator
+    generator: _type_hints.Generator
     seed: int
 
 

@@ -17,16 +17,16 @@ import io
 import logging
 import os
 import pickle
+import platform
 import zipfile
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-import torch
-
 from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as GenSupMat
 from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
+from bionemo_ir.runtime.threading import clamped_torch_threads
 
 logger = logging.getLogger(__name__)
 
@@ -263,17 +263,39 @@ class Dummy:
         pass
 
 
-def _load_to_cpu(path: str | Path, **kwargs: object) -> object:
-    """``torch.load`` onto the CPU, mapping a zip checkpoint rather than reading it.
+def host_allows_checkpoint_mmap() -> bool:
+    """Whether mapping checkpoint files directly is safe and fast on this host.
 
-    Mapping skips one full copy of the weights: each tensor reads its pages
-    from the page cache when the model copies it in. A legacy, non-zip file
-    cannot be mapped and is read as before.
+    On Linux ``aarch64`` (Grace Hopper / Grace Blackwell NVLink-C2C ATS), mapping
+    unpopulated ``MAP_PRIVATE`` file pages and copying them to CUDA triggers a
+    4 KB ATS page-fault storm (~24 MB/s, 46x-487x slower than reading into RAM).
+    Set ``BIOIR_CHECKPOINT_MMAP=0|1`` to override auto-detection.
     """
-    return torch.load(path, map_location="cpu", mmap=zipfile.is_zipfile(path), **kwargs)
+    override = os.getenv("BIOIR_CHECKPOINT_MMAP")
+    if override is not None:
+        normalized = override.strip().lower()
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+    return not (platform.system() == "Linux" and platform.machine() == "aarch64")
+
+
+def should_use_checkpoint_mmap(path: str | Path) -> bool:
+    """Whether ``torch.load(..., mmap=True)`` is safe and fast for *path* on this host."""
+    return host_allows_checkpoint_mmap() and zipfile.is_zipfile(path)
+
+
+def _load_to_cpu(path: str | Path, **kwargs: object) -> object:
+    """``torch.load`` onto the CPU, mapping a zip checkpoint where host ATS allows it."""
+    import torch
+
+    return torch.load(path, map_location="cpu", mmap=should_use_checkpoint_mmap(path), **kwargs)
 
 
 def _load_of3_state_dict(local_checkpoint: str):
+    import torch
+
     unsafe_globals = [
         (Dummy, "openfold3.projects.of3_all_atom.model.OpenFold3"),
         (Dummy, "ml_collections.config_dict.config_dict.ConfigDict"),
@@ -297,6 +319,8 @@ def _load_of3_state_dict(local_checkpoint: str):
 
 
 def _load_boltz_state_dict(local_checkpoint: str):
+    import torch
+
     unsafe_globals = [
         (Dummy, "omegaconf.base.ContainerMetadata"),
         (Dummy, "omegaconf.base.Metadata"),
@@ -366,6 +390,7 @@ def _resolve_local_checkpoint(
     return filepath, default_repo_id
 
 
+@clamped_torch_threads()
 def load_local_weights(
     name: str,
     return_raw: bool = False,

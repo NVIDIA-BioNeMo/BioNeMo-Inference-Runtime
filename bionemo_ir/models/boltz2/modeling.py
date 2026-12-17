@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 
 from bionemo_ir.logger import logger
+from bionemo_ir.runtime.threading import clamped_torch_threads
 from bionemo_ir.utils import str_dtype_to_torch
 
 # isort: off
@@ -26,6 +27,8 @@ from bionemo_ir._torch.attention_backend import (
     auto_select_pairwise_attention_backend,
     auto_select_triangle_attention_backend,
 )
+from bionemo_ir._torch.graph_optimization.cuda_graph.runtime import SharedGraphPool
+from bionemo_ir._torch.graph_optimization.graph_policy import _release_unused_graphs
 from bionemo_ir._torch.layers.conditioning import ContactConditioning
 from bionemo_ir._torch.layers.distogram import DistogramModule
 from bionemo_ir._torch.layers.linear import Linear
@@ -208,6 +211,12 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
             self.config.confidence_module, dtype=self.confidence_module_dtype, skip_create_weights=False
         )
 
+        # Trunk, diffusion, and confidence run sequentially; share one CUDA graph pool.
+        shared_pool = SharedGraphPool()
+        self.trunk.graph.set_shared_graph_pool(shared_pool)
+        self.diffusion_sampler.graph.set_shared_graph_pool(shared_pool)
+        self.confidence_module.pairformer_graph.set_shared_graph_pool(shared_pool)
+
         #### End of building up modules ####
 
         if include_load_weights:
@@ -257,6 +266,7 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
             raise ValueError(f"Boltz2 pretrained config not found for model name: {model_name}")
         return Boltz2._configure_pretrained_config(config_class())
 
+    @clamped_torch_threads()
     def load_weights(self, weights: dict = None) -> None:
         """
         Args:
@@ -472,6 +482,10 @@ class Boltz2(nn.Module, OptimizedModuleSetterMixin):
 
         # Setup query to keys function for sequence local attention
         B, N_atoms, N_tokens = feed_dict["atom_to_token"].shape
+        _release_unused_graphs(
+            (self.trunk.graph, self.diffusion_sampler.graph, self.confidence_module.pairformer_graph),
+            num_tokens=N_tokens,
+        )
         attn_metadata = self.create_attn_metadata(N_atoms)
 
         # Run input embedder step

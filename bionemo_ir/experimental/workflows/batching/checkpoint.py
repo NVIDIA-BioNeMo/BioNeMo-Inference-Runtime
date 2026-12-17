@@ -18,10 +18,11 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -38,9 +39,8 @@ class CheckpointEntry:
 class CampaignCheckpointStore:
     """Append-only JSONL journal tracking completed and failed campaign requests.
 
-    Each committed request appends one flushed JSON line so an interrupted campaign resumes
-    cleanly without silently losing or duplicating completed outputs. Partial trailing lines
-    from an abrupt crash are ignored on reload.
+    A journal flush commits one batch. An abrupt stop may replay the unflushed batch on resume.
+    Partial trailing lines are ignored on reload.
     """
 
     JOURNAL_NAME = "campaign_journal.jsonl"
@@ -97,6 +97,24 @@ class CampaignCheckpointStore:
     def get(self, record_id: str) -> CheckpointEntry | None:
         return self._entries.get(record_id)
 
+    def record_batch(
+        self,
+        entries: Sequence[tuple[str, Literal["completed", "failed"], str | None, str | None]],
+    ) -> list[CheckpointEntry]:
+        """Persist a batch of completed/failed outcomes with a single append and ``os.fsync``."""
+        if not entries:
+            return []
+        ts = datetime.now(UTC).isoformat()
+        created = [CheckpointEntry(*entry, timestamp=ts) for entry in entries]
+        lines = [json.dumps(vars(entry), separators=(",", ":")) + "\n" for entry in created]
+        with self.journal_path.open("a", encoding="utf-8") as handle:
+            handle.writelines(lines)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for entry in created:
+            self._entries[entry.record_id] = entry
+        return created
+
     def record(
         self,
         record_id: str,
@@ -106,27 +124,7 @@ class CampaignCheckpointStore:
         error: str | None = None,
     ) -> CheckpointEntry:
         """Persist one completed or failed request outcome and flush it to disk."""
-        entry = CheckpointEntry(
-            record_id=record_id,
-            status=status,
-            output_path=output_path,
-            error=error,
-            timestamp=datetime.now(UTC).isoformat(),
-        )
-        payload: dict[str, Any] = {
-            "record_id": entry.record_id,
-            "status": entry.status,
-            "output_path": entry.output_path,
-            "error": entry.error,
-            "timestamp": entry.timestamp,
-        }
-        line = json.dumps(payload, separators=(",", ":")) + "\n"
-        with self.journal_path.open("a", encoding="utf-8") as handle:
-            handle.write(line)
-            handle.flush()
-            os.fsync(handle.fileno())
-        self._entries[record_id] = entry
-        return entry
+        return self.record_batch([(record_id, status, output_path, error)])[0]
 
 
 __all__ = ["CampaignCheckpointStore", "CheckpointEntry"]

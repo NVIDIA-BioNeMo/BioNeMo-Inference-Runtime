@@ -14,17 +14,23 @@
 # limitations under the License.
 """The model registry: model names to the factories that build their network and data pipeline.
 
-Each model package defines its factories in ``factory.py``; :func:`register_all_factories`, which
-``import bionemo_ir`` calls, registers the built-in ones. Importing a factory loads no network.
+Importing this module registers each model package's built-in factories.
+Importing a factory loads no network.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Protocol
+from typing import Any, ClassVar, Protocol
 
-import torch.nn as nn
-
+from bionemo_ir import _type_hints
 from bionemo_ir._extras import pipeline_extra
-from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
+from bionemo_ir.experimental.workflows.components import (
+    FeatureFactoryBase,
+    ModelComponentsFactory,
+    PostProcessorBase,
+    TokenizerBase,
+)
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.logger import logger
 from bionemo_ir.models.boltz1.factory import Boltz1Factory
@@ -34,9 +40,6 @@ from bionemo_ir.models.openfold2.factory import OpenFold2Factory, OpenFold2Multi
 from bionemo_ir.models.openfold3.factory import OpenFold3Factory
 from bionemo_ir.models.protenix.factory import ProtenixFactory
 from bionemo_ir.models.rfproteina.factory import RFProteinaFactory
-
-if TYPE_CHECKING:
-    from bionemo_ir.experimental.workflows.components import FeatureFactoryBase, PostProcessorBase, TokenizerBase
 
 # The factories, and ``SupMat``, keep their old import path, ``bionemo_ir.registry``.
 __all__ = [
@@ -104,7 +107,7 @@ class _FactoryRegistry:
         return cls._factories[model_name]
 
     @classmethod
-    def get_model_class(cls, model_name: str) -> type[nn.Module]:
+    def get_model_class(cls, model_name: str) -> type[_type_hints.Module]:
         return cls.get_factory(model_name).get_model_class()
 
     @classmethod
@@ -136,17 +139,17 @@ class ModelRegistry(_FactoryRegistry):
         return super().get_factory(model_name)
 
     @classmethod
-    def get_tokenizer(cls, model_name: str) -> "TokenizerBase":
+    def get_tokenizer(cls, model_name: str) -> TokenizerBase:
         with pipeline_extra():
             return cls.get_factory(model_name).get_tokenizer()
 
     @classmethod
-    def get_feature_factory(cls, model_name: str) -> "FeatureFactoryBase":
+    def get_feature_factory(cls, model_name: str) -> FeatureFactoryBase:
         with pipeline_extra():
             return cls.get_factory(model_name).get_feature_factory()
 
     @classmethod
-    def get_postprocessor(cls, model_name: str) -> type["PostProcessorBase"]:
+    def get_postprocessor(cls, model_name: str) -> type[PostProcessorBase]:
         with pipeline_extra():
             return cls.get_factory(model_name).get_postprocessor()
 
@@ -192,19 +195,19 @@ def register_all_factories():
     )
 
 
-def get_model_class(model_name: str) -> type[nn.Module]:
+def get_model_class(model_name: str) -> type[_type_hints.Module]:
     return ModelRegistry.get_model_class(model_name)
 
 
-def get_tokenizer(model_name: str) -> "TokenizerBase":
+def get_tokenizer(model_name: str) -> TokenizerBase:
     return ModelRegistry.get_tokenizer(model_name)
 
 
-def get_feature_factory(model_name: str) -> "FeatureFactoryBase":
+def get_feature_factory(model_name: str) -> FeatureFactoryBase:
     return ModelRegistry.get_feature_factory(model_name)
 
 
-def get_postprocessor(model_name: str) -> type["PostProcessorBase"]:
+def get_postprocessor(model_name: str) -> type[PostProcessorBase]:
     return ModelRegistry.get_postprocessor(model_name)
 
 
@@ -221,3 +224,6 @@ def load_metadata(
     cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     return ModelRegistry.load_metadata(model_name, cache_dir)
+
+
+register_all_factories()

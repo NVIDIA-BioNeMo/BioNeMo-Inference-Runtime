@@ -24,10 +24,11 @@ from torch._subclasses.fake_tensor import FakeTensor
 
 _Centre = Callable[[torch.Tensor, int], torch.Tensor]
 _centre_graphs: dict[tuple, tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor, torch.cuda.Event]] = {}
+_centre_counts: dict[tuple, int] = {}
 _centre_lock = threading.Lock()
 
 
-def centre_rows(w: torch.Tensor, passes: int, centre: _Centre) -> torch.Tensor:
+def centre_rows(w: torch.Tensor, passes: int, centre: _Centre, *, capture_threshold: int = 1) -> torch.Tensor:
     """Run the given centring passes on weight rows, reusing a graph for contiguous CUDA weights.
 
     Each algorithm has its own graph per shape, dtype, device and pass count. During an outer
@@ -38,6 +39,7 @@ def centre_rows(w: torch.Tensor, passes: int, centre: _Centre) -> torch.Tensor:
         passes: Number of rounding passes to apply after subtracting the row means.
         centre: Callable that takes ``(w, passes)`` and returns centred weights of the same shape
             on the same device. CUDA graph capture also calls it with one pass for warmup.
+        capture_threshold: Capture on this eligible call for the key. Earlier calls run eagerly.
 
     Returns:
         Centred weights in the dtype returned by ``centre``.
@@ -56,15 +58,23 @@ def centre_rows(w: torch.Tensor, passes: int, centre: _Centre) -> torch.Tensor:
         with _centre_lock:
             entry = _centre_graphs.get(key)
             if entry is None:
-                entry = _centre_graphs[key] = _capture_centring(w, passes, centre)
-            graph, static_in, static_out, done = entry
-            # The last caller may still be reading the output on another stream.
-            torch.cuda.current_stream().wait_event(done)
-            static_in.copy_(w)
-            graph.replay()
-            centred = static_out.clone()
-            done.record()
-            return centred
+                seen = _centre_counts.get(key, 0) + 1
+                if seen < capture_threshold:
+                    _centre_counts[key] = seen
+                else:
+                    entry = _centre_graphs[key] = _capture_centring(w, passes, centre)
+                    _centre_counts.pop(key, None)
+            if entry is not None:
+                graph, static_in, static_out, done = entry
+                # The last caller may still be reading the output on another stream.
+                torch.cuda.current_stream().wait_event(done)
+                static_in.copy_(w)
+                graph.replay()
+                centred = static_out.clone()
+                done.record()
+                return centred
+        # Eager calls use no shared graph buffers.
+        return centre(w, passes)
 
 
 def _capture_centring(

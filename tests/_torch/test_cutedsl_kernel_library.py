@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from bionemo_ir._torch.utils.kernel import _cutedsl_kernel_library as library_runtime
+from bionemo_ir._torch.utils.kernel import _kernel_backend
 from tests._torch import require_cubin_library
 
 
@@ -68,38 +69,38 @@ def test_missing_family_reports_unavailable(monkeypatch):
     ids=["both", "wheel", "checkout"],
 )
 def test_require_kernel_backend_accepts_either_path(monkeypatch, extension, sources):
-    monkeypatch.setattr(library_runtime, "_extension_installed", lambda: extension)
-    monkeypatch.setattr(library_runtime, "_kernel_sources_installed", lambda: sources)
+    monkeypatch.setattr(_kernel_backend, "_extension_installed", lambda: extension)
+    monkeypatch.setattr(_kernel_backend, "_kernel_sources_installed", lambda: sources)
 
     library_runtime.require_kernel_backend()
 
 
 def test_require_kernel_backend_rejects_a_build_with_neither(monkeypatch):
-    monkeypatch.setattr(library_runtime, "_extension_installed", lambda: False)
-    monkeypatch.setattr(library_runtime, "_kernel_sources_installed", lambda: False)
+    monkeypatch.setattr(_kernel_backend, "_extension_installed", lambda: False)
+    monkeypatch.setattr(_kernel_backend, "_kernel_sources_installed", lambda: False)
 
     with pytest.raises(library_runtime.CuTeDSLKernelLibraryUnavailable, match="No CuTeDSL kernel backend"):
         library_runtime.require_kernel_backend()
 
 
 def test_kernel_sources_probe_ignores_the_package_marker(monkeypatch, tmp_path):
-    monkeypatch.setattr(library_runtime, "_KERNEL_SOURCE_DIR", tmp_path)
+    monkeypatch.setattr(_kernel_backend, "_KERNEL_SOURCE_DIR", tmp_path)
     (tmp_path / "__init__.py").touch()
-    assert not library_runtime._kernel_sources_installed()
+    assert not _kernel_backend._kernel_sources_installed()
 
     # Any non-marker filename does; naming a real private kernel here would put
     # that name in a file the public sync publishes.
     (tmp_path / "kernel.py").touch()
-    assert library_runtime._kernel_sources_installed()
+    assert _kernel_backend._kernel_sources_installed()
 
 
 def test_extension_probe_matches_the_built_filename(monkeypatch, tmp_path):
     """The probe must name the extension exactly as ``setup.py`` writes it."""
-    monkeypatch.setattr(library_runtime, "_KERNEL_LIBRARY_DIR", tmp_path)
-    assert not library_runtime._extension_installed()
+    monkeypatch.setattr(_kernel_backend, "_KERNEL_LIBRARY_DIR", tmp_path)
+    assert not _kernel_backend._extension_installed()
 
-    (tmp_path / f"{library_runtime._KERNEL_LIBRARY_STEM}{EXTENSION_SUFFIXES[0]}").touch()
-    assert library_runtime._extension_installed()
+    (tmp_path / f"{_kernel_backend._KERNEL_LIBRARY_STEM}{EXTENSION_SUFFIXES[0]}").touch()
+    assert _kernel_backend._extension_installed()
 
 
 def test_launch_library_executable_does_not_require_tvm_ffi():
@@ -375,6 +376,8 @@ def test_triangle_attention_cache_separates_source_and_forced_cubin(monkeypatch)
     }
     monkeypatch.setattr(triangle_cutedsl.TriangleAttentionCuTeLeftMask, "_compiled_cache", cache)
     monkeypatch.setattr(backend, "_resolve_source_kernel", lambda *_: (config, object()))
+    # The source compiler and its numeric types are absent from the runtime wheel.
+    monkeypatch.setattr(triangle_cutedsl, "cute_numeric", lambda _: object())
     monkeypatch.setattr(
         triangle_cutedsl,
         "load_source_module",

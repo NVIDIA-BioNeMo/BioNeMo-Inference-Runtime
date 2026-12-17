@@ -24,6 +24,20 @@ _deferred_folds = threading.local()
 
 
 @contextlib.contextmanager
+def model_construction_scope() -> Iterator[None]:
+    """Compile cold Triton kernels in parallel and fold TriMul and transition weights once.
+
+    The outermost scope can include device placement. Fold the final weights
+    on that device while the compiler workers finish their remaining work.
+    """
+    from bionemo_ir.dsl_kernels.triton_cache import triton_warmup_session
+    from bionemo_ir.runtime.threading import clamped_torch_threads
+
+    with clamped_torch_threads(), triton_warmup_session(), defer_weight_folds():
+        yield
+
+
+@contextlib.contextmanager
 def defer_weight_folds() -> Iterator[None]:
     """Fold each layer once from its final weights at the outermost constructor's exit.
 

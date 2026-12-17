@@ -17,10 +17,11 @@
 ``bionemo_ir.registry`` registers it; the components and the network load only when asked for.
 """
 
+from __future__ import annotations
+
 from typing import Any
 
-import torch.nn as nn
-
+from bionemo_ir import _type_hints
 from bionemo_ir.experimental.workflows.components import (
     FeatureFactoryBase,
     ModelComponentsFactory,
@@ -42,25 +43,25 @@ class Boltz2Factory(ModelComponentsFactory):
         }
 
     @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         from bionemo_ir.models.boltz2 import Boltz2
 
         return Boltz2
 
     @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
+    def get_tokenizer(cls) -> TokenizerBase:
         from bionemo_ir.models.boltz2.components.tokenizer import Tokenizer
 
         return Tokenizer()
 
     @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
+    def get_feature_factory(cls) -> FeatureFactoryBase:
         from bionemo_ir.models.boltz2.components.feature_factory import FeatureFactory
 
         return FeatureFactory()
 
     @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
+    def get_postprocessor(cls) -> type[PostProcessorBase]:
         from bionemo_ir.models.boltz2.components.postprocessor import PostProcessor
 
         return PostProcessor

@@ -32,8 +32,8 @@ each one has one responsibility:
   ``Workflow``, ``WorkflowScorer``).
 - ``tasks``: one package per domain; ``tasks.folding`` supplies the folding engine and its stages.
 
-Exports load on first use: the model registry imports the component contracts whenever
-``bionemo_ir`` is imported, and that should not load the programs.
+Exports load on first use so the registry can import the component contracts without
+loading the programs.
 """
 
 from __future__ import annotations

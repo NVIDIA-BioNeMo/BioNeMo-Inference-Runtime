@@ -358,7 +358,7 @@ class ProtenixDiffusionModule(nn.Module):
         if cache is not None:
             attn_metadata = cache["attn_metadata"]
             n_token = cache["n_token"]
-            z_pair = cache["pair_z"]
+            z_pair = cache.get("pair_z")
             s_single = self.diffusion_conditioning.forward_single(
                 t_hat_noise_level, s_inputs, s_trunk, prepared_single=cache.get("single_s")
             )
@@ -537,7 +537,7 @@ class ProtenixDiffusionSampler(nn.Module):
         input_feature_dict: dict[str, Any],
         s_inputs: torch.Tensor,
         s_trunk: torch.Tensor,
-        z_trunk: torch.Tensor,
+        z_trunk: torch.Tensor | None,
         attn_metadata: AttentionMetadata | None,
         cache: dict[str, Any] | None,
     ) -> torch.Tensor:
@@ -618,6 +618,10 @@ class ProtenixDiffusionSampler(nn.Module):
         if self.use_cache:
             cache = self.diffusion_module.prepare_cache(input_feature_dict, s_inputs, s_trunk, z_trunk, attn_metadata)
             attn_metadata = cache["attn_metadata"]
+            # Once token_pair_biases are precomputed, pair_z is never read during denoising;
+            # drop it before the 200-step loop so it is neither held live nor cloned into the graph.
+            if "token_pair_biases" in cache and "pair_z" in cache:
+                cache = {k: v for k, v in cache.items() if k != "pair_z"}
             # relp is dead once prepare_cache has consumed it; drop before the
             # loop so its memory frees across every denoise step.
             if drop_consumed_features:
@@ -625,6 +629,8 @@ class ProtenixDiffusionSampler(nn.Module):
                     input_feature_dict.pop(name, None)
             elif drop_consumed_relp:
                 input_feature_dict.pop("relp", None)
+        # Cached denoising never reads z_trunk; passing None avoids cloning [B, N, N, c_z] into the CUDA graph.
+        step_z_trunk = None if cache is not None else z_trunk
         item_streams = ()
         physical = input_feature_dict.get("atom_mask")
         if seed is not None and physical is not None and len(batch_shape) == 1:
@@ -653,7 +659,7 @@ class ProtenixDiffusionSampler(nn.Module):
                 input_feature_dict=sampling_features,
                 s_inputs=s_inputs,
                 s_trunk=s_trunk,
-                z_trunk=z_trunk,
+                z_trunk=step_z_trunk,
                 attn_metadata=attn_metadata,
                 cache=cache,
             )

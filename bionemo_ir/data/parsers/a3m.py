@@ -19,7 +19,6 @@ from pathlib import Path
 from typing import TextIO
 
 import numpy as np
-import torch
 
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.data.features.msa import a3m_columns
@@ -32,7 +31,7 @@ with pipeline_extra():
 _DELETION_TABLE = str.maketrans("", "", string.ascii_lowercase)
 
 
-def generate_deletion_matrix(sequences: list[str]) -> torch.Tensor:
+def generate_deletion_matrix(sequences: list[str]) -> np.ndarray:
     if not sequences:
         return np.array([])
     _, deletions, counts = a3m_columns(sequences)

@@ -17,11 +17,14 @@
 
 from __future__ import annotations
 
+import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import batched
+from operator import itemgetter
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.data.columns import (
@@ -60,6 +63,57 @@ from bionemo_ir.experimental.workflows.stage import (
 )
 
 _RECORD_ID = StatefulStageUDF.RECORD_ID_IN_BATCH_COLUMN
+_RAY_TARGET_WINDOWS_PER_REPLICA = 6
+
+
+def _resolve_ray_program_batch_size(
+    n_rows: int,
+    configured_window: int,
+    replicas: int,
+    max_batch_size: int,
+) -> int:
+    """Aim for six windows per replica, preserving packed batches when enough work is available."""
+    if replicas <= 1 or n_rows <= 0:
+        return configured_window
+    # Largest window for which ceil(n_rows / window) >= replicas, down to one row each.
+    cap = max(1, (n_rows - 1) // (replicas - 1))
+    target = math.ceil(n_rows / (replicas * _RAY_TARGET_WINDOWS_PER_REPLICA))
+    return min(configured_window, cap, max(max_batch_size, target))
+
+
+def _order_rows_for_execution(
+    rows: list[dict[str, Any]],
+    *,
+    replicas: int,
+    window_size: int | None = None,
+) -> list[dict[str, Any]]:
+    """Sort by length, spreading expensive requests across concurrent multi-GPU windows."""
+    if len(rows) <= 1:
+        return rows
+    weighted = [(estimate_request_length(row["record"]), row) for row in rows]
+    weighted.sort(key=itemgetter(0), reverse=replicas > 1)
+    if replicas <= 1 or not window_size or window_size <= 1:
+        return [row for _, row in weighted]
+
+    ordered = []
+    for wave in batched(weighted, replicas * window_size):
+        # Leave nearby lengths packed together unless the heaviest window exceeds mean cost by 15%.
+        windows = list(batched(wave, window_size))
+        costs = [sum(max(1, length) ** 2 for length, _ in window) for window in windows]
+        if len(wave) <= replicas or max(costs) <= 1.15 * sum(costs) / len(costs):
+            ordered.extend(row for _, row in wave)
+            continue
+        # Greedy longest-processing-time first. Keep the final partial window at its original size.
+        buckets: list[list[dict[str, Any]]] = [[] for _ in windows]
+        loads = [0] * len(windows)
+        for length, row in wave:
+            available = (i for i, window in enumerate(windows) if len(buckets[i]) < len(window))
+            target = min(available, key=lambda i: (loads[i], len(buckets[i])))
+            buckets[target].append(row)
+            loads[target] += max(1, length) ** 2
+        for bucket in buckets:
+            ordered.extend(bucket)
+    return ordered
 
 
 def _merge_compute(first: Any, second: Any) -> Any:
@@ -267,6 +321,48 @@ class Workflow:
         self.adapter = adapter
         self._processor = processor
 
+    def _prepare_rows(
+        self,
+        requests: Sequence[Any],
+        record_ids: list[str],
+        random_seeds: Sequence[int | None] | None,
+        overrides: Sequence[Mapping[str, Any] | None] | Mapping[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = [
+            {"record": request, _RECORD_ID: record_id} for request, record_id in zip(requests, record_ids, strict=True)
+        ]
+        pinned = self.adapter.configured_seed(self.config)
+        seeds = [None] * len(rows) if random_seeds is None else random_seeds
+        if isinstance(overrides, Mapping):
+            shared = self.adapter.request_columns(self.config, overrides)
+            for row, request, seed in zip(rows, requests, seeds, strict=True):
+                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
+                row.update(shared)
+        else:
+            per_request = self._overrides_of(overrides, len(rows))
+            for row, request, seed, request_overrides in zip(rows, requests, seeds, per_request, strict=True):
+                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
+                row.update(self.adapter.request_columns(self.config, request_overrides))
+        return rows
+
+    def _build_ray_dataset(self, rows: list[dict[str, Any]], *, sort_by_length: bool) -> Any:
+        with pipeline_extra():
+            import ray
+
+        assert isinstance(self._processor, Processor)
+        replicas = self._processor.program_replica_count()
+        batching = self.config.execution.batching
+        window = None
+        if batching is not None and replicas > 1:
+            window = _resolve_ray_program_batch_size(len(rows), batching.window_size, replicas, batching.max_batch_size)
+        if sort_by_length:
+            rows = _order_rows_for_execution(rows, replicas=replicas, window_size=window)
+        if window is None:
+            return self._processor(ray.data.from_items(rows))
+        # Target one block per window. Ray can split the tail across blocks.
+        dataset = ray.data.from_items(rows, override_num_blocks=math.ceil(len(rows) / window))
+        return self._processor(dataset, stage_batch_overrides={"ProgramStage": window})
+
     def run(
         self,
         requests: Sequence[Any],
@@ -294,24 +390,7 @@ class Workflow:
         record_ids = self._validate_record_ids(requests)
         if random_seeds is not None and len(random_seeds) != len(requests):
             raise ValueError(f"got {len(random_seeds)} seeds for {len(requests)} requests")
-        rows: list[dict[str, Any]] = [
-            {"record": request, _RECORD_ID: record_id} for request, record_id in zip(requests, record_ids, strict=True)
-        ]
-        pinned = self.adapter.configured_seed(self.config)
-        seeds = [None] * len(rows) if random_seeds is None else random_seeds
-        if isinstance(overrides, Mapping):
-            shared = self.adapter.request_columns(self.config, overrides)
-            for row, request, seed in zip(rows, requests, seeds, strict=True):
-                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
-                row.update(shared)
-        else:
-            per_request = self._overrides_of(overrides, len(rows))
-            for row, request, seed, request_overrides in zip(rows, requests, seeds, per_request, strict=True):
-                row[RANDOM_SEED_COLUMN] = self._seed_of(request, seed, pinned)
-                row.update(self.adapter.request_columns(self.config, request_overrides))
-        batching = self.config.execution.batching
-        if batching is not None and batching.sort_by_length and len(rows) > 1:
-            rows = sorted(rows, key=lambda r: estimate_request_length(r["record"]))
+        rows = self._prepare_rows(requests, record_ids, random_seeds, overrides)
         by_id = {str(row[_RECORD_ID]): row for row in self._run_rows(rows) if row.get(_RECORD_ID) is not None}
         return [self._candidate_set(record_id, by_id.pop(record_id, None)) for record_id in record_ids]
 
@@ -329,19 +408,16 @@ class Workflow:
         """Run a large offline campaign in bounded-RAM chunks with optional checkpoint/restart.
 
         Unlike :meth:`run`, this method does not accumulate every :class:`CandidateSet` in driver
-        memory. When ``checkpoint_dir`` is provided, each completed or failed request is journaled
-        to disk after its chunk finishes so an interrupted campaign resumes without duplicating
-        already-completed work.
+        memory. When ``checkpoint_dir`` is provided, completed and failed outcomes are flushed in
+        batches to disk so an interrupted campaign resumes without duplicating work. On Ray, all
+        pending requests stream through one persistent actor pool via ``iter_rows()`` so GPU workers
+        never cold-restart between chunks.
         """
         t0 = time.perf_counter()
         total = len(requests)
         if random_seeds is not None and len(random_seeds) != total:
             raise ValueError(f"got {len(random_seeds)} seeds for {total} requests")
-        per_overrides = (
-            [overrides] * total if isinstance(overrides, Mapping) else list(self._overrides_of(overrides, total))
-        )
-        per_seeds = [None] * total if random_seeds is None else list(random_seeds)
-
+        per_overrides = None if isinstance(overrides, Mapping) else self._overrides_of(overrides, total)
         record_ids = self._validate_record_ids(requests)
 
         store = CampaignCheckpointStore(checkpoint_dir) if checkpoint_dir is not None else None
@@ -351,7 +427,9 @@ class Workflow:
         skipped = total - len(pending_indices)
 
         batching = self.config.execution.batching
-        if (batching is None or batching.sort_by_length) and len(pending_indices) > 1:
+        should_sort = batching is None or batching.sort_by_length
+        is_ray = isinstance(self._processor, Processor)
+        if should_sort and not is_ray:
             pending_indices.sort(key=lambda i: estimate_request_length(requests[i]))
 
         if chunk_size is not None and (
@@ -359,27 +437,30 @@ class Workflow:
         ):
             raise ValueError(f"chunk_size must be a positive integer or None, got {chunk_size!r}")
         step = chunk_size if chunk_size is not None else (max(batching.window_size, 32) if batching is not None else 32)
+
+        def results() -> Iterator[CandidateSet]:
+            # Ray streams one dataset through a single actor pool. Serial processing bounds input memory by step.
+            for indices in batched(pending_indices, max(1, len(pending_indices)) if is_ray else step):
+                chunk = [requests[i] for i in indices]
+                seeds = [random_seeds[i] for i in indices] if random_seeds is not None else None
+                options = [per_overrides[i] for i in indices] if per_overrides is not None else overrides
+                if not is_ray:
+                    yield from self.run(chunk, random_seeds=seeds, overrides=options)
+                    continue
+                pending_ids = [record_ids[i] for i in indices]
+                rows = self._prepare_rows(chunk, pending_ids, seeds, options)
+                yield from self._stream_ray_results(rows, pending_ids, sort_by_length=should_sort)
+
         completed = 0
         failed_records: dict[str, str] = {}
+        journal: list[tuple[str, Literal["completed", "failed"], str | None, str | None]] = []
 
-        for start in range(0, len(pending_indices), step):
-            chunk_idx = pending_indices[start : start + step]
-            chunk_reqs = [requests[i] for i in chunk_idx]
-            chunk_seeds = [per_seeds[i] for i in chunk_idx]
-            chunk_ov = [per_overrides[i] for i in chunk_idx]
-            sets = self.run(chunk_reqs, random_seeds=chunk_seeds, overrides=chunk_ov)
-            for candidate_set in sets:
-                if candidate_set.error is not None:
-                    failed_records[candidate_set.task_id] = candidate_set.error
-                    if store is not None:
-                        store.record(candidate_set.task_id, status="failed", error=candidate_set.error)
-                else:
-                    completed += 1
-                    out_path = None
-                    if candidate_set.candidates and isinstance(candidate_set.candidates[0].payload, Mapping):
-                        out_path = candidate_set.candidates[0].payload.get("output_path")
-                    if store is not None:
-                        store.record(candidate_set.task_id, status="completed", output_path=out_path)
+        def flush() -> None:
+            nonlocal journal
+            # Detach the batch first so a write or progress callback failure cannot replay it in finally.
+            batch, journal = journal, []
+            if store is not None:
+                store.record_batch(batch)
             if progress_callback is not None:
                 progress_callback(
                     {
@@ -390,6 +471,22 @@ class Workflow:
                         "elapsed_s": round(time.perf_counter() - t0, 3),
                     }
                 )
+
+        try:
+            for result in results():
+                if result.error is not None:
+                    failed_records[result.task_id] = result.error
+                    journal.append((result.task_id, "failed", None, result.error))
+                else:
+                    completed += 1
+                    payload = result.candidates[0].payload if result.candidates else None
+                    path = payload.get("output_path") if isinstance(payload, Mapping) else None
+                    journal.append((result.task_id, "completed", path, None))
+                if len(journal) == step:
+                    flush()
+        finally:
+            if journal:
+                flush()
 
         wall_s = time.perf_counter() - t0
         sph = (completed * 3600.0 / wall_s) if wall_s > 0 and completed > 0 else 0.0
@@ -449,15 +546,31 @@ class Workflow:
                 return coerce_seed(seed)
         return fresh_request_seed()
 
+    def _stream_ray_results(
+        self, rows: list[dict[str, Any]], record_ids: list[str], *, sort_by_length: bool
+    ) -> Iterator[CandidateSet]:
+        """Account for each pending request once, including any missing at the end of the stream."""
+        remaining = dict.fromkeys(record_ids)
+        dataset = self._build_ray_dataset(rows, sort_by_length=sort_by_length)
+        for raw_row in dataset.iter_rows():
+            row = unpack_pipeline_row(dict(raw_row))
+            rid = row.get(_RECORD_ID)
+            if rid in remaining:
+                del remaining[rid]
+                yield self._candidate_set(rid, row)
+        for rid in remaining:
+            yield self._candidate_set(rid, None)
+
     def _run_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not rows:
             return []
+        batching = self.config.execution.batching
+        sort_by_length = batching is not None and batching.sort_by_length
         if isinstance(self._processor, Processor):
-            with pipeline_extra():
-                import ray
-
-            outputs = list(self._processor(ray.data.from_items(rows)).materialize().iter_rows())
+            outputs = self._build_ray_dataset(rows, sort_by_length=sort_by_length).materialize().iter_rows()
         else:
+            if sort_by_length:
+                rows = _order_rows_for_execution(rows, replicas=1)
             outputs = self._processor(rows)
         return [unpack_pipeline_row(dict(row)) for row in outputs]
 

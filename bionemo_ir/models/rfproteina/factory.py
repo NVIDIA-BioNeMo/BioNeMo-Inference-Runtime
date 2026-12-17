@@ -22,13 +22,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from bionemo_ir import _type_hints
 from bionemo_ir.data.columns import NUMPY_STREAM_COLUMN
 from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as GenSupMat
 
 if TYPE_CHECKING:
-    import torch.nn as nn
-
     from bionemo_ir.data.schemas.design import AnnotatedStructure
 
 _CHECKPOINT_ONLY_ENGINE_KWARG_KEYS = frozenset(
@@ -112,7 +111,7 @@ class RFProteinaFactory(ModelComponentsFactory):
         return [GenSupMat.RFProteina]
 
     @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         from bionemo_ir.models.rfproteina import RFProteina
 
         return RFProteina

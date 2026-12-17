@@ -262,7 +262,7 @@ def test_a_models_data_pipeline_loads_no_network(model: str) -> None:
 
 
 def test_registering_every_model_loads_no_network() -> None:
-    """``import bionemo_ir`` registers each model's ``factory.py``; that must not load its network."""
+    """Importing the registry must leave each model's network unloaded."""
     result = _run(
         "import sys\n"
         "import bionemo_ir\n"

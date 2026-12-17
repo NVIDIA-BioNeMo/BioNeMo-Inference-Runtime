@@ -13,23 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .backend import (
-    FALLBACK_STRATEGIES,
-    AutoFallback,
-    BackendBase,
-    BackendType,
-    FallbackStrategy,
-    TorchFallbackStrategy,
-)
-from .buffers import PreallocatedBuffers, ensure_buffer
+from typing import Any
 
-__all__ = [
+_BACKEND_EXPORTS = (
     "AutoFallback",
     "FallbackStrategy",
     "TorchFallbackStrategy",
     "FALLBACK_STRATEGIES",
     "BackendType",
     "BackendBase",
-    "PreallocatedBuffers",
-    "ensure_buffer",
-]
+)
+_BUFFER_EXPORTS = ("PreallocatedBuffers", "ensure_buffer")
+
+__all__ = [*_BACKEND_EXPORTS, *_BUFFER_EXPORTS]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _BACKEND_EXPORTS:
+        from . import backend
+
+        return getattr(backend, name)
+    if name in _BUFFER_EXPORTS:
+        from . import buffers
+
+        return getattr(buffers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

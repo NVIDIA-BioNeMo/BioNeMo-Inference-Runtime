@@ -14,6 +14,9 @@
 # limitations under the License.
 """Torch-native iterative sampling primitives."""
 
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from .contracts import (
     SamplingContext,
     SamplingIntegratorConfig,
@@ -23,16 +26,6 @@ from .contracts import (
     StepIntegrator,
 )
 from .denoise_integrator import DenoiseIntegratorTemplate
-from .edm import (
-    AF3EDMIntegrator,
-    EDMDenoiseStep,
-    EDMIntegratorConfig,
-    EDMRolloutPlan,
-    EDMScheduleConfig,
-    create_edm_schedule,
-    edm_churn,
-    edm_euler_update,
-)
 from .flow_matching import (
     FlowMatchingIntegrator,
     FlowMatchingIntegratorConfig,
@@ -46,6 +39,18 @@ from .flow_matching import (
 )
 from .hooks import AfterDenoiseHook, BeforeDenoiseHook, DenoiseHookPipeline
 from .runner import GenerativeRunner, SamplingCancelled
+
+if TYPE_CHECKING:
+    from .edm import (
+        AF3EDMIntegrator,
+        EDMDenoiseStep,
+        EDMIntegratorConfig,
+        EDMRolloutPlan,
+        EDMScheduleConfig,
+        create_edm_schedule,
+        edm_churn,
+        edm_euler_update,
+    )
 
 __all__ = [
     "AF3EDMIntegrator",
@@ -78,3 +83,16 @@ __all__ = [
     "flow_euler_update",
     "velocity_to_clean_endpoint",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Load the EDM kernels only when a caller selects EDM sampling."""
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(".edm", __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

@@ -27,7 +27,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bionemo_ir._extras import pipeline_extra
-from bionemo_ir.experimental.workflows.stage import StatefulStage, StatefulStageUDF
+from bionemo_ir.experimental.workflows.processor._ray_pool import ProgramPool
+from bionemo_ir.experimental.workflows.stage import ProgramStageUDF, StatefulStage, StatefulStageUDF
 
 if TYPE_CHECKING:
     from ray.data import Dataset
@@ -191,16 +192,55 @@ class Processor(_ProcessorBase):
 
         super().__init__(config, stages)
 
+        self._program_pool = ProgramPool()
         data_context = DataContext.get_current()
         data_context.wait_for_min_actors_s = 600
         data_context._enable_actor_pool_on_exit_hook = True
 
-    def __call__(self, dataset: Dataset) -> Dataset:
+    def program_replica_count(self) -> int:
+        """Return the configured Ray actor replica count for ``ProgramStage`` (defaults to 1)."""
+        stage = self.stages.get("ProgramStage")
+        if stage is None:
+            return 1
+        kwargs = stage.map_batches_kwargs or {}
+        for key in ("compute", "concurrency"):
+            val = kwargs.get(key)
+            if val is None:
+                continue
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                return val
+            if isinstance(val, tuple) and val:
+                nums = [v for v in val if isinstance(v, int) and not isinstance(v, bool) and v > 0]
+                if nums:
+                    return max(nums)
+            max_sz = getattr(val, "max_size", None)
+            min_sz = getattr(val, "min_size", None)
+            if isinstance(max_sz, int) and max_sz > 0:
+                return max_sz
+            if isinstance(min_sz, int) and min_sz > 0:
+                return min_sz
+        return 1
+
+    def __call__(
+        self,
+        dataset: Dataset,
+        *,
+        stage_batch_overrides: dict[str, int] | None = None,
+    ) -> Dataset:
         self._validate_input_keys(dataset.columns())
-        for stage in self.stages.values():
+        for stage_name, stage in self.stages.items():
             kwargs = stage.get_dataset_map_batches_kwargs(batch_size=self.config.batch_size)
-            dataset = dataset.map_batches(stage.fn, **kwargs)
+            if stage_batch_overrides and stage_name in stage_batch_overrides:
+                kwargs["batch_size"] = int(stage_batch_overrides[stage_name])
+            if stage.fn is ProgramStageUDF and self._program_pool.supports(kwargs):
+                dataset = self._program_pool.map_batches(dataset, stage.fn, kwargs)
+            else:
+                dataset = dataset.map_batches(stage.fn, **kwargs)
         return dataset
+
+    def close(self) -> None:
+        """Release GPU replicas owned by this processor."""
+        self._program_pool.close()
 
 
 def build_stage_udf(stage: StatefulStage) -> StatefulStageUDF:

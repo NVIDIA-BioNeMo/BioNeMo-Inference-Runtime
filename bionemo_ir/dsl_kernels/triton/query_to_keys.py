@@ -81,13 +81,19 @@ def _query_to_keys_kernel(
 
 
 class _QueryToKeysKernel(TritonKernelCache):
-    """The window gather compiled for one ``(W, H, BLOCK_D)`` across the cached dtypes."""
+    """The window gather compiled for one ``(W, H, BLOCK_D)`` and requested dtype(s)."""
 
-    def __init__(self, n_queries: int, n_keys: int, block_d: int) -> None:
+    def __init__(
+        self,
+        n_queries: int,
+        n_keys: int,
+        block_d: int,
+        dtypes: tuple[torch.dtype, ...] = _CACHED_DTYPES,
+    ) -> None:
         self.constexprs = (n_queries, n_keys, _BLOCK_J, block_d)
         self.kernels: dict[torch.dtype, CachedKernel] = self.compile_for_dtypes(
             _query_to_keys_kernel,
-            dtypes=_CACHED_DTYPES,
+            dtypes=dtypes,
             make_dummy_args=lambda dtype: (
                 torch.empty(1, n_queries, block_d, device="cuda", dtype=dtype),
                 torch.empty(1, n_keys, block_d, device="cuda", dtype=dtype),
@@ -107,9 +113,12 @@ class _QueryToKeysKernel(TritonKernelCache):
 
 
 @cache
-def _query_to_keys_kernel_cache(device: int, n_queries: int, n_keys: int, block_d: int) -> _QueryToKeysKernel:
+def _query_to_keys_kernel_cache(
+    device: int, n_queries: int, n_keys: int, block_d: int, dtype: torch.dtype | None = None
+) -> _QueryToKeysKernel:
     with torch.cuda.device(device):
-        return _QueryToKeysKernel(n_queries, n_keys, block_d)
+        dtypes = (dtype,) if dtype is not None else _CACHED_DTYPES
+        return _QueryToKeysKernel(n_queries, n_keys, block_d, dtypes=dtypes)
 
 
 def query_to_keys_triton(query: torch.Tensor, W: int | None = None, H: int | None = None) -> torch.Tensor:
@@ -170,7 +179,7 @@ def query_to_keys_triton(query: torch.Tensor, W: int | None = None, H: int | Non
     if flat.data_ptr() % 16:
         flat = flat.clone()
     with torch.cuda.device(query.device):
-        compiled = _query_to_keys_kernel_cache(query.device.index, W, H, block_d)
+        compiled = _query_to_keys_kernel_cache(query.device.index, W, H, block_d, flat.dtype)
         kernel = compiled.kernels[flat.dtype]
         driver = kernel.driver
         if driver is not None:

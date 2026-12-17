@@ -25,8 +25,12 @@ from bionemo_ir.models.protenix.const import MOL_TYPES, RES_ATOMS_DICT, RESTYPES
 
 from .structure import ComponentStore, polymer_atoms, preload_ccd, smiles_atoms
 
-with pipeline_extra():
-    import biotite.structure as struc
+
+def _biotite_structure():
+    with pipeline_extra():
+        import biotite.structure as struc
+
+    return struc
 
 
 class ProtenixContextGenerator(ContextGeneratorBase):
@@ -43,6 +47,7 @@ class ProtenixContextGenerator(ContextGeneratorBase):
             preload_ccd()
 
     def __call__(self, parsed: dict) -> dict:
+        struc = _biotite_structure()
         self.prepare()
         polymers = parsed.get("polymers")
         if not polymers:

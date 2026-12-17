@@ -33,6 +33,7 @@ from bionemo_ir.models.convert_utils import (
     get_tri_attn_node_weights,
     get_tri_mul_node_weights,
 )
+from bionemo_ir.runtime.threading import clamped_torch_threads
 from bionemo_ir.utils import str_dtype_to_torch
 
 _FUSED_ATOM_LINEARS = {
@@ -420,6 +421,7 @@ PAIRFORMER_NODES = {
 }
 
 
+@clamped_torch_threads()
 def zero_update_nodes(weights: dict, prefix: str, num_blocks: int) -> dict[int, frozenset[str]]:
     """Per block of the OSS pairformer stack under ``prefix``, the ``PairformerLayerV1`` nodes whose every
     checkpoint parameter is below :data:`ZERO_UPDATE_WEIGHT_MAX` in magnitude."""

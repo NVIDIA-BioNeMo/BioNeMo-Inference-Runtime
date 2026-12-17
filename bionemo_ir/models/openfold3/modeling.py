@@ -66,6 +66,7 @@ from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs import load_weights as load_weights_from_hubs
 from bionemo_ir.models.openfold3.config import PRETRAINED_CONFIG_REGISTRY
 from bionemo_ir.models.openfold3.convert import convert_hf_openfold3_torch
+from bionemo_ir.runtime.threading import clamped_torch_threads
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin
 
@@ -259,6 +260,7 @@ class OpenFold3(nn.Module, OptimizedModuleSetterMixin):
 
         return config
 
+    @clamped_torch_threads()
     def load_weights(self, weights: dict = None):
         if weights is None:
             weights = load_weights_from_hubs(name=self.model_name)

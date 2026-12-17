@@ -131,19 +131,20 @@ class MoveaxisPad(TritonKernelCache):
         if torch.cuda.is_available():
             self._ensure_compiled()
 
-    def _ensure_compiled(self):
-        if self._kernels:
+    def _ensure_compiled(self, dtype: torch.dtype | None = None):
+        target_dtype = dtype or self._dtype
+        if target_dtype in self._kernels:
             return
-        cache_key = (self._block_h, self._block_j)
+        cache_key = (self._block_h, self._block_j, target_dtype)
         cached = MoveaxisPad._global_cache.get(cache_key)
-        if cached:
-            self._kernels = cached
+        if cached is not None:
+            self._kernels[target_dtype] = cached
             return
 
         bj, bh = self._block_j, self._block_h
         result = self.compile_for_dtypes(
             _moveaxis_pad_kernel,
-            dtypes=[self._dtype, torch.float32, torch.bfloat16, torch.float16],
+            dtypes=[target_dtype],
             make_dummy_args=lambda dt: self._make_dummy_args(dt),
             # Compile without touching uninitialized dummy tensors.
             grid=(0,),
@@ -151,9 +152,9 @@ class MoveaxisPad(TritonKernelCache):
             BLOCK_H=bh,
         )
 
-        if result:
-            self._kernels = result
-            MoveaxisPad._global_cache[cache_key] = result
+        if result and target_dtype in result:
+            self._kernels[target_dtype] = result[target_dtype]
+            MoveaxisPad._global_cache[cache_key] = result[target_dtype]
 
     def _make_dummy_args(self, dtype: torch.dtype) -> tuple:
         bj, bh = self._block_j, self._block_h
@@ -206,7 +207,10 @@ class MoveaxisPad(TritonKernelCache):
 
         grid_z = triton.cdiv(J_padded, self._block_j)
 
-        kernel = self._kernels[x.dtype]
+        kernel = self._kernels.get(x.dtype)
+        if kernel is None:
+            self._ensure_compiled(x.dtype)
+            kernel = self._kernels[x.dtype]
         if kernel.driver is not None:
             values = (
                 x3.data_ptr(),

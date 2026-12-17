@@ -15,6 +15,8 @@
 
 """Build Protenix chemical components without upstream runtime imports."""
 
+from __future__ import annotations
+
 import hashlib
 import logging
 import os
@@ -22,9 +24,12 @@ import pickle
 import shutil
 import tempfile
 from collections import Counter
+from functools import cache
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from filelock import FileLock
 
 from bionemo_ir._extras import pipeline_extra
 from bionemo_ir.data.features.rng import _python_rng
@@ -32,17 +37,32 @@ from bionemo_ir.data.utils import MoleculeUnpickler, is_component_id, load_compo
 from bionemo_ir.hubs.metadata import PROTENIX_MOLS_SHA256
 from bionemo_ir.models.protenix.const import DNA_CODES, PROTEIN_CODES, RNA_CODES
 
-with pipeline_extra():
+if TYPE_CHECKING:
     import biotite.structure as struc
-    import biotite.structure.info as ccd
     import biotite.structure.io.pdbx as pdbx
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
 
 logger = logging.getLogger(__name__)
 
 
+@cache
+def _biotite() -> tuple[Any, Any, Any]:
+    with pipeline_extra():
+        import biotite.structure as struc
+        import biotite.structure.info as ccd
+        import biotite.structure.io.pdbx as pdbx
+    return struc, ccd, pdbx
+
+
+@cache
+def _rdkit() -> tuple[Any, Any]:
+    with pipeline_extra():
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+    return Chem, AllChem
+
+
 def _ccd_column(category: str, name: str, column: str) -> pdbx.BinaryCIFColumn:
+    _, ccd, _ = _biotite()
     value = ccd.get_from_ccd(category, name, column)
     if value is None:
         raise ValueError(f"Unknown Protenix CCD component: {name}")
@@ -51,6 +71,7 @@ def _ccd_column(category: str, name: str, column: str) -> pdbx.BinaryCIFColumn:
 
 def preload_ccd() -> None:
     """Decode the CCD categories components read; Biotite takes about a second on first access."""
+    _, ccd, _ = _biotite()
     for category in ("chem_comp", "chem_comp_atom", "chem_comp_bond"):
         ccd.get_from_ccd(category, "ALA")
 
@@ -81,23 +102,27 @@ def conformer_dir(path: Path) -> Path:
     if target.is_dir():
         return target
     target.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix="bioir_mols_", dir=target.parent))
-    try:
-        with path.open("rb") as stream:
-            for name, mol in MoleculeUnpickler(stream).load().items():
-                # load_component_mol reads only these names, so others are unreachable.
-                if not is_component_id(name):
-                    continue
-                with (staging / f"{name}.pkl").open("wb") as out:
-                    pickle.dump(mol, out)
-        # Concurrent workers race to publish; any complete copy serves.
+    # Serialize concurrent Ray workers so only one actor unpacks the 136 MB
+    # conformer pickle into per-component files instead of N workers racing.
+    with FileLock(str(target.with_suffix(".lock"))):
+        if target.is_dir():
+            return target
+        staging = Path(tempfile.mkdtemp(prefix="bioir_mols_", dir=target.parent))
         try:
-            os.rename(staging, target)
-        except OSError:
-            if not target.is_dir():
-                raise
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+            with path.open("rb") as stream:
+                for name, mol in MoleculeUnpickler(stream).load().items():
+                    # load_component_mol reads only these names, so others are unreachable.
+                    if not is_component_id(name):
+                        continue
+                    with (staging / f"{name}.pkl").open("wb") as out:
+                        pickle.dump(mol, out)
+            try:
+                os.rename(staging, target)
+            except OSError:
+                if not target.is_dir():
+                    raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     return target
 
 
@@ -122,6 +147,7 @@ class ComponentStore:
     def component(self, name: str) -> struc.AtomArray:
         """Return a fresh heavy-atom component, including leaving atoms."""
         if name not in self.components:
+            _, ccd, _ = _biotite()
             leaving = _ccd_column("chem_comp_atom", name, "pdbx_leaving_atom_flag").as_array(str) == "Y"
             atoms = ccd.residue(name)
             atoms.set_annotation("leaving", leaving)
@@ -181,6 +207,7 @@ class ComponentStore:
 
 def polymer_atoms(store: ComponentStore, sequence: str, kind: str) -> struc.AtomArray:
     """Join standard residues and remove polymer-bond leaving groups."""
+    struc, _, _ = _biotite()
     alphabet = {"protein": PROTEIN_CODES, "rna": RNA_CODES, "dna": DNA_CODES}[kind]
     for letter in sequence:
         if letter not in alphabet:
@@ -217,6 +244,8 @@ def polymer_atoms(store: ComponentStore, sequence: str, kind: str) -> struc.Atom
 
 def smiles_atoms(sequence: str) -> struc.AtomArray:
     """Build a seeded SMILES conformer and retain heavy-atom ordering."""
+    struc, _, _ = _biotite()
+    Chem, AllChem = _rdkit()
     molecule = Chem.MolFromSmiles(sequence)
     if molecule is None:
         raise ValueError("Invalid Protenix ligand SMILES")

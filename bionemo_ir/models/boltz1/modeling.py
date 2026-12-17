@@ -42,6 +42,7 @@ from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 from bionemo_ir.hubs import load_weights as load_weights_from_hubs
 from bionemo_ir.logger import logger
 from bionemo_ir.models.boltz2.const import num_pocket_contact_info, num_tokens
+from bionemo_ir.runtime.threading import clamped_torch_threads
 from bionemo_ir.utils import str_dtype_to_torch
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin
@@ -173,6 +174,7 @@ class Boltz1(nn.Module, OptimizedModuleSetterMixin):
         """Model-owned denoiser exposed through the composed sampler."""
         return self.diffusion_sampler.diffusion_module
 
+    @clamped_torch_threads()
     def load_weights(self, weights: dict = None):
         if weights is None:
             logger.info("Input weights is None, try to load weights from hubs")

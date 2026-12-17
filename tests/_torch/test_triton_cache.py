@@ -247,7 +247,11 @@ def test_fused_ln_projection_driver_is_deterministic_in_cuda_graph() -> None:
     proj_weight = torch.randn(heads, d, device="cuda", dtype=z.dtype)
     op = FusedLNProjMoveaxisPad(D=d, H=heads, dtype=z.dtype)
     signature = (z.dtype, ln_weight.dtype, ln_bias.dtype, proj_weight.dtype)
-    assert op._kernels[signature].driver is not None
+    # Check the driver for the tile used during capture. The fallback stays uncompiled.
+    assert op.streams(z.dtype)
+    padded_j = triton.cdiv(j, 8) * 8
+    tile_j, _, stages = _streaming_variant(batch * i * j, padded_j, z.device, op._streaming_tuning, False, d)
+    assert op._streaming_kernels[signature, tile_j, stages].driver is not None
 
     for _ in range(3):
         op(z, ln_weight, ln_bias, proj_weight, multiple=8)

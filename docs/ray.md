@@ -323,6 +323,26 @@ Beyond single-request scaling, BioIR combines fused CPU preparation,
 compact GPU wire transport, VRAM-budgeted `B > 1` batching, and bounded
 CUDA-graph pools to maximize throughput on Ray.
 
+### Reuse GPU replicas across worklists
+
+Keep one workflow open for worklists that use the same model and settings.
+The first nonempty run starts the fixed GPU replicas. Later runs reuse
+their weights and compiled kernels. The context manager closes the engines
+and releases their GPU reservations on exit. A workflow built outside a
+`with` block owns those resources until you call `workflow.close()`.
+
+```python
+with build_workflow(config) as workflow:
+    for requests in worklists:
+        results = workflow.run(requests)
+        consume(results)
+```
+
+Each run still builds its own Ray Data pipeline for CPU preparation and
+writing. A range such as `EngineStageConfig(compute=(1, 4))` lets Ray Data
+resize and release the GPU pool per dataset. Use that option when sharing
+GPUs with other workloads between calls.
+
 ### Automatic Ray Pipeline Optimizations
 
 When `ExecutionSpec(backend="ray")` builds a folding workflow, BioIR activates

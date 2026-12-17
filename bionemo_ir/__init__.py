@@ -13,9 +13,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
 import logging
 import os
+import sys
 from pathlib import Path
+
+from ._torch.utils.kernel import require_kernel_backend
+from .runtime.threading import configure_default_thread_env, configure_torch_threads
+from .version import __version__
+
+# Clamp BLAS/OpenMP defaults only when a real cgroup CPU quota (< host CPUs) is
+# active, before torch/numpy/scipy initialize native thread pools (no-op on
+# uncapped bare-metal hosts; prevents 5-25s thread storms in containers).
+configure_default_thread_env()
+if "torch" in sys.modules:
+    configure_torch_threads()
 
 _log_level = os.environ.get("BIOIR_LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -26,25 +39,19 @@ CACHE_DIR = Path(os.getenv("BIOIR_CACHE", str(Path.home() / ".cache" / "bionemo_
 
 EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
-# Imports intentionally follow the logging/env setup above so submodule loggers inherit the config.
-from ._torch.utils import require_kernel_backend  # noqa: E402
-from .registry import register_all_factories  # noqa: E402
-from .version import __version__  # noqa: E402
-
-_inited = False
+# Validate the installation without importing PyTorch or loading a CUDA library.
+require_kernel_backend()
 
 
-def _init() -> None:
-    global _inited
-    if _inited:
-        return
-    _inited = True
-    # Before anything registers a backend: a build with no way to run a fused
-    # kernel should say so here, not on the first op.
-    require_kernel_backend()
-    register_all_factories()
+def __getattr__(name: str) -> object:
+    """Keep direct access to the modules formerly loaded at package import."""
+    if name in {"registry", "hubs", "models", "data", "experimental", "logger", "configs"}:
+        return importlib.import_module(f".{name}", __name__)
+    if name == "register_all_factories":
+        from .registry import register_all_factories
 
+        return register_all_factories
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-_init()
 
 __all__ = ["__version__", "CACHE_DIR", "EXAMPLES_DIR"]

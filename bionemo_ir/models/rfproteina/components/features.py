@@ -151,14 +151,11 @@ from typing import Final
 
 import numpy as np
 import torch
-from scipy.sparse.csgraph import csgraph_from_dense, shortest_path
 
 from bionemo_ir._extras import pipeline_extra
+from bionemo_ir.data.features.atom import ATOMIC_NUMBER
 from bionemo_ir.data.parsers.annotated_structure import MASKED
 from bionemo_ir.data.schemas.amino_acid_components import standard_component
-
-with pipeline_extra():
-    from biotite.structure import info as biotite_info
 from bionemo_ir.data.schemas.design import AnnotatedStructure
 from bionemo_ir.data.schemas.vocabularies import aa_rna_dna_glycan_ncaa
 from bionemo_ir.data.schemas.vocabulary import ATOM37_SIZE, residue_vocabulary
@@ -209,18 +206,6 @@ _BOND_ORDER: Final = np.array([1, 1, 2, 3, 1, 1, 2, 3, 4, 1], dtype=np.int16)
 #: Bond types a pair of tokens reports as aromatic: the three Kekulé forms and the unresolved one.
 _AROMATIC_BONDS: Final = (5, 6, 7, 9)
 
-#: Element symbols in order of atomic number, so that the place of a symbol is the atomic number of its atom. A
-#: standard residue holds only C, N, O and S; a ligand holds whatever the dictionary says, metals included.
-_ELEMENT_SYMBOLS: Final = (
-    "H, He, Li, Be, B, C, N, O, F, Ne, Na, Mg, Al, Si, P, S, Cl, Ar, K, Ca, Sc, Ti, V, Cr, Mn, Fe, Co, Ni, Cu, Zn, "
-    "Ga, Ge, As, Se, Br, Kr, Rb, Sr, Y, Zr, Nb, Mo, Tc, Ru, Rh, Pd, Ag, Cd, In, Sn, Sb, Te, I, Xe, Cs, Ba, La, Ce, "
-    "Pr, Nd, Pm, Sm, Eu, Gd, Tb, Dy, Ho, Er, Tm, Yb, Lu, Hf, Ta, W, Re, Os, Ir, Pt, Au, Hg, Tl, Pb, Bi, Po, At, Rn, "
-    "Fr, Ra, Ac, Th, Pa, U, Np, Pu, Am, Cm, Bk, Cf, Es, Fm, Md, No, Lr, Rf, Db, Sg, Bh, Hs, Mt, Ds, Rg, Cn, Nh, Fl, "
-    "Mc, Lv, Ts, Og"
-).split(", ")
-
-#: Atomic number of each element, by the symbol in upper case, as a file may state it either way.
-_ATOMIC_NUMBER: Final = {symbol.upper(): number for number, symbol in enumerate(_ELEMENT_SYMBOLS, start=1)}
 _HYDROGEN_LIKE: Final = ("H", "H2", "D", "T")
 
 #: Residue class and token type of an atomized token, one atom of a ligand, and the token type of a protein residue.
@@ -1029,7 +1014,7 @@ def _atomic_numbers(structure: AnnotatedStructure, chain: _Chain) -> np.ndarray:
     for position, symbol in enumerate(structure.element[chain.index].tolist()):
         if chain.is_stub[position]:
             continue
-        number = _ATOMIC_NUMBER.get(symbol.upper())
+        number = ATOMIC_NUMBER.get(symbol.upper())
         if number is None:
             raise ValueError(f"{structure.source}: element {symbol!r} names no element of the periodic table")
         out[position] = number
@@ -1192,7 +1177,7 @@ def _component(
     is what keeps the four nitrogens around a metal from reading as the vertices of a centre.
     """
     position = {atom: number for number, atom in enumerate(atoms)}
-    numbers = tuple(_ATOMIC_NUMBER[symbol.upper()] for symbol in elements)
+    numbers = tuple(ATOMIC_NUMBER[symbol.upper()] for symbol in elements)
     metal = {atom for atom, symbol in zip(atoms, elements, strict=True) if symbol.upper() in _METALS}
     bonds = tuple(
         (first, second, _COORDINATION if first in metal or second in metal else kind) for first, second, kind in bonds
@@ -1256,6 +1241,9 @@ def _components(structure: AnnotatedStructure, names: frozenset[str]) -> dict[st
 @cache
 def _dictionary_component(source: str, name: str) -> chirality.Component:
     """Return one component as the dictionary snapshot biotite bundles states it, ideal conformer and all."""
+    with pipeline_extra():
+        from biotite.structure import info as biotite_info
+
     try:
         component = biotite_info.residue(name)
     except KeyError:
@@ -1940,6 +1928,9 @@ def _path_lengths(edges: np.ndarray, weights: np.ndarray, n: int, cutoff: int | 
     # Two tokens several bonds apart are one hop apart, so the shortest edge is the one that counts.
     np.minimum.at(dense, (edges[:, 0], edges[:, 1]), weights.astype(float))
     np.minimum.at(dense, (edges[:, 1], edges[:, 0]), weights.astype(float))
+    with pipeline_extra():
+        from scipy.sparse.csgraph import csgraph_from_dense, shortest_path
+
     found = shortest_path(csgraph_from_dense(dense, null_value=np.inf), method="D", directed=False)
     connected = np.isfinite(found) & (found > 0)
     out = np.zeros((n, n), dtype=np.int16)

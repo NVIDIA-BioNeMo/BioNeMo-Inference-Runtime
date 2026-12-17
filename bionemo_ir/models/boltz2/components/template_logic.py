@@ -37,10 +37,6 @@ from bionemo_ir.models.boltz2.const import Atom, Chain, EnsembleDtype, Residue, 
 from .structure import _parse_modified_residue
 from .tokenizer_logic import _IDENTITY_ROT, _ZERO_T, compute_frame
 
-with pipeline_extra():
-    from Bio import Align
-    from scipy.optimize import linear_sum_assignment
-
 
 @dataclass(frozen=True)
 class Alignment:
@@ -85,6 +81,9 @@ def global_alignment_score(query: str, template: str) -> float:
     Biopython ``PairwiseAligner(scoring="blastp")`` in global mode, returning the
     top alignment's score. Used to build the chain-assignment cost matrix.
     """
+    with pipeline_extra():
+        from Bio import Align
+
     aligner = Align.PairwiseAligner(scoring="blastp")
     aligner.mode = "global"
     return float(aligner.align(query, template)[0].score)
@@ -100,6 +99,9 @@ def local_alignments(query: str, template: str) -> list[Alignment]:
     taken from the alignment coordinate matrix rows (row 0 = query, row 1 =
     template).
     """
+    with pipeline_extra():
+        from Bio import Align
+
     aligner = Align.PairwiseAligner(scoring="blastp")
     aligner.mode = "local"
     aligner.open_gap_score = -1000
@@ -140,6 +142,9 @@ def template_records_from_search(
         [global_alignment_score(sequences[cid], template_sequences[tcid]) for tcid in template_chain_ids]
         for cid in chain_ids
     ]
+
+    with pipeline_extra():
+        from scipy.optimize import linear_sum_assignment
 
     row_ind, col_ind = linear_sum_assignment(score_matrix, maximize=True)
 

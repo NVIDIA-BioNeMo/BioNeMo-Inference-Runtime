@@ -39,10 +39,6 @@ from bionemo_ir.experimental.workflows.contracts import Capabilities, Engine
 from bionemo_ir.experimental.workflows.processor import build_cpu_stage_map_kwargs
 from bionemo_ir.experimental.workflows.stage import EngineStageConfig, StatefulStage, resolve_stage_config
 from bionemo_ir.experimental.workflows.tasks.design.engine import DesignEngine
-from bionemo_ir.experimental.workflows.tasks.design.metrics import (
-    compute_ca_geometry_metrics,
-    compute_design_metrics,
-)
 from bionemo_ir.experimental.workflows.tasks.design.stages import (
     DesignReaderStage,
     DesignReaderStageConfig,
@@ -272,9 +268,13 @@ class DesignAdapter(ProcessorAdapter):
         merged: dict[str, float] = {}
         structure = row.get("structure")
         if is_annotated_or_atom_array(structure):
+            from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_design_metrics
+
             ref = row.get("input_structure")
             merged.update(compute_design_metrics(structure, ref if is_annotated_or_atom_array(ref) else None))
         elif row.get("coords_ca") is not None:
+            from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_ca_geometry_metrics
+
             merged.update(compute_ca_geometry_metrics(row["coords_ca"]))
         # The metrics a model measured on its decoded tensors come first, so a stated ``metrics`` entry wins.
         for source in (row.get("local_metrics"), row.get("metrics")):

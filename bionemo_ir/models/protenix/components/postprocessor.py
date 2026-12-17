@@ -33,22 +33,10 @@ from bionemo_ir.data.features.atom import (
 from bionemo_ir.data.schemas import FoldingOutput
 from bionemo_ir.data.schemas.basic import MOL_TYPE_DNA, MOL_TYPE_LIGAND, MOL_TYPE_PROTEIN, MOL_TYPE_RNA
 from bionemo_ir.experimental.workflows.components import PostProcessorBase
+from bionemo_ir.models.protenix.factory import INPUT_FEATURES as INPUT_FEATURES
 
 # Indexed by the model's mol-type ids (MOL_TYPES in const.py).
 _FOLDING_MOL_TYPES = np.array([MOL_TYPE_PROTEIN, MOL_TYPE_DNA, MOL_TYPE_RNA, MOL_TYPE_LIGAND])
-# Batch keys read below; a consuming forward must leave them in place.
-INPUT_FEATURES = (
-    "atom_mask",
-    "token_mask",
-    "atom_to_token_idx",
-    "ref_atom_name_chars",
-    "ref_element",
-    "restype",
-    "residue_index",
-    "asym_id",
-    "token_resnames",
-    "token_mol_types",
-)
 
 
 class PostProcessor(PostProcessorBase):

@@ -17,10 +17,11 @@
 ``bionemo_ir.registry`` registers it; the components and the network load only when asked for.
 """
 
+from __future__ import annotations
+
 from typing import Any
 
-import torch.nn as nn
-
+from bionemo_ir import _type_hints
 from bionemo_ir.experimental.workflows.components import (
     FeatureFactoryBase,
     ModelComponentsFactory,
@@ -29,14 +30,26 @@ from bionemo_ir.experimental.workflows.components import (
 )
 from bionemo_ir.hubs import FoldingSupportMatrix as SupMat
 
+# Batch keys the postprocessor needs after a consuming forward.
+INPUT_FEATURES = (
+    "atom_mask",
+    "token_mask",
+    "atom_to_token_idx",
+    "ref_atom_name_chars",
+    "ref_element",
+    "restype",
+    "residue_index",
+    "asym_id",
+    "token_resnames",
+    "token_mol_types",
+)
+
 
 class ProtenixFactory(ModelComponentsFactory):
     confidence_config_path = ()
 
     @classmethod
     def get_default_runtime_args(cls) -> dict[str, Any]:
-        from bionemo_ir.models.protenix.components.postprocessor import INPUT_FEATURES
-
         # Release defaults: model.N_cycle=10 (nine recycles), N_step=200, N_sample=5.
         return {
             "recycling_steps": 9,
@@ -48,8 +61,6 @@ class ProtenixFactory(ModelComponentsFactory):
 
     @classmethod
     def validate_runtime_args(cls, runtime_args: dict[str, Any]) -> None:
-        from bionemo_ir.models.protenix.components.postprocessor import INPUT_FEATURES
-
         # The writer requires per-atom confidence.
         if not runtime_args.get("return_full_data", True):
             raise ValueError("The Protenix pipeline requires return_full_data=True for structure confidence")
@@ -58,25 +69,25 @@ class ProtenixFactory(ModelComponentsFactory):
             raise ValueError("consume_input_features must keep the Protenix postprocessor inputs")
 
     @classmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         from bionemo_ir.models.protenix import Protenix
 
         return Protenix
 
     @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
+    def get_tokenizer(cls) -> TokenizerBase:
         from bionemo_ir.models.protenix.components.tokenizer import Tokenizer
 
         return Tokenizer()
 
     @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
+    def get_feature_factory(cls) -> FeatureFactoryBase:
         from bionemo_ir.models.protenix.components.feature_factory import FeatureFactory
 
         return FeatureFactory()
 
     @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
+    def get_postprocessor(cls) -> type[PostProcessorBase]:
         from bionemo_ir.models.protenix.components.postprocessor import PostProcessor
 
         return PostProcessor

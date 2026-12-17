@@ -13,27 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from functools import wraps
 
 import torch.nn as nn
 
+from bionemo_ir._torch.utils.common import model_construction_scope
 from bionemo_ir.configs import AcceleratedConfig, BackendType
-
-
-@contextmanager
-def model_construction_scope() -> Iterator[None]:
-    """Compile cold Triton kernels in parallel and fold TriMul and transition weights once.
-
-    The folds run as the scope exits, while the compiler workers
-    finish; the kernels load and the workers stop after them.
-    """
-    from bionemo_ir._torch.utils.common import defer_weight_folds
-    from bionemo_ir.dsl_kernels.triton_cache import triton_warmup_session
-
-    with triton_warmup_session(), defer_weight_folds():
-        yield
 
 
 class OptimizedModuleSetterMixin:
@@ -43,10 +28,9 @@ class OptimizedModuleSetterMixin:
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Run every model constructor, including a subclass's, in :func:`model_construction_scope`.
 
-        This is the only place construction is scoped: ``FoldingEngine`` builds
-        registered models, and every registered model class uses this mixin. A
-        class that inherits its constructor from a base outside the mixin gets
-        that constructor wrapped too.
+        Direct constructors own the scope. A folding engine can extend it
+        through device placement. Also wrap constructors inherited from a
+        base outside this mixin.
         """
         super().__init_subclass__(**kwargs)
         initialize = cls.__init__

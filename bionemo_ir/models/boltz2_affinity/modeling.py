@@ -35,6 +35,7 @@ from bionemo_ir.hubs.support_matrix import ScoringSupportMatrix as ScoreSupMat
 from bionemo_ir.logger import logger
 from bionemo_ir.models.boltz2.modeling import Boltz2
 from bionemo_ir.models.optimize_module_setter import OptimizedModuleSetterMixin
+from bionemo_ir.runtime.threading import clamped_torch_threads
 
 from .config import PRETRAINED_CONFIG_REGISTRY, Boltz2AffinityConfig
 from .convert import convert_hf_affinity_module_torch
@@ -101,6 +102,7 @@ class Boltz2Affinity(Boltz2, OptimizedModuleSetterMixin):
         super().load_weights(weights)
         self.load_affinity_weights(weights)
 
+    @clamped_torch_threads()
     def load_affinity_weights(self, weights: dict | None = None) -> None:
         if weights is None:
             logger.info("Input weights is None, try to load weights from hubs")

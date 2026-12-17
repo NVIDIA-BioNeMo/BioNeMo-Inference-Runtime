@@ -76,7 +76,7 @@ _PIPELINE_ALLOWED = {
     },
 }
 
-# ``import bionemo_ir`` registers every model, so it imports each model's package shell and its factory module. A
+# Importing the registry loads each model's package shell and its factory module. A
 # factory declares its components and loads no network or data-pipeline code. Allowing exactly these names, not
 # everything under ``bionemo_ir.models.<model>``, lets a heavy import added to a factory fail the test.
 _SHELLS = {
@@ -176,10 +176,165 @@ def test_probe_assigns_shared_boltz_modules_to_both_boltz_models(model: str) -> 
     assert _unexpected(model, _foreign_modules(model, code)) == expected
 
 
-@pytest.mark.parametrize("package", ["bionemo_ir.models", *(f"bionemo_ir.models.{model}" for model in MODELS)])
+@pytest.mark.parametrize(
+    "package",
+    [
+        "bionemo_ir._torch.utils",
+        "bionemo_ir._torch.utils.kernel",
+        "bionemo_ir.models",
+        *(f"bionemo_ir.models.{model}" for model in MODELS),
+    ],
+)
 def test_public_names_resolve(package: str) -> None:
-    """Every name in a model package's ``__all__`` still resolves after the lazy split."""
+    """Every name in a package's ``__all__`` still resolves after the lazy split."""
     module = importlib.import_module(package)
 
     for name in module.__all__:
         assert getattr(module, name) is not None, name
+
+
+def test_kernel_backend_check_is_lightweight() -> None:
+    """Both utility packages expose the same installation check before PyTorch loads."""
+    _foreign_modules(
+        "",
+        """\
+from bionemo_ir._torch import utils
+from bionemo_ir._torch.utils import kernel
+
+assert utils.require_kernel_backend is kernel.require_kernel_backend
+assert utils.CuTeDSLKernelLibraryUnavailable is kernel.CuTeDSLKernelLibraryUnavailable
+utils.require_kernel_backend()
+assert not {"torch", "triton", "bionemo_ir.libs._cutedsl_kernels"}.intersection(sys.modules)
+""",
+    )
+
+
+def test_metadata_and_request_schemas_do_not_load_torch() -> None:
+    """A request producer needs no tensor runtime, device context or Arrow library."""
+    _foreign_modules(
+        "",
+        "import bionemo_ir\n"
+        "from bionemo_ir.hubs import FoldingSupportMatrix\n"
+        "from bionemo_ir.data.schemas import InputRequest\n"
+        "assert bionemo_ir.__version__ and FoldingSupportMatrix.Boltz2 and InputRequest\n"
+        "assert not {'torch', 'triton', 'pyarrow', 'bionemo_ir.registry'}.intersection(sys.modules)",
+    )
+
+
+def test_registry_access_still_registers_builtins() -> None:
+    """Direct access on the package and explicit imports resolve to the same populated registry."""
+    _foreign_modules(
+        "",
+        "import bionemo_ir\n"
+        "names = bionemo_ir.registry.ModelRegistry.get_models()\n"
+        "from bionemo_ir.registry import ModelRegistry, register_all_factories\n"
+        "assert names and names == ModelRegistry.get_models()\n"
+        "assert bionemo_ir.register_all_factories is register_all_factories\n"
+        "for name in names: ModelRegistry.get_default_runtime_args(name)\n"
+        "assert 'torch' not in sys.modules",
+    )
+
+
+def test_inline_stage_defers_arrow_and_handles_empty_arrow_tables() -> None:
+    """An inline worker can start without Arrow and still accept Ray's empty table."""
+    _foreign_modules(
+        "",
+        "import asyncio\n"
+        "from bionemo_ir.experimental.workflows.stage import StatefulStageUDF\n"
+        "assert 'pyarrow' not in sys.modules\n"
+        "import pyarrow\n"
+        "async def check():\n"
+        "    batch = pyarrow.table({'id': []})\n"
+        "    assert [row async for row in StatefulStageUDF()(batch)] == [{}]\n"
+        "asyncio.run(check())",
+    )
+
+
+def test_cpu_workflow_stages_parse_a_request_without_torch() -> None:
+    """A fresh collector, parser or writer worker needs no GPU libraries."""
+    _foreign_modules(
+        "",
+        """\
+import asyncio
+from bionemo_ir.data.schemas import InputRequest, MSARecord, Polymer
+from bionemo_ir.experimental.workflows import CollectorStageConfig
+from bionemo_ir.experimental.workflows.tasks.folding.stages import ParserStage, WriterStage
+from bionemo_ir.experimental.workflows.tasks.folding.stages.parser_stage import ParserUDF
+
+request = InputRequest(
+    input_id="request",
+    polymers=[Polymer(chain_id=["A"], sequence="ACKI", msas=[MSARecord(content=">A\\nACKI\\n")])],
+)
+result = asyncio.run(ParserUDF().udf_for_item({"record": request}))
+assert result["parsed"]["polymers"][0]["sequence"] == "ACKI"
+assert not {"torch", "triton", "pyarrow", "ray"}.intersection(sys.modules)
+""",
+    )
+
+
+def test_quickstart_config_defers_optional_libraries() -> None:
+    """A standard folding configuration resolves before Ray, Arrow and the EDM kernels load."""
+    _foreign_modules(
+        "",
+        """\
+from bionemo_ir.experimental.workflows import ExecutionSpec, WorkflowConfig, build_workflow
+from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, FoldingStagesSpec
+from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import FeatureGeneratorStageConfig, WriterStageConfig
+
+config = WorkflowConfig(
+    engine=FoldingEngineSpec(model_source="boltz-2", runtime_args={"num_sampling_steps": 50}),
+    stages=FoldingStagesSpec(
+        feature_generator=FeatureGeneratorStageConfig(init_context={"random_seed": 42}),
+        writer=WriterStageConfig(format="cif"),
+    ),
+    execution=ExecutionSpec(backend="inline"),
+)
+assert callable(build_workflow) and config.primary_engine().model_source == "boltz-2"
+assert not {"ray", "pyarrow", "bionemo_ir._torch.sampling.edm"}.intersection(sys.modules)
+from bionemo_ir._torch import sampling
+assert all(getattr(sampling, name) is not None for name in sampling.__all__)
+""",
+    )
+
+
+def test_evaluating_tensor_annotations_resolves_the_original_types() -> None:
+    """Runtime inspection can resolve the annotations without a caller supplying globals."""
+    _foreign_modules(
+        "",
+        """\
+from typing import get_type_hints
+from bionemo_ir.data.features.msa import msa_profile
+from bionemo_ir.experimental.workflows import RngContext
+from bionemo_ir.experimental.workflows.components import ModelComponentsFactory
+from bionemo_ir.registry import GenerativeRegistry, ModelRegistry, ScoringRegistry
+
+assert "torch" not in sys.modules
+generator_type = get_type_hints(RngContext)["generator"]
+import torch
+from bionemo_ir.configs import BaseConfig
+
+assert generator_type is torch.Generator
+assert get_type_hints(msa_profile)["return"] is torch.Tensor
+assert get_type_hints(ModelComponentsFactory.featurization_config)["return"] is BaseConfig
+for registry in (ModelRegistry, GenerativeRegistry, ScoringRegistry):
+    assert get_type_hints(registry.get_model_class)["return"] == type[torch.nn.Module]
+    for name in registry.get_models():
+        factory = registry.get_factory(name)
+        assert get_type_hints(factory.get_model_class)["return"] == type[torch.nn.Module]
+""",
+    )
+
+
+def test_ray_dispatcher_import_needs_no_tensor_runtime() -> None:
+    """The actor that relays Ray Data batches does not load the model runtime."""
+    _foreign_modules(
+        "",
+        """\
+from bionemo_ir.experimental.workflows.processor._ray_pool import _Dispatch
+from bionemo_ir.experimental.workflows.processor import Processor, SerialProcessor
+assert not {"torch", "triton", "ray", "pyarrow"}.intersection(sys.modules)
+from bionemo_ir.experimental.workflows.processor import PipelinedSerialProcessor
+from bionemo_ir.experimental.workflows.processor.pipelined import PipelinedSerialProcessor as implementation
+assert PipelinedSerialProcessor is implementation
+""",
+    )

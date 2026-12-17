@@ -41,7 +41,6 @@ from itertools import permutations
 from typing import Final
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
 from bionemo_ir._extras import pipeline_extra
 
@@ -240,6 +239,8 @@ def _templates(geometry: str, count: int) -> tuple[np.ndarray, ...] | None:
     if polyhedron is None or not 3 <= count <= len(polyhedron):
         return None
     chosen: list[np.ndarray] = []
+    from scipy.spatial.transform import Rotation
+
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Optimal rotation is not uniquely or poorly defined")
         for order in permutations(range(count)):
@@ -254,6 +255,8 @@ def _idealized(neighbours: np.ndarray, geometry: str) -> np.ndarray:
     templates = _templates(geometry, len(neighbours))
     if templates is None or not np.isfinite(neighbours).all():
         return neighbours.astype(np.float32)
+    from scipy.spatial.transform import Rotation
+
     unit = neighbours / np.maximum(np.linalg.norm(neighbours, axis=1, keepdims=True), 1e-8)
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="Optimal rotation is not uniquely or poorly defined")
@@ -389,6 +392,8 @@ def _double_bond_frames(coord: np.ndarray, neighbours: dict[int, list[int]], dou
             continue
         template = _double_bond_template(side, len(left_neighbours), len(right_neighbours))
         centered = coord[indices] - (coord[left] + coord[right]) / 2
+        from scipy.spatial.transform import Rotation
+
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Optimal rotation is not uniquely or poorly defined")
             rotation, _ = Rotation.align_vectors(centered, template)

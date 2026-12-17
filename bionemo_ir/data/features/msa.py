@@ -19,8 +19,8 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+from bionemo_ir import _type_hints
 
 _LOWER_A = ord("a")
 _LOWER_Z = ord("z")
@@ -109,13 +109,16 @@ def truncate_rows(values: np.ndarray, counts: np.ndarray, limits: np.ndarray) ->
     return values[column < np.repeat(limits, counts)]
 
 
-def msa_profile(msa: torch.Tensor, num_classes: int) -> torch.Tensor:
+def msa_profile(msa: _type_hints.Tensor, num_classes: int) -> _type_hints.Tensor:
     """Compute column frequencies without expanding an MSA into one-hot rows.
 
     Args:
         msa: Integer residue IDs, shaped ``[rows, columns]``.
         num_classes: Number of residue classes, including gaps.
     """
+    import torch
+    import torch.nn.functional as F
+
     if msa.shape[0] > 2**24:
         return F.one_hot(msa.long(), num_classes=num_classes).float().mean(dim=0)
     counts = torch.zeros((num_classes, msa.shape[1]), dtype=torch.int32, device=msa.device)

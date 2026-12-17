@@ -108,7 +108,10 @@ class ProtenixConfidenceHead(nn.Module):
             distance_weight=self.linear_no_bias_d_wo_onehot.weight,
             euclidean=True,
         )
-        return z_pair + embedding.to(z_pair.dtype)
+        # Freshly owned embedding: accumulate z_pair in place to avoid holding a 3rd [B, N, N, c_z] fp32 tensor.
+        out = embedding.to(z_pair.dtype)
+        out.add_(z_pair)
+        return out
 
     def _pair_logits(
         self, z_pair: torch.Tensor, compact_output: bool = False
@@ -209,7 +212,8 @@ class ProtenixConfidenceHead(nn.Module):
         s_trunk = self.input_strunk_ln(torch.clamp(s_trunk.to(self.dtype), min=-512, max=512))
 
         z = self.linear_no_bias_s1(s_inputs).unsqueeze(-3) + self.linear_no_bias_s2(s_inputs).unsqueeze(-2)
-        z = z + z_trunk.to(self.dtype)
+        # Freshly owned z: add z_trunk in place to avoid holding three [B, N, N, c_z] fp32 tensors simultaneously.
+        z.add_(z_trunk.to(self.dtype))
 
         if pair_mask is None:
             pair_mask = z.new_ones(z.shape[:-1])

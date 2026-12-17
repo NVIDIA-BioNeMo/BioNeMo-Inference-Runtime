@@ -23,6 +23,8 @@ call these base classes only, so every model plugs in the same way, whatever its
 This module imports no model code. The model packages in :mod:`bionemo_ir.models` implement it.
 """
 
+from __future__ import annotations
+
 import math
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -30,11 +32,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar
 
 import numpy as np
-import torch
-import torch.nn as nn
 from pydantic import BaseModel, Field
 
-from bionemo_ir.configs.base import BaseConfig
+from bionemo_ir import _type_hints
 
 # Feature preprocessing pipeline stages:
 # 1. Tokenizer:
@@ -54,7 +54,9 @@ from bionemo_ir.configs.base import BaseConfig
 class FeatureGeneratorBase(ABC):
     """Turns the context of one input record into feature tensors."""
 
-    def __init__(self, config: BaseConfig | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any):
+    def __init__(
+        self, config: _type_hints.BaseConfig | None = None, metadata: dict[str, Any] | None = None, **kwargs: Any
+    ):
         self.config = config
         self._name = kwargs.get("name", self.__class__.__name__)
         self.metadata = metadata
@@ -68,7 +70,7 @@ class FeatureGeneratorBase(ABC):
         self._name = name
 
     @abstractmethod
-    def __call__(self, batch: dict[str, torch.Tensor], context: dict[str, Any]) -> dict[str, torch.Tensor]:
+    def __call__(self, batch: dict[str, _type_hints.Tensor], context: dict[str, Any]) -> dict[str, _type_hints.Tensor]:
         """
         Apply the transform to the batch.
         """
@@ -118,13 +120,13 @@ class FeatureFactoryBase(BaseModel):
 class ContextGeneratorBase(ABC):
     """Builds part of the context of one input record: the tensors the feature generators read."""
 
-    def __init__(self, config: BaseConfig | None = None, metadata: dict[str, Any] | None = None):
+    def __init__(self, config: _type_hints.BaseConfig | None = None, metadata: dict[str, Any] | None = None):
         self.config = config
         self.metadata = metadata
         self._required_kwargs = []
 
     @abstractmethod
-    def __call__(self) -> dict[str, torch.Tensor]:
+    def __call__(self) -> dict[str, _type_hints.Tensor]:
         """Return this generator's context for the input record, passed as keyword arguments."""
         return {}
 
@@ -154,8 +156,8 @@ class ContextGeneratorSpec(BaseModel):
 
 
 def dict_context_merger(
-    contexts: list[dict[str, torch.Tensor]] | dict[str, dict[str, torch.Tensor]],
-) -> dict[str, torch.Tensor]:
+    contexts: list[dict[str, _type_hints.Tensor]] | dict[str, dict[str, _type_hints.Tensor]],
+) -> dict[str, _type_hints.Tensor]:
     """
     Merge a dictionary of context tensors into a single dictionary of context tensors.
     WARNING: This function is not key-conflict safe.
@@ -174,8 +176,8 @@ def dict_context_merger(
 
 
 def default_context_and_feature_merger(
-    contexts: dict[str, torch.Tensor], features: dict[str, dict[str, torch.Tensor]]
-) -> dict[str, torch.Tensor]:
+    contexts: dict[str, _type_hints.Tensor], features: dict[str, dict[str, _type_hints.Tensor]]
+) -> dict[str, _type_hints.Tensor]:
     """
     Merge the context tensors and generated feature tensors from multiple generators.
     """
@@ -189,11 +191,11 @@ class TransformBase(ABC):
     Abstract base class for transform functions.
     """
 
-    def __init__(self, config: BaseConfig | None = None, **kwargs: Any):
+    def __init__(self, config: _type_hints.BaseConfig | None = None, **kwargs: Any):
         self.config = config
 
     @abstractmethod
-    def __call__(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def __call__(self, batch: dict[str, _type_hints.Tensor]) -> dict[str, _type_hints.Tensor]:
         """
         Apply the transform to the batch.
         """
@@ -231,11 +233,13 @@ class PostProcessorBase:
         self.config = config
 
     @abstractmethod
-    def __call__(self, batch: dict[str, torch.Tensor], output: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    def __call__(
+        self, batch: dict[str, _type_hints.Tensor], output: dict[str, _type_hints.Tensor]
+    ) -> dict[str, _type_hints.Tensor]:
         """Return the task output for ``output``, the network's output on ``batch``."""
         return output
 
-    def samples(self, batch: dict[str, torch.Tensor], output: dict[str, torch.Tensor]) -> list[Any]:
+    def samples(self, batch: dict[str, _type_hints.Tensor], output: dict[str, _type_hints.Tensor]) -> list[Any]:
         """Return the task output of every sample the network computed, best first.
 
         ``samples(batch, output)[0]`` equals ``self(batch, output)``, and each later entry is the task output of
@@ -312,7 +316,7 @@ class ModelComponentsFactory(ABC):
     vocabulary_family: ClassVar[str | None] = None
 
     @classmethod
-    def compact_confidence_config(cls, config: BaseConfig) -> BaseConfig:
+    def compact_confidence_config(cls, config: _type_hints.BaseConfig) -> _type_hints.BaseConfig:
         """Copy a model config and enable its reduced confidence contract."""
         if cls.confidence_config_path is None:
             return config
@@ -324,7 +328,9 @@ class ModelComponentsFactory(ABC):
         return result
 
     @classmethod
-    def featurization_config(cls, config: BaseConfig, runtime_args: Mapping[str, Any]) -> BaseConfig:
+    def featurization_config(
+        cls, config: _type_hints.BaseConfig, runtime_args: Mapping[str, Any]
+    ) -> _type_hints.BaseConfig:
         """Return the model config the data pipeline featurizes for, given the model's runtime arguments.
 
         Most models featurize the same way whatever they run with, so the default returns ``config``.
@@ -339,19 +345,19 @@ class ModelComponentsFactory(ABC):
 
     @classmethod
     @abstractmethod
-    def get_model_class(cls) -> type[nn.Module]:
+    def get_model_class(cls) -> type[_type_hints.Module]:
         raise NotImplementedError(f"{cls.__name__} must implement get_model_class")
 
     @classmethod
-    def get_tokenizer(cls) -> "TokenizerBase":
+    def get_tokenizer(cls) -> TokenizerBase:
         raise NotImplementedError(f"{cls.__name__} does not provide a tokenizer")
 
     @classmethod
-    def get_feature_factory(cls) -> "FeatureFactoryBase":
+    def get_feature_factory(cls) -> FeatureFactoryBase:
         raise NotImplementedError(f"{cls.__name__} does not provide a feature factory")
 
     @classmethod
-    def get_postprocessor(cls) -> type["PostProcessorBase"]:
+    def get_postprocessor(cls) -> type[PostProcessorBase]:
         raise NotImplementedError(f"{cls.__name__} does not provide a postprocessor class")
 
     @classmethod

@@ -24,9 +24,7 @@ The kernel performs one pair-tensor pass and is bit-identical to the eager
 operations at valid positions. Invalid positions are exact zero.
 """
 
-from collections.abc import Mapping
 from contextlib import nullcontext
-from types import MappingProxyType
 from typing import NamedTuple
 
 import torch
@@ -146,7 +144,7 @@ class _CompiledLaunch(NamedTuple):
 
     config: _LaunchConfig
     d_tiles: int
-    kernels: Mapping[torch.dtype, CachedKernel]
+    kernel: CachedKernel
     cache_key: tuple
 
 
@@ -271,8 +269,8 @@ def _check_operands(
 class FusedPairInjection(TritonKernelCache):
     """Fused pair injection with a pre-compiled kernel and driver launch.
 
-    Compiles once per ``(device, SM, pair_dim, hadamard, dtype, block shape)`` across
-    the common dtypes so each call is a bare launch, sharing compilations
+    Compiles once per ``(device, SM, pair_dim, hadamard, dtype, block shape)`` on
+    demand, sharing compilations
     between instances through a class-level cache. ``num_tokens`` and the batch
     size stay runtime values, so one instance serves every shape a rollout
     visits.
@@ -295,7 +293,7 @@ class FusedPairInjection(TritonKernelCache):
             hadamard: Multiply row and column representations instead of adding them.
             block_j: Optional token-axis tile override.
             block_d: Optional feature-axis tile override.
-            dtype: Initial compilation dtype, alongside FP32, BF16 and FP16.
+            dtype: Initial compilation dtype. Other dtypes compile on first use.
 
         Setting either tile override bypasses exact-SM tuning. An unspecified
         tile then uses its H100-compatible default.
@@ -306,25 +304,22 @@ class FusedPairInjection(TritonKernelCache):
         self._block_d_override = block_d
         # Each launch is immutable and read once per call, so concurrent calls on
         # different devices never mix one device's constants with another's kernels.
-        self._launches: dict[int, _CompiledLaunch] = {}
+        self._launches: dict[tuple[int, torch.dtype], _CompiledLaunch] = {}
         self._last_launch: _CompiledLaunch | None = None
-        self._dtype = dtype
 
         if torch.cuda.is_available():
-            self._ensure_compiled(torch.cuda.current_device())
+            self._ensure_compiled(torch.cuda.current_device(), dtype)
 
-    def _ensure_compiled(self, device: torch.device | int) -> _CompiledLaunch:
-        device_index = device if isinstance(device, int) else device.index
-        if device_index is None:
-            device_index = torch.cuda.current_device()
-        launch = self._launches.get(device_index)
+    def _ensure_compiled(self, device_index: int, dtype: torch.dtype) -> _CompiledLaunch:
+        key = (device_index, dtype)
+        launch = self._launches.get(key)
         if launch is None:
-            launch = self._compile_launch(device_index)
-            self._launches[device_index] = launch
+            launch = self._compile_launch(device_index, dtype)
+            self._launches[key] = launch
         self._last_launch = launch
         return launch
 
-    def _compile_launch(self, device_index: int) -> _CompiledLaunch:
+    def _compile_launch(self, device_index: int, dtype: torch.dtype) -> _CompiledLaunch:
         sm_version = get_sm_version(device_index)
         config = _resolve_launch_config(
             self.pair_dim,
@@ -337,7 +332,7 @@ class FusedPairInjection(TritonKernelCache):
             sm_version,
             self.pair_dim,
             self.hadamard,
-            self._dtype,
+            dtype,
             config.block_j,
             config.block_d,
             config.num_warps,
@@ -346,13 +341,13 @@ class FusedPairInjection(TritonKernelCache):
         d_tiles = triton.cdiv(self.pair_dim, config.block_d)
         cached = FusedPairInjection._global_cache.get(cache_key)
         if cached is not None:
-            return _CompiledLaunch(config, d_tiles, MappingProxyType(dict(cached)), cache_key)
+            return _CompiledLaunch(config, d_tiles, cached[dtype], cache_key)
 
         pair_dim = self.pair_dim
         with torch.cuda.device(device_index):
             result = self.compile_for_dtypes(
                 _fused_pair_injection_kernel,
-                dtypes=[self._dtype, torch.float32, torch.bfloat16, torch.float16],
+                dtypes=[dtype],
                 make_dummy_args=lambda dt: (
                     torch.empty(1, 1, 1, pair_dim, dtype=dt, device="cuda"),
                     torch.empty(1, 1, 1, pair_dim, dtype=dt, device="cuda"),
@@ -363,7 +358,7 @@ class FusedPairInjection(TritonKernelCache):
                     pair_dim,
                     pair_dim,
                 ),
-                grid=(1, 1, 1),
+                grid=(0, 1, 1),
                 HADAMARD=self.hadamard,
                 PAIR_DIM=pair_dim,
                 BLOCK_J=config.block_j,
@@ -373,7 +368,7 @@ class FusedPairInjection(TritonKernelCache):
             )
 
         kernels = FusedPairInjection._global_cache.setdefault(cache_key, result)
-        return _CompiledLaunch(config, d_tiles, MappingProxyType(dict(kernels)), cache_key)
+        return _CompiledLaunch(config, d_tiles, kernels[dtype], cache_key)
 
     def __call__(
         self,
@@ -403,7 +398,7 @@ class FusedPairInjection(TritonKernelCache):
         device_index = pair.get_device()
         switch = device_index != torch.cuda.current_device()
         with torch.cuda.device(device_index) if switch else nullcontext():
-            launch = self._ensure_compiled(device_index)
+            launch = self._ensure_compiled(device_index, pair.dtype)
 
             out = output if output is not None else torch.empty_like(pair)
             if out.shape != pair.shape or out.get_device() != device_index or not out.is_contiguous():
@@ -411,7 +406,7 @@ class FusedPairInjection(TritonKernelCache):
 
             config = launch.config
             grid = _grid(tokens, pair_dim, batch, config.block_j, config.block_d)
-            kernel = launch.kernels[pair.dtype]
+            kernel = launch.kernel
             drv = kernel.driver
             if drv is not None:
                 values = (

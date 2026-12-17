@@ -19,9 +19,9 @@ A runnable wrapper around (1) lives at
 Supported models, GPUs, and fused kernels:
 [Support Matrix](support-matrix.md).
 
-`import bionemo_ir` registers every model factory. Model packages resolve their
-exports lazily, so importing one model class or building a pipeline loads only
-that model's code rather than every model family.
+`import bionemo_ir` checks that a kernel backend is installed without loading
+PyTorch. The first import of `bionemo_ir.registry` registers the built-in
+factories. Each factory loads its model code when you request it.
 
 ## When to Use Which API
 
@@ -825,7 +825,6 @@ training API.
 ### Registry
 
 ```python
-import bionemo_ir  # registers factories
 from bionemo_ir.registry import (
     get_model_class,
     get_tokenizer,

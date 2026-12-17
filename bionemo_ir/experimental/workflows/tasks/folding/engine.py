@@ -200,9 +200,12 @@ class FoldingEngine(Engine):
 
     def create_model(self) -> nn.Module:
         """Create the model from the model config."""
-        # Need the model name to load the weights
-        self.model = self.model_cls(config=self.model_config, model_name=self.model_name)
-        self.model.to(self.device_config.device)
+        from bionemo_ir._torch.utils.common import model_construction_scope
+
+        # Defer folds until the weights reach the target device.
+        with model_construction_scope():
+            self.model = self.model_cls(config=self.model_config, model_name=self.model_name)
+            self.model.to(self.device_config.device)
         self.model.eval()
 
         if self.accelerated_configs is not None:

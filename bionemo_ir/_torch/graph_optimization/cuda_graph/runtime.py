@@ -871,9 +871,14 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         if not multi_stream:
             device = container_device(static_inputs)
             if device is not None and device.type == "cuda":
+                if self._shared_graph_pool._handle is not None and not self._shared_graph_pool.has_live_graphs():
+                    # Every prior graph in the old pool has been evicted; drop the dead handle
+                    # so CUDA releases its segments on empty_cache() without paying a full GC scan.
+                    self._shared_graph_pool.invalidate()
                 unused_cache = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
-                free_bytes, _ = torch.cuda.mem_get_info(device)
-                if unused_cache > (2 << 30) and free_bytes < capture_bytes + (4 << 30):
+                # Capture's private pool cannot reuse unused main-allocator segments; flush them
+                # once they exceed 1 GiB so multi-shape or post-trunk captures do not stack VRAM.
+                if unused_cache > (1 << 30):
                     torch.cuda.empty_cache()
                     self.execution_counts["cache_release"] += 1
 

@@ -45,7 +45,7 @@ def _diffusion_graph_config() -> CUDAGraphOptimizationConfig:
         named_dims=(
             NamedDimTies(
                 name="num_tokens",
-                input_dims=(("s_inputs", (-2,)), ("s_trunk", (-2,)), ("z_trunk", (-2, -3))),
+                input_dims=(("s_inputs", (-2,)), ("s_trunk", (-2,))),
             ),
         ),
         max_tokens=diffusion_graph_max_tokens(),

@@ -62,12 +62,12 @@ def centre_rows_bf16(w: torch.Tensor, passes: int = _CENTRE_PASSES) -> torch.Ten
     the exact value. The pass count is fixed: no data-dependent control flow, so a fold under graph
     capture records no host synchronization.
 
-    A contiguous CUDA ``w`` outside a capture replays the passes as one CUDA graph per shape: they are
-    about two hundred tiny launches, which a model folding a hundred TriMul nodes would otherwise issue one
-    by one. The graph runs the same kernels on the same values, so the result is bit-identical. Calls from
-    several threads or streams take turns with the graph's buffers.
+    For contiguous CUDA weights outside a capture, run the first call eagerly. When the shape recurs,
+    replay the passes as one CUDA graph to avoid hundreds of small launches per layer. The graph runs
+    the same kernels on the same values, so the result is bit-identical. Calls from several threads or
+    streams take turns with the graph's buffers.
     """
-    return centre_rows(w, passes, _centre_rows)
+    return centre_rows(w, passes, _centre_rows, capture_threshold=2)
 
 
 def _centre_rows(w: torch.Tensor, passes: int) -> torch.Tensor:

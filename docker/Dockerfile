@@ -33,6 +33,7 @@ FROM ${BASE_IMAGE}:${BASE_TAG} AS base
 ARG UV_VERSION=0.13.0
 
 ENV CUDA_HOME=/usr/local/cuda \
+    CUDA_MODULE_LOADING=LAZY \
     PATH=/usr/local/cuda/bin:${PATH} \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -106,7 +107,7 @@ RUN --mount=type=cache,target=/cache/uv \
         --output-file /tmp/bioir-runtime.txt \
     && uv export --quiet --locked --only-group build --no-emit-project \
         --output-file /tmp/bioir-build.txt \
-    && uv pip install --system --no-deps --require-hashes \
+    && uv pip install --system --no-deps --require-hashes --compile-bytecode \
         --reinstall-package pyyaml \
         --requirements /tmp/bioir-runtime.txt \
     && uv pip install --system --no-deps --require-hashes \
@@ -254,6 +255,7 @@ FROM ${RUNTIME_IMAGE}:${RUNTIME_TAG} AS runtime
 # 4 GiB is the driver maximum. Process-wide and read at CUDA initialization,
 # so it is set here rather than by the library; `docker run --env` overrides it.
 ENV NVIDIA_VISIBLE_DEVICES=all \
+    CUDA_MODULE_LOADING=LAZY \
     CUDA_CACHE_MAXSIZE=4294967296 \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
     DEBIAN_FRONTEND=noninteractive \
@@ -274,7 +276,7 @@ RUN apt-get update \
 # hash-locked PyPI closure itself.
 COPY --from=runtime-dependencies /tmp/bioir-runtime.txt /tmp/bioir-runtime.txt
 RUN --mount=type=cache,target=/cache/pip \
-    pip install --require-hashes -r /tmp/bioir-runtime.txt \
+    pip install --compile --require-hashes -r /tmp/bioir-runtime.txt \
     && rm -f /tmp/bioir-runtime.txt
 
 # Bind-mounted rather than COPYed: a COPY keeps the wheel in a layer for the life
@@ -284,7 +286,8 @@ RUN --mount=type=cache,target=/cache/pip \
 # --no-deps because the locked dependencies are installed above; --no-cache-dir rather
 # than a cache mount because there is nothing to cache for a local file.
 RUN --mount=type=bind,from=wheel-export,target=/wheel \
-    pip install --no-deps --no-cache-dir /wheel/*.whl
+    pip install --compile --no-deps --no-cache-dir /wheel/*.whl \
+    && python -c 'from importlib.util import find_spec; from pathlib import Path; assert Path(find_spec("bionemo_ir").cached).is_file()'
 
 # PEP 639 installs the wheel's legal material under its dist-info/licenses
 # directory. Copy that exact payload to the conventional system location so a

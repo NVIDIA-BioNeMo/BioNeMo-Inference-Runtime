@@ -23,10 +23,6 @@ from collections.abc import Iterable, Mapping, Sequence
 import numpy as np
 
 import bionemo_ir.models.openfold2.const as rc
-from bionemo_ir._extras import pipeline_extra
-
-with pipeline_extra():
-    import scipy.linalg
 
 # Note: these pairing thresholds and pad values are module-level constants
 # rather than config fields — they match the OpenFold-2 multimer pairing
@@ -98,12 +94,21 @@ def pad_features(feature: np.ndarray, feature_name: str) -> np.ndarray:
 
 
 def block_diag(*arrs: np.ndarray, pad_value: float = 0.0) -> np.ndarray:
-    """Like scipy.linalg.block_diag but with an optional padding value."""
-    ones_arrs = [np.ones_like(x) for x in arrs]
-    off_diag_mask = 1.0 - scipy.linalg.block_diag(*ones_arrs)
-    diag = scipy.linalg.block_diag(*arrs)
-    diag += (off_diag_mask * pad_value).astype(diag.dtype)
-    return diag
+    """Like scipy.linalg.block_diag but with an optional padding value (pure NumPy)."""
+    if not arrs:
+        return np.empty((1, 0), dtype=float)
+    mats = [np.atleast_2d(np.asarray(a)) for a in arrs]
+    dtype = np.result_type(*mats)
+    rows = sum(m.shape[0] for m in mats)
+    cols = sum(m.shape[1] for m in mats)
+    out = np.full((rows, cols), pad_value, dtype=dtype)
+    r = c = 0
+    for m in mats:
+        dr, dc = m.shape
+        out[r : r + dr, c : c + dc] = m
+        r += dr
+        c += dc
+    return out
 
 
 def _correct_post_merged_feats(

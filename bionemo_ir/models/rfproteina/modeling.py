@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 import torch
 import torch.nn as nn
+from safetensors.torch import load as load_safetensors_bytes
 from safetensors.torch import load_file
 
 from bionemo_ir._torch.attention_backend import auto_select_pairwise_attention_backend
@@ -105,6 +106,7 @@ from bionemo_ir.models.rfproteina.convert import (
     validate_reference_config,
 )
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
+from bionemo_ir.runtime.threading import clamped_torch_threads
 from bionemo_ir.utils import str_dtype_to_torch
 
 from ..optimize_module_setter import OptimizedModuleSetterMixin
@@ -367,6 +369,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
 
     @classmethod
     @defer_kf_folds()
+    @clamped_torch_threads()
     def from_reference_state_dicts(
         cls,
         flow_state: Mapping[str, torch.Tensor],
@@ -725,6 +728,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 replace_with_fused_layernorm(module)
                 replace_with_fused_rmsnorm(module)
 
+    @clamped_torch_threads()
     def load_weights(
         self,
         checkpoint_path: str | Path | Mapping[str, torch.Tensor],
@@ -1316,6 +1320,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         return next(self.parameters()).device
 
     @classmethod
+    @clamped_torch_threads()
     def from_bundle(
         cls,
         bundle_path: str | Path | None = None,
@@ -1352,13 +1357,18 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         bundle_cfg = payload["config"]
         spec = sampler or SamplerSpec()
         sim_cfg = simulation_config_from_sampler(spec, bundle_cfg.get("product_flowmatcher"))
-        raw = load_file(weights_file)
+        target_device = _resolve_target_device(device)
+        from bionemo_ir.hubs.local import host_allows_checkpoint_mmap
+
+        if host_allows_checkpoint_mmap():
+            raw = load_file(weights_file)
+        else:
+            raw = load_safetensors_bytes(weights_file.read_bytes())
         flow_state = {k: v for k, v in raw.items() if k.startswith("nn.")}
         ae_state = {k.removeprefix("autoencoder."): v for k, v in raw.items() if k.startswith("autoencoder.")}
         if not flow_state or not ae_state:
             raise ValueError(f"{weights_file} must hold both 'nn.*' and 'autoencoder.*' tensors")
 
-        target_device = _resolve_target_device(device)
         model = cls.from_reference_state_dicts(
             flow_state,
             ae_state,
@@ -1391,6 +1401,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         return model
 
     @classmethod
+    @clamped_torch_threads()
     def from_checkpoints(
         cls,
         checkpoint_path: str | Path | None = None,

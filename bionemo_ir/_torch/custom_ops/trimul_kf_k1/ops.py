@@ -37,6 +37,8 @@ TOKEN_ALIGN = 8
 _trimul_kf_k1_instances: dict[int, TrimulKFK1CuTe] = {}
 #: Passes of :func:`_centred_rows_bf16`; one bf16 step of one entry per row each.
 _CENTRE_PASSES = 128
+# A 128-pass graph costs more than eager centring for shallow trunks such as RFProteina's 14 layers.
+_CENTRE_CAPTURE_THRESHOLD = 16
 
 
 def valid_row_lengths(lengths: torch.Tensor, device: torch.device, rows: int, *, check_storage: bool = True) -> bool:
@@ -226,7 +228,12 @@ def fold_input_weights(
         p_in_bias = None if p_in_bias is None else p_in_bias.float() / ab_scale
     # one pass over the projection and gate rows together: centring costs the same for twice the rows
     scaled = torch.cat((p_in_weight.float(), g_in_weight.float())) * gamma
-    folded = centre_rows(scaled, _CENTRE_PASSES, _centred_rows_bf16) if centred else scaled.to(torch.bfloat16)
+    if centred:
+        # An E4M3 fold follows its BF16 fold on every layer, so start sharing the graph on the first pair.
+        threshold = 2 if ab_scale is not None else _CENTRE_CAPTURE_THRESHOLD
+        folded = centre_rows(scaled, _CENTRE_PASSES, _centred_rows_bf16, capture_threshold=threshold)
+    else:
+        folded = scaled.to(torch.bfloat16)
 
     def fold(
         folded: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None

@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import gc
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -31,6 +30,7 @@ from .config import (
     InputRoutingConfig,
     NamedDimTies,
 )
+from .cuda_graph.runtime import CUDAGraphState, current_graph_stream_slot
 
 if TYPE_CHECKING:
     from .region import GraphRegion
@@ -40,30 +40,74 @@ if TYPE_CHECKING:
 _VERIFY_REPEATED_CAPTURES = False
 
 
-def _release_unused_graphs(regions: Sequence[GraphRegion], *, num_tokens: int) -> None:
-    """Release ineligible region caches before allocating an eager request.
+_STALE_POOL_RELEASE_THRESHOLD_BYTES = 2 << 30
 
-    Args:
-        regions: Persistent regions owned by the model serving the request.
-        num_tokens: Token count before construction of large model activations.
 
-    Cached graphs cannot serve inputs above their configured token limit.
-    Drop their live storage first, then return wholly unused allocator segments
-    to CUDA. In-range caches and permanent per-key fallback decisions survive.
-    """
-    released = 0
+def _state_num_tokens(state: CUDAGraphState, routing: InputRoutingConfig) -> int | None:
+    """Extract the cached ``num_tokens`` dimension from a graph state's recorded host shapes."""
+    host_shapes = state.cached_input_tensor_shapes_host
+    if not host_shapes:
+        return None
+    for tie in routing.named_dim_ties:
+        if tie.name != "num_tokens":
+            continue
+        for tensor_name, axes in tie.input_dims:
+            shape = host_shapes.get(f"{tensor_name}_shape")
+            if shape is not None and axes:
+                dim_idx = axes[0]
+                if -len(shape) <= dim_idx < len(shape):
+                    return int(shape[dim_idx])
+    return None
+
+
+def _stale_pool_under_pressure(regions: Sequence[GraphRegion], num_tokens: int) -> bool:
+    """Reclaim a large graph pool only when the request misses every live shape."""
+    accepted = {num_tokens, -(-num_tokens // 8) * 8}
+    working_set = warmup_peak = capacity = budget = 0
     for region in regions:
         policy = region.policy
-        routing = policy.input_routing_config if policy is not None else None
-        if routing is None or region.tracker is None:
+        capacity = max(capacity, policy.num_graphs_max_for_this_module)
+        budget = max(budget, policy.graph_cache_budget_bytes or 0)
+        for state in region.tracker.graph_state_by_key.values():
+            if _state_num_tokens(state, policy.input_routing_config) in accepted:
+                return False
+            working_set += state.working_set_bytes
+            warmup_peak = max(warmup_peak, state.warmup_peak_activation_bytes)
+
+    threshold = _STALE_POOL_RELEASE_THRESHOLD_BYTES
+    if capacity > 2:
+        threshold = max(threshold, budget // 2)
+    unused_reserved = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    return max(unused_reserved, working_set + warmup_peak) >= threshold
+
+
+def _release_unused_graphs(regions: Sequence[GraphRegion], *, num_tokens: int) -> None:
+    """Drop out-of-range graphs and reclaim stale, memory-heavy pools before allocating activations."""
+    if current_graph_stream_slot() != 0:
+        return
+
+    live = [region for region in regions if region.tracker is not None and region.tracker.graph_state_by_key]
+    if not live or torch.cuda.is_current_stream_capturing():
+        return
+
+    released = 0
+    in_range = []
+    for region in live:
+        routing = region.policy.input_routing_config if region.policy is not None else None
+        if routing is None:
             continue
         maximum = next((spec.dim_len_max for spec in routing.input_acceptance_dims if spec.name == "num_tokens"), None)
-        if maximum is not None and num_tokens > maximum and region.tracker.graph_state_by_key:
-            if torch.cuda.is_current_stream_capturing():
-                return
+        if maximum is not None and num_tokens > maximum:
             released += region.tracker._evict_all_keys()
+        else:
+            in_range.append(region)
+
+    if in_range and torch.cuda.is_initialized() and _stale_pool_under_pressure(in_range, num_tokens):
+        for region in in_range:
+            released += region.tracker._evict_all_keys()
+
     if released:
-        gc.collect()
+        # The tracker releases its tensors and invalidates the pool when its last graph goes away.
         torch.cuda.empty_cache()
 
 

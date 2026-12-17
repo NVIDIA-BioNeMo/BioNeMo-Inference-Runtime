@@ -13,10 +13,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .engine_stage import FoldingEngineStage
-from .feature_generator_stage import FeatureGeneratorStage
-from .parser_stage import ParserStage
-from .tokenizer_stage import TokenizerStage
-from .writer_stage import WriterStage
+"""Resolve each stage independently so a CPU worker loads only the stage it runs."""
+
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .engine_stage import FoldingEngineStage
+    from .feature_generator_stage import FeatureGeneratorStage
+    from .parser_stage import ParserStage
+    from .tokenizer_stage import TokenizerStage
+    from .writer_stage import WriterStage
+
+_EXPORTS = {
+    "FoldingEngineStage": ".engine_stage",
+    "FeatureGeneratorStage": ".feature_generator_stage",
+    "ParserStage": ".parser_stage",
+    "TokenizerStage": ".tokenizer_stage",
+    "WriterStage": ".writer_stage",
+}
 
 __all__ = ["ParserStage", "TokenizerStage", "FeatureGeneratorStage", "FoldingEngineStage", "WriterStage"]
+
+
+def __getattr__(name: str) -> Any:
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(_EXPORTS[name], __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

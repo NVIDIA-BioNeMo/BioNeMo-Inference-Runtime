@@ -14,29 +14,32 @@
 # limitations under the License.
 """Shared CuTeDSL kernel helpers: config JSON, source adapters, CUBIN launch."""
 
-from ._cutedsl_kernel_library import (
-    CuTeDSLKernelLibraryError,
-    CuTeDSLKernelLibraryExecutable,
-    CuTeDSLKernelLibraryUnavailable,
-    CuTeDSLKernelVariantUnavailable,
-    current_stream_handle,
-    launch_compiled_kernel,
-    populate_compiled_cache_from_library,
-    require_kernel_backend,
-    tensor_flat,
-    tensor_s1_d0,
-    tensor_s2_d1,
-    tensor_s3_d2,
-    tensor_s3_d2_static,
-    tensor_s4_d3,
-)
-from ._kernel_config_loader import (
-    KernelConfigBundle,
-    get_config_file_name,
-    load_kernel_configs,
-    resolve_implementation,
-)
-from ._kernel_source_loader import CutlassNumeric, KernelSourceUnavailable, cute_numeric, load_source_module
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
+from ._kernel_backend import CuTeDSLKernelLibraryError, CuTeDSLKernelLibraryUnavailable, require_kernel_backend
+
+if TYPE_CHECKING:
+    from ._cutedsl_kernel_library import (
+        CuTeDSLKernelLibraryExecutable,
+        CuTeDSLKernelVariantUnavailable,
+        current_stream_handle,
+        launch_compiled_kernel,
+        populate_compiled_cache_from_library,
+        tensor_flat,
+        tensor_s1_d0,
+        tensor_s2_d1,
+        tensor_s3_d2,
+        tensor_s3_d2_static,
+        tensor_s4_d3,
+    )
+    from ._kernel_config_loader import (
+        KernelConfigBundle,
+        get_config_file_name,
+        load_kernel_configs,
+        resolve_implementation,
+    )
+    from ._kernel_source_loader import CutlassNumeric, KernelSourceUnavailable, cute_numeric, load_source_module
 
 __all__ = [
     "CutlassNumeric",
@@ -62,3 +65,22 @@ __all__ = [
     "tensor_s3_d2_static",
     "tensor_s4_d3",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Keep the installation check independent of PyTorch and the CUDA runtime."""
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name in {"KernelConfigBundle", "get_config_file_name", "load_kernel_configs", "resolve_implementation"}:
+        module = "._kernel_config_loader"
+    elif name in {"CutlassNumeric", "KernelSourceUnavailable", "cute_numeric", "load_source_module"}:
+        module = "._kernel_source_loader"
+    else:
+        module = "._cutedsl_kernel_library"
+    value = getattr(import_module(module, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

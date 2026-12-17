@@ -8,6 +8,30 @@ description:
 layout: overview
 ---
 
+## News
+
+- **2026-12-17 — BioIR 0.3.0**: Up to **17.8x** folding speedup over OSS
+  PyTorch on Blackwell (`GB300`: `17.8x` OpenFold2 monomer, `16.8x` OpenFold3,
+  `10.6x` Boltz-2, `9.7x` Protenix, and `10.2x` RFProteína vs. eager; up to
+  `17.8x` vs. `torch.compile`) and **1.60x–1.89x** lower BioIR latency on
+  `GB300` vs. `H100` (with up to **13.7x** speedup on `H100`). Ships Blackwell
+  transition optimizations, default `frame_reuse_period="auto"` on OpenFold3
+  and Protenix, and model-only base install (`bionemo-ir`) with
+  `bionemo-ir[all]` for full pipelines
+  ([Release Notes](release-notes/index.md), [Benchmarks](ref/benchmark.md)).
+- **2026-11-19 — BioIR 0.2.2**: Refactored RFProteína into a standalone
+  numerical engine with selectable `eager`, `compile`, and `bioir` backends
+  ([Release Notes](release-notes/index.md)).
+- **2026-10-29 — BioIR 0.2.1**: Shipped portable `manylinux_2_34` Linux wheels
+  for CPython 3.12–3.14 (`x86_64` and `aarch64`) with no local CUDA Toolkit or
+  NGC container required ([Release Notes](release-notes/index.md)).
+- **2026-10-20 — BioIR 0.2.0**: Added RFProteína (`RFD4`) protein design,
+  CUDA-graph replay across folding and design models, and fused CuTeDSL kernels
+  from Ampere through Blackwell ([Release Notes](release-notes/index.md)).
+- **2026-09-10 — BioIR 0.1.0**: First public PyPI release covering AlphaFold2,
+  OpenFold2, Boltz-1, Boltz-2, and OpenFold3
+  ([Release Notes](release-notes/index.md)).
+
 ## About BioNeMo Inference Runtime
 
 NVIDIA BioNeMo Inference Runtime (BioIR) is NVIDIA's Python library for
@@ -23,11 +47,6 @@ operations. BioIR is designed for foundation-model developers and machine
 learning researchers who create or modify biomolecular architectures. It
 improves model-execution throughput and reduces GPU memory pressure while
 preserving a Python development workflow.
-
-The following chart shows how BioIR speedup changes with input size on an NVIDIA
-H100 GPU.
-
-![Speedup against input size on H100](assets/speedup-vs-residues.png)
 
 ## Disclaimer
 
@@ -172,6 +191,16 @@ Related proteome-scale structure prediction work is described in:
     Abramson et al., ["Accurate structure prediction of biomolecular
     interactions with AlphaFold 3"][alphafold3-paper], _Nature_ 630, 493–500
     (2024).
+
+## Benchmarks
+
+The chart below compares geomean forward latency for BioIR against OSS PyTorch
+baselines across Hopper (`H100`, `H200`) and Blackwell (`B200`, `GB200`,
+`GB300`) GPUs, along with BioIR's generational scaling relative to H100. See
+[Benchmarks](ref/benchmark.md) for all sixteen GPUs, residue-length breakdowns,
+peak memory, and accuracy.
+
+![BioIR vs. OSS inference latency and generational scaling across Hopper and Blackwell](assets/latency-comparison.png)
 
 ## Start Here
 

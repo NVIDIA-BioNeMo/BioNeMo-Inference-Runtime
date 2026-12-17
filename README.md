@@ -17,9 +17,30 @@ prediction models — from FASTA/MSA to PDB/mmCIF.
 [![CUDA][cuda-badge]][cuda-downloads] [![PyTorch][torch-badge]][pytorch]
 [![PyPI][pypi-badge]][pypi]
 
-![Speedup against input size on H100](docs/assets/speedup-vs-residues.png)
-
 </div>
+
+## News
+
+- **2026-12-17 — BioIR 0.3.0**: Up to **17.8x** folding speedup over OSS
+  PyTorch on Blackwell (`GB300`: `17.8x` OpenFold2 monomer, `16.8x` OpenFold3,
+  `10.6x` Boltz-2, `9.7x` Protenix, and `10.2x` RFProteína vs. eager; up to
+  `17.8x` vs. `torch.compile`) and **1.60x–1.89x** lower BioIR latency on
+  `GB300` vs. `H100` (with up to **13.7x** speedup on `H100`). Ships Blackwell
+  transition optimizations, default `frame_reuse_period="auto"` on OpenFold3
+  and Protenix, and model-only base install (`bionemo-ir`) with
+  `bionemo-ir[all]` for full pipelines
+  ([Changelog](CHANGELOG.md), [Benchmarks](docs/ref/benchmark.md)).
+- **2026-11-19 — BioIR 0.2.2**: Refactored RFProteína into a standalone
+  numerical engine with selectable `eager`, `compile`, and `bioir` backends
+  ([Changelog](CHANGELOG.md)).
+- **2026-10-29 — BioIR 0.2.1**: Shipped portable `manylinux_2_34` Linux wheels
+  for CPython 3.12–3.14 (`x86_64` and `aarch64`) with no local CUDA Toolkit or
+  NGC container required ([Changelog](CHANGELOG.md)).
+- **2026-10-20 — BioIR 0.2.0**: Added RFProteína (`RFD4`) protein design,
+  CUDA-graph replay across folding and design models, and fused CuTeDSL kernels
+  from Ampere through Blackwell ([Changelog](CHANGELOG.md)).
+- **2026-09-10 — BioIR 0.1.0**: First public PyPI release covering AlphaFold2,
+  OpenFold2, Boltz-1, Boltz-2, and OpenFold3 ([Changelog](CHANGELOG.md)).
 
 ## About
 
@@ -207,20 +228,23 @@ every listed template.
 
 ### Results
 
+![BioIR vs. OSS inference latency and generational scaling across Hopper and Blackwell](docs/assets/latency-comparison.png)
+
 <!-- BEGIN generated: benchmark summary -->
 
-| Model                           | H100            | H200            |
-| ------------------------------- | --------------- | --------------- |
-| Boltz-2                         | 4.83x / 8.44x   | 4.68x / 7.58x   |
-| OpenFold3                       | 7.94x / 11.15x  | 7.34x / 10.48x  |
-| OpenFold2 / AlphaFold2 monomer  | 13.73x / 13.51x | 12.56x / 12.80x |
-| OpenFold2 / AlphaFold2 multimer | 6.06x / 6.99x   | 5.84x / 6.85x   |
-| Protenix                        | — / 6.62x       | — / 6.05x       |
+| Model                           | H100            | H200            | B200            | GB200           | GB300           |
+| ------------------------------- | --------------- | --------------- | --------------- | --------------- | --------------- |
+| Boltz-2                         | 4.83x / 8.44x   | 4.68x / 7.58x   | 5.31x / 8.60x   | 5.82x / 10.00x  | 6.62x / 10.60x  |
+| OpenFold3                       | 7.94x / 11.15x  | 7.34x / 10.48x  | 9.88x / 13.61x  | 11.80x / 15.16x | 12.40x / 16.81x |
+| OpenFold2 / AlphaFold2 monomer  | 13.73x / 13.51x | 12.56x / 12.80x | 13.10x / 14.12x | 16.43x / 16.51x | 17.84x / 17.75x |
+| OpenFold2 / AlphaFold2 multimer | 6.06x / 6.99x   | 5.84x / 6.85x   | 6.52x / 7.93x   | 6.98x / 8.36x   | 7.72x / 9.25x   |
+| Protenix                        | — / 6.62x       | — / 6.05x       | — / 7.17x       | — / 8.57x       | — / 9.70x       |
 
 Geomean speedup, `vs OSS torch.compile / vs OSS PyTorch eager`; above 1 favors
-BioIR. Protenix has no `torch.compile` path. Sixteen GPUs (including Blackwell
-and Vera Rubin), per-model accuracy and peak memory, RFProteína results, and
-how to reproduce any of it: [`docs/ref/benchmark.md`](docs/ref/benchmark.md).
+BioIR. Protenix has no `torch.compile` path. All sixteen GPUs (including A100,
+Ada, B300, Blackwell workstation/server, GB10, and Vera Rubin), per-model
+latency, accuracy and peak memory, RFProteína results, and how to reproduce any
+of it: [`docs/ref/benchmark.md`](docs/ref/benchmark.md).
 
 <!-- END generated: benchmark summary -->
 

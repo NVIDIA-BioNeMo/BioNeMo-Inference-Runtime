@@ -43,14 +43,25 @@ specs 13–27x slower than an H100, and BioIR's lead over both baselines is
 narrowest there. It is reported as a supported target rather than a comparison
 against datacenter GPUs.
 
+![BioIR vs. OSS inference latency and generational scaling across Hopper and Blackwell](../assets/latency-comparison.png)
+
+Geomean forward latency for BioIR and both OSS PyTorch baselines across Hopper
+(`H100`, `H200`) and Blackwell (`B200`, `GB200`, `GB300`) GPUs, together with
+BioIR's cross-SKU scaling relative to H100 BioIR (bottom). BioIR cuts absolute
+latency by `1.60x–1.89x` moving from H100 to GB300 across all six models, on
+top of its speedup over OSS on each GPU.
+
 ![Speedup against input size on H100](../assets/speedup-vs-residues.png)
 
-Per-sample speedup against input size for all four folding models on H100. The
-dashed line marks parity, and crosses mark the largest input measured. Speedup
-varies sharply with length: high on the smallest inputs where BioIR cuts launch
-and dispatch overhead, lower in the few-hundred-residue range, and rising again
-as input size grows and fused kernels dominate. Every table below therefore
-breaks results out by residue count instead of reporting a single geomean.
+![Speedup against input size on Blackwell GB300](../assets/speedup-vs-residues-gb300.png)
+
+Per-sample speedup against input size for all four folding models on H100 and
+Blackwell (GB300). The dashed line marks parity, and crosses mark the largest
+input measured. Speedup varies sharply with length: high on the smallest inputs
+where BioIR cuts launch and dispatch overhead, lower in the few-hundred-residue
+range, and rising again as input size grows and fused kernels dominate. Every
+table below therefore breaks results out by residue count instead of reporting
+a single geomean.
 
 ## Contents
 

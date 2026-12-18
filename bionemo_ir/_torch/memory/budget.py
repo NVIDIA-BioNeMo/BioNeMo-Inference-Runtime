@@ -110,6 +110,17 @@ DEFAULT_MODEL_MEMORY_PROFILES: dict[str, ModelMemoryProfile] = {
         base_overhead_gb=0.20,
         graph_pool_multiplier=1.8,
     ),
+    "opendde": ModelMemoryProfile(
+        model_family="opendde",
+        weights_gb=2.00,
+        pair_n2_gb=36.0,
+        single_n_gb=1.10,
+        sample_scale_n_gb=2.10,
+        msa_mn_gb=0.55,
+        template_n2_gb=2.00,
+        base_overhead_gb=0.25,
+        graph_pool_multiplier=1.8,
+    ),
     "openfold3": ModelMemoryProfile(
         model_family="openfold3",
         weights_gb=0.92,
@@ -160,6 +171,7 @@ DEFAULT_MODEL_MEMORY_PROFILES: dict[str, ModelMemoryProfile] = {
 _MODEL_FAMILY_ALIASES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("boltz",), "boltz-2"),
     (("protenix",), "protenix-v2"),
+    (("opendde",), "opendde"),
     (("openfold3", "of3"), "openfold3"),
     (("openfold2", "alphafold2", "of2"), "openfold2"),
     (("rfproteina", "rfd4"), "rfproteina"),

@@ -194,11 +194,29 @@ def _build_folding_requests(args: argparse.Namespace) -> list[InputRequest]:
                 )
                 for p in entry.get("polymers", [])
             ]
-            requests.append(InputRequest(input_id=entry["input_id"], polymers=polymers))
+            requests.append(
+                InputRequest(
+                    input_id=entry["input_id"],
+                    polymers=polymers,
+                    distance_constraint=entry.get("distance_constraint"),
+                )
+            )
     ids = [req.get("input_id") for req in requests]
     if len(set(ids)) != len(ids):
         raise ValueError("Input files contain duplicate input_id values")
     return requests
+
+
+def _validate_distance_constraints(requests: list[InputRequest], fold_model: str) -> None:
+    """Reject folding requests carrying ``distance_constraint`` when ``fold_model`` is not ``opendde``."""
+    if fold_model == "opendde":
+        return
+    unsupported = [str(req.get("input_id")) for req in requests if req.get("distance_constraint") is not None]
+    if unsupported:
+        raise ValueError(
+            f"distance_constraint is only supported with --fold-model opendde, not {fold_model!r} "
+            f"(requests: {', '.join(unsupported)})"
+        )
 
 
 def _summary(result: CandidateSet) -> str:
@@ -381,6 +399,7 @@ def main() -> None:
                 execution=ExecutionSpec(backend=args.backend, should_continue_on_error=args.keep_going),
             )
         requests = _build_folding_requests(args)
+        _validate_distance_constraints(requests, args.fold_model)
         seeds = None
 
     with build_workflow(config) as workflow:

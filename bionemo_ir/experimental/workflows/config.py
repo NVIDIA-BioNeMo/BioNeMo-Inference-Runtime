@@ -245,11 +245,15 @@ def _default_workflow_request(candidate: Candidate) -> Any:
                 input_id=str(payload.get("input_id") or fallback_id),
                 polymers=payload["polymers"],
                 constraints=payload.get("constraints"),
+                distance_constraint=payload.get("distance_constraint"),
             )
         if "input_request" in payload and payload["input_request"] is not None:
             raw_req = payload["input_request"]
             return InputRequest(
-                input_id=fallback_id, polymers=raw_req.get("polymers"), constraints=raw_req.get("constraints")
+                input_id=fallback_id,
+                polymers=raw_req.get("polymers"),
+                constraints=raw_req.get("constraints"),
+                distance_constraint=raw_req.get("distance_constraint"),
             )
         resolved = _coerce_resolved_structure(payload)
         if resolved is not None:

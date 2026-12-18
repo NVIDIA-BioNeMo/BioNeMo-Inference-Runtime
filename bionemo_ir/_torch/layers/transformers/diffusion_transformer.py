@@ -23,7 +23,7 @@ import torch.nn.functional as F
 
 from bionemo_ir._torch.attention_backend import AttentionMetadata
 from bionemo_ir._torch.attention_backend.utils import PrecomputedSingleMasks, precompute_single_masks
-from bionemo_ir._torch.layers.attention import AttentionPairBias
+from bionemo_ir._torch.layers.attention import AttentionPairBias, _pad_keys
 from bionemo_ir._torch.layers.normalization import AdaLN, FusedLayerNorm
 from bionemo_ir._torch.layers.sequence_local_atom import build_local_attn_metadata, to_blocks
 from bionemo_ir._torch.layers.transition import ConditionedTransitionBlock
@@ -1122,6 +1122,7 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
         attn_metadata: AttentionMetadata | None = None,
         *,
         pair_mask: torch.Tensor | None = None,
+        extra_bias: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Project static pairs shaped ``[*, Q, K, C_z]`` once per rollout, in this transformer's dtype.
 
@@ -1132,9 +1133,15 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
                 ``mask=None``.
             attn_metadata: Local-window metadata, required with ``mask``.
             pair_mask: Optional global token-pair validity ``[B, Q, K]``.
+            extra_bias: Optional ``[B, Q, K]`` bias added to every head of every
+                layer's projected bias (OpenDDE's structural-token bias).
         """
         z = z.to(self.dtype)
         biases = self._precompute_all_biases(z) if self._precompute_bias else _prepare_layer_biases(self.layers, z)
+        if extra_bias is not None and biases:
+            # Broadcast over heads; keys may be padded for CuTeDSL alignment.
+            extra = _pad_keys(extra_bias, biases[0].shape[-1]).unsqueeze(-3).to(biases[0].dtype)
+            biases = [b + extra for b in biases]
         if pair_mask is not None and biases:
             # The CuTeDSL projection aligns the key dimension. Padded keys carry the same exclusion.
             excluded = ~F.pad(pair_mask.bool(), (0, biases[0].shape[-1] - pair_mask.shape[-1])).unsqueeze(-3)
@@ -1157,6 +1164,7 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
         prepared_pair_biases: list[torch.Tensor] | None = None,
         prepared_conditioning_weights: tuple[torch.Tensor, ...] | None = None,
         prepared_conditioning: list[tuple[torch.Tensor, ...]] | None = None,
+        extra_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Apply local atom or global token diffusion attention.
 
@@ -1176,6 +1184,9 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
             prepared_conditioning_weights: the token path's :meth:`conditioning_weights` of this rollout.
             prepared_conditioning: the atom path's :meth:`prepare_local_conditioning` of ``s`` for the items of
                 ``prepared_pair_biases``; ``s`` may then be ``None``.
+            extra_bias: optional ``[B, N, N]`` bias added to every global token attention head. Cannot be
+                combined with ``prepared_pair_biases`` (which must already include ``extra_bias`` via
+                :meth:`prepare_pair_biases`) or the local window path; either combination raises ``ValueError``.
 
         Returns:
             Updated representation with the same shape as ``a``.
@@ -1217,7 +1228,16 @@ class ProtenixDiffusionTransformer(_TokenConditioningLayers, _WindowAttentionLay
             masks = PrecomputedSingleMasks(single_mask=mask_in, mask_bias=counts)
 
         biases = prepared_pair_biases
-        if biases is None and self._precompute_bias:
+        if extra_bias is not None:
+            if local:
+                raise ValueError("extra_bias is only supported for global token diffusion attention")
+            if biases is not None:
+                raise ValueError(
+                    "extra_bias cannot be combined with prepared_pair_biases; "
+                    "pass extra_bias to prepare_pair_biases instead"
+                )
+            biases = self.prepare_pair_biases(z_in, extra_bias=extra_bias)
+        elif biases is None and self._precompute_bias:
             biases = self._precompute_all_biases(z_in)
         a_in = _run_layers(
             self.layers,

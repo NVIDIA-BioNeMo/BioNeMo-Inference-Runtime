@@ -58,6 +58,7 @@ PAGE_ROUTES = {
     Path("ref/docker-images.md"): "references/docker-images",
     Path("ref/gpu-stack.md"): "references/gpu-stack",
     Path("ref/model-weights.md"): "references/model-weights",
+    Path("ref/opendde.md"): "references/opendde",
     Path("ref/oracles.md"): "references/oracles",
     Path("ref/rfproteina.md"): "references/rfproteina",
     Path("ref/sampling.md"): "references/sampling",

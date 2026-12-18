@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -24,6 +25,7 @@ import numpy as np
 
 from bionemo_ir.data.schemas import (
     AtomIdentity,
+    AtomType,
     AtomTypes,
     EncodedStructure,
     InputRequest,
@@ -32,6 +34,7 @@ from bionemo_ir.data.schemas import (
     PolymerType,
     ResidueIdentity,
     ResolvedStructure,
+    ResType,
     ResTypes,
 )
 from bionemo_ir.data.schemas.amino_acid_components import ONE_LETTER
@@ -188,12 +191,30 @@ def resolve_structure(
     return ResolvedStructure(encoded=structure, residues=tuple(residues), atoms=tuple(atoms))
 
 
+_RNA_RESIDUES: dict[str, tuple[ResType, str]] = {
+    "A": (ResTypes.RA, "A"),
+    "C": (ResTypes.RC, "C"),
+    "G": (ResTypes.RG, "G"),
+    "U": (ResTypes.RU, "U"),
+}
+_DNA_RESIDUES: dict[str, tuple[ResType, str]] = {
+    "DA": (ResTypes.DA, "A"),
+    "DC": (ResTypes.DC, "C"),
+    "DG": (ResTypes.DG, "G"),
+    "DT": (ResTypes.DT, "T"),
+}
+_CCD_CODE_RE = re.compile(r"^[A-Z0-9]{1,5}$")
+
+
 def annotated_structure_to_resolved(structure: Any) -> ResolvedStructure:
     """Convert an :class:`AnnotatedStructure` or Biotite ``AtomArray`` into a :class:`ResolvedStructure`.
 
+    Supports standard protein residues, canonical RNA/DNA nucleotides, and ``hetero=True``
+    CCD ligand residues. Protein-only structures keep the canonical 37-slot atom layout;
+    complexes with larger ligands or nucleotides expand the slot count as needed.
+
     Raises:
-        OracleResolutionError: If the structure is empty or contains non-standard residues lacking
-            canonical one-letter codes.
+        OracleResolutionError: If the structure is empty or contains unsupported/masked residues.
     """
     n_atoms = int(structure.coord.shape[0])
     if n_atoms == 0:
@@ -206,57 +227,103 @@ def annotated_structure_to_resolved(structure: Any) -> ResolvedStructure:
     atom_name_col = np.asarray(structure.atom_name, dtype=str)
     element_col = np.asarray(structure.element, dtype=str)
     coord_col = np.asarray(structure.coord, dtype=np.float64)
+    raw_hetero = getattr(structure, "hetero", None)
+    hetero_col = np.zeros(n_atoms, dtype=bool) if raw_hetero is None else np.asarray(raw_hetero, dtype=bool)
 
     starts = residue_starts(chain_col, res_id_col, ins_col, res_name_col)
     stops = np.append(starts[1:], n_atoms)
 
     n_res = len(starts)
-    protein_atom_types = AtomTypes.all_types()[:37]
-    slot_by_name = {atom.name: idx for idx, atom in enumerate(protein_atom_types)}
+    all_atom_types = AtomTypes.all_types()
+    protein_atom_types = all_atom_types[:37]
+    protein_slot_by_name = {atom.name: idx for idx, atom in enumerate(protein_atom_types)}
+    all_atom_idx_by_name = {atom.name: idx for idx, atom in enumerate(all_atom_types)}
     res_order = [*ResTypes.basic_20_residue_types(), ResTypes.X]
     res_idx_by_code = {rt.name: idx for idx, rt in enumerate(res_order)}
 
-    coordinates = np.zeros((n_res, 37, 3), dtype=np.float64)
-    atom_mask = np.zeros((n_res, 37), dtype=bool)
     residue_type_indices = np.zeros(n_res, dtype=np.int64)
-    atom_type_indices = np.zeros((n_res, 37), dtype=np.int64)
     chain_indices = np.zeros(n_res, dtype=np.int64)
-
     chain_to_idx: dict[str, int] = {}
     residues: list[ResidueIdentity] = []
-    atoms_resolved: list[tuple[AtomIdentity | None, ...]] = []
+    # Per-residue list of (slot, atom_type_idx, AtomType, element, xyz)
+    per_res_atoms: list[list[tuple[int, int, AtomType, str, np.ndarray]]] = []
+    n_slots = 37
 
     for r_i, (start, stop) in enumerate(zip(starts.tolist(), stops.tolist(), strict=True)):
-        res_name = str(res_name_col[start])
-        code = ONE_LETTER.get(res_name)
-        if code is None:
+        res_name = str(res_name_col[start]).strip()
+        is_hetero = bool(hetero_col[start])
+        if not is_hetero and res_name in ONE_LETTER:
+            code = ONE_LETTER[res_name]
+            rt = ResTypes.from_string(code)
+            if rt is None:
+                raise OracleResolutionError(f"residue {res_name!r} ({code!r}) is not in ResTypes")
+            polymer_type = PolymerType.PROTEIN
+            one_letter: str | None = rt.name
+            src_res_idx = res_idx_by_code.get(rt.name, 20)
+        elif not is_hetero and res_name in _RNA_RESIDUES:
+            rt, one_letter = _RNA_RESIDUES[res_name]
+            polymer_type = PolymerType.RNA
+            src_res_idx = 20
+        elif not is_hetero and res_name in _DNA_RESIDUES:
+            rt, one_letter = _DNA_RESIDUES[res_name]
+            polymer_type = PolymerType.DNA
+            src_res_idx = 20
+        elif is_hetero and _CCD_CODE_RE.match(res_name):
+            rt = ResType(name=res_name, canonical_name=res_name)
+            polymer_type = PolymerType.CCD_LIGAND
+            one_letter = None
+            src_res_idx = 20
+        else:
             raise OracleResolutionError(f"unsupported residue {res_name!r} for canonical oracle resolution")
-        rt = ResTypes.from_string(code)
-        if rt is None:
-            raise OracleResolutionError(f"residue {res_name!r} ({code!r}) is not in ResTypes")
+
         chain_name = str(chain_col[start])
         c_idx = chain_to_idx.setdefault(chain_name, len(chain_to_idx))
         chain_indices[r_i] = c_idx
-        src_res_idx = res_idx_by_code.get(rt.name, 20)
         residue_type_indices[r_i] = src_res_idx
-        residues.append(ResidueIdentity(src_res_idx, rt, rt.name, PolymerType.PROTEIN))
+        residues.append(ResidueIdentity(src_res_idx, rt, one_letter, polymer_type))
 
-        atom_row: list[AtomIdentity | None] = [None] * 37
-        for a_i in range(start, stop):
-            aname = str(atom_name_col[a_i])
-            slot = slot_by_name.get(aname)
-            if slot is None:
-                continue
-            atype = AtomTypes.from_string(aname)
-            if atype is None:
-                continue
-            xyz = coord_col[a_i]
-            if not np.isfinite(xyz).all():
-                continue
+        entries: list[tuple[int, int, AtomType, str, np.ndarray]] = []
+        if polymer_type is PolymerType.PROTEIN:
+            for a_i in range(start, stop):
+                aname = str(atom_name_col[a_i])
+                slot = protein_slot_by_name.get(aname)
+                if slot is None:
+                    continue
+                atype = AtomTypes.from_string(aname)
+                if atype is None:
+                    continue
+                xyz = coord_col[a_i]
+                if not np.isfinite(xyz).all():
+                    continue
+                entries.append((slot, slot, atype, str(element_col[a_i]) or aname[0], xyz))
+        else:
+            next_slot = 0
+            for a_i in range(start, stop):
+                aname = str(atom_name_col[a_i]).strip()
+                if not aname:
+                    continue
+                xyz = coord_col[a_i]
+                if not np.isfinite(xyz).all():
+                    continue
+                atype = AtomTypes.from_string(aname) or AtomType(name=aname)
+                atom_idx = all_atom_idx_by_name.get(aname, next_slot)
+                entries.append((next_slot, atom_idx, atype, str(element_col[a_i]) or aname[0], xyz))
+                next_slot += 1
+            if next_slot > n_slots:
+                n_slots = next_slot
+        per_res_atoms.append(entries)
+
+    coordinates = np.zeros((n_res, n_slots, 3), dtype=np.float64)
+    atom_mask = np.zeros((n_res, n_slots), dtype=bool)
+    atom_type_indices = np.zeros((n_res, n_slots), dtype=np.int64)
+    atoms_resolved: list[tuple[AtomIdentity | None, ...]] = []
+    for r_i, entries in enumerate(per_res_atoms):
+        atom_row: list[AtomIdentity | None] = [None] * n_slots
+        for slot, atom_idx, atype, elem, xyz in entries:
             coordinates[r_i, slot] = xyz
             atom_mask[r_i, slot] = True
-            atom_type_indices[r_i, slot] = slot
-            atom_row[slot] = AtomIdentity(slot, atype, str(element_col[a_i]) or aname[0])
+            atom_type_indices[r_i, slot] = atom_idx
+            atom_row[slot] = AtomIdentity(atom_idx, atype, elem)
         atoms_resolved.append(tuple(atom_row))
 
     encoded = EncodedStructure(
@@ -268,6 +335,11 @@ def annotated_structure_to_resolved(structure: Any) -> ResolvedStructure:
         chain_indices=chain_indices,
     )
     return ResolvedStructure(encoded=encoded, residues=tuple(residues), atoms=tuple(atoms_resolved))
+
+
+def _chain_letter(pos: int) -> str:
+    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    return letters[pos] if pos < len(letters) else f"{letters[pos % len(letters)]}{pos}"
 
 
 def resolved_structure_to_input_request(
@@ -282,20 +354,65 @@ def resolved_structure_to_input_request(
         raise ValueError("structure must contain at least one residue")
     unsupported = sorted({r.polymer_type.value for r in residues if r.polymer_type not in (None, PolymerType.PROTEIN)})
     if unsupported:
-        raise ValueError(f"the default request builder folds protein chains only, got {', '.join(unsupported)}")
+        raise ValueError(
+            f"the default request builder folds protein chains only, got {', '.join(unsupported)}; "
+            "pass to_input=complex_request to fold multi-entity complexes"
+        )
     sequence = structure.sequence
     chain_indices = structure.encoded.chain_indices
     labels = [0] * len(residues) if chain_indices is None else [int(c) for c in chain_indices]
     by_chain: dict[int, list[str]] = {}
     for code, label in zip(sequence, labels, strict=True):
         by_chain.setdefault(label, []).append(code)
-    letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
     polymers = []
     for pos, codes in enumerate(by_chain.values()):
         chain_seq = "".join(codes)
-        chain_id = letters[pos] if pos < len(letters) else f"{letters[pos % len(letters)]}{pos}"
+        chain_id = _chain_letter(pos)
         msas = [MSARecord(content=f">query\n{chain_seq}\n")] if query_msa else None
         polymers.append(Polymer(polymer_type="protein", chain_id=chain_id, sequence=chain_seq, msas=msas))
+    return InputRequest(input_id=request_id, polymers=polymers)
+
+
+def resolved_structure_to_complex_input_request(
+    request_id: str,
+    structure: ResolvedStructure,
+    *,
+    query_msa: bool = True,
+) -> InputRequest:
+    """Build a multi-entity :class:`InputRequest` supporting protein, RNA, DNA, and CCD ligand chains."""
+    residues = structure.residues
+    if not residues:
+        raise ValueError("structure must contain at least one residue")
+    allowed = {None, PolymerType.PROTEIN, PolymerType.RNA, PolymerType.DNA, PolymerType.CCD_LIGAND}
+    unsupported = sorted({r.polymer_type.value for r in residues if r.polymer_type not in allowed})
+    if unsupported:
+        raise ValueError(f"complex request builder does not support {', '.join(unsupported)}")
+
+    chain_indices = structure.encoded.chain_indices
+    labels = [0] * len(residues) if chain_indices is None else [int(c) for c in chain_indices]
+    by_entity: dict[tuple[int, PolymerType], list[ResidueIdentity]] = {}
+    for residue, label in zip(residues, labels, strict=True):
+        ptype = PolymerType.PROTEIN if residue.polymer_type is None else residue.polymer_type
+        by_entity.setdefault((label, ptype), []).append(residue)
+
+    polymers: list[Polymer] = []
+    for pos, ((_, ptype), group) in enumerate(by_entity.items()):
+        chain_id = _chain_letter(pos)
+        if ptype is PolymerType.CCD_LIGAND:
+            ccd_codes = [r.residue_type.canonical_name for r in group]
+            polymers.append(Polymer(polymer_type="ccd_ligand", chain_id=chain_id, sequence="_".join(ccd_codes)))
+        else:
+            missing = [idx for idx, r in enumerate(group) if r.one_letter_code is None]
+            if missing:
+                raise ValueError(
+                    f"chain {chain_id} ({ptype.value}) has residues at positions {missing} without one_letter_code"
+                )
+            chain_seq = "".join(r.one_letter_code for r in group if r.one_letter_code is not None)
+            if ptype is PolymerType.PROTEIN:
+                msas = [MSARecord(content=f">query\n{chain_seq}\n")] if query_msa else None
+                polymers.append(Polymer(polymer_type="protein", chain_id=chain_id, sequence=chain_seq, msas=msas))
+            else:
+                polymers.append(Polymer(polymer_type=ptype.value, chain_id=chain_id, sequence=chain_seq))
     return InputRequest(input_id=request_id, polymers=polymers)
 
 
@@ -309,5 +426,6 @@ __all__ = [
     "ResidueTypeResolver",
     "annotated_structure_to_resolved",
     "resolve_structure",
+    "resolved_structure_to_complex_input_request",
     "resolved_structure_to_input_request",
 ]

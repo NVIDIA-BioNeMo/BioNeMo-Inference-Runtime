@@ -34,6 +34,9 @@ from bionemo_ir._torch.modules.protenix.template import ProtenixTemplateEmbedder
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.utils import str_dtype_to_torch
 
+# The gap's index in the MSA's restype encoding.
+MSA_GAP_INDEX = 31
+
 
 class ProtenixMSAModule(nn.Module):
     """Protenix MSA module (AF3 Algorithm 8).
@@ -81,6 +84,8 @@ class ProtenixMSAModule(nn.Module):
         *,
         valid_rows: list[torch.Tensor] | None = None,
         item_generators: list[tuple[torch.Generator | None, torch.Generator | None]] | None = None,
+        n_tokens: int | None = None,
+        token_mask: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Keep the first ``k ~ U[1, N_msa]`` rows of a random permutation, capped at ``sample_cutoff``.
 
@@ -88,8 +93,78 @@ class ProtenixMSAModule(nn.Module):
         with the ``random`` strategy and a lower bound of one row. Every call gathers
         ``min(N_msa, sample_cutoff)`` rows and masks those past ``k`` in
         ``msa_row_mask``, so the depth stays fixed and a captured recycle replays.
+
+        With ``sample_valid_first`` (OpenDDE's ``subsample_msa_feature_dict_valid_first``)
+        every gathered row is kept: a random permutation, rows with any valid
+        ``msa_mask`` entry ahead of the others, cut at ``sample_cutoff``. When
+        ``msa_mask`` is absent or all true (across active unpadded columns), a
+        row is valid if any active unpadded token is not a gap.
         """
         msa = input_feature_dict["msa"]
+        names = list(self.input_feature)
+        if "msa_mask" in input_feature_dict:
+            names.append("msa_mask")
+
+        if self.config.sample_valid_first:
+            n = msa.shape[-2]
+            depth = min(n, self.config.sample_cutoff)
+            device = msa.device
+            mask_tensor = input_feature_dict.get("msa_mask")
+            # Ignore trailing 8-alignment and caller token_mask padding when deciding row validity:
+            # padding fills msa with 0 (not MSA_GAP_INDEX) and msa_mask with False.
+            msa_true = msa if n_tokens is None else msa[..., :n_tokens]
+            mask_true = (
+                None if mask_tensor is None else (mask_tensor if n_tokens is None else mask_tensor[..., :n_tokens])
+            )
+            active_cols = None
+            if token_mask is not None:
+                active_cols = (token_mask if n_tokens is None else token_mask[..., :n_tokens]).to(
+                    device=device, dtype=torch.bool
+                )
+            if msa.ndim == 2 or msa.shape[0] == 1:
+                rows_rng = generator if device.type == "cpu" and row_generator is None else row_generator
+                rows = torch.randperm(n, device=device, generator=rows_rng)
+                non_gap = (msa_true != MSA_GAP_INDEX).reshape(-1, n, msa_true.shape[-1])
+                cols = None if active_cols is None else active_cols.reshape(-1, 1, msa_true.shape[-1])
+                if cols is not None:
+                    non_gap = non_gap & cols
+                valid = non_gap.any(-1).any(0)
+                if mask_true is not None:
+                    # An all-true mask on active columns says nothing, so gap-only rows stay invalid; no host sync.
+                    mask_bool = mask_true.reshape(-1, n, mask_true.shape[-1]).bool()
+                    all_true = mask_bool.all() if cols is None else (mask_bool | ~cols).all()
+                    any_true = (mask_bool if cols is None else (mask_bool & cols)).any(-1).any(0)
+                    valid = torch.where(all_true, valid, any_true)
+                rows = rows[torch.argsort((~valid[rows]).to(torch.int8), stable=True)][:depth]
+                sampled = {name: input_feature_dict[name].index_select(-2, rows) for name in names}
+                row_mask = torch.ones(depth, dtype=torch.bool, device=device)
+                return {**input_feature_dict, **sampled, "msa_row_mask": row_mask}
+
+            selections = []
+            for i in range(msa.shape[0]):
+                counts_rng, rows_rng = (generator, row_generator) if item_generators is None else item_generators[i]
+                if device.type == "cpu" and rows_rng is None:
+                    rows_rng = counts_rng
+                rows = torch.randperm(n, device=device, generator=rows_rng)
+                cols_i = None if active_cols is None else active_cols[i].unsqueeze(0)
+                non_gap_i = msa_true[i] != MSA_GAP_INDEX
+                if cols_i is not None:
+                    non_gap_i = non_gap_i & cols_i
+                valid_i = non_gap_i.any(-1)
+                if mask_true is not None:
+                    mask_i = mask_true[i].bool()
+                    all_true_i = mask_i.all() if cols_i is None else (mask_i | ~cols_i).all()
+                    any_true_i = (mask_i if cols_i is None else (mask_i & cols_i)).any(-1)
+                    valid_i = torch.where(all_true_i, valid_i, any_true_i)
+                selections.append(rows[torch.argsort((~valid_i[rows]).to(torch.int8), stable=True)][:depth])
+            rows_batch = torch.stack(selections)
+            sampled = {
+                name: input_feature_dict[name].gather(1, rows_batch[..., None].expand(-1, -1, msa.shape[-1]))
+                for name in names
+            }
+            row_mask = torch.ones((msa.shape[0], depth), dtype=torch.bool, device=device)
+            return {**input_feature_dict, **sampled, "msa_row_mask": row_mask}
+
         if valid_rows is None:
             valid_rows = self._valid_rows(input_feature_dict)
 
@@ -100,9 +175,6 @@ class ProtenixMSAModule(nn.Module):
             rows = torch.randperm(n, device=msa.device, generator=rows_rng)[: self.config.sample_cutoff]
             return rows, torch.arange(rows.numel(), device=msa.device) < count
 
-        names = list(self.input_feature)
-        if "msa_mask" in input_feature_dict:
-            names.append("msa_mask")
         if valid_rows is None:
             rows, mask = sample(msa.shape[-2], generator, row_generator)
             sampled = {name: input_feature_dict[name].index_select(-2, rows) for name in names}
@@ -324,23 +396,35 @@ class ProtenixTrunk(nn.Module):
         }
 
         n_cycle = self.n_cycle if num_cycles is None else num_cycles
-        valid_rows = self.msa_module._valid_rows(cycle_features)
+        valid_rows = None if self.msa_module.config.sample_valid_first else self.msa_module._valid_rows(cycle_features)
+        if valid_rows is not None:
+            n_items = len(valid_rows)
+        elif self.msa_module.config.sample_valid_first and "msa" in cycle_features and cycle_features["msa"].ndim == 3:
+            n_items = cycle_features["msa"].shape[0]
+        else:
+            n_items = 0
         item_generators = None
-        if valid_rows is not None and len(valid_rows) > 1:
+        if n_items > 1:
             # Each request follows its standalone RNG stream across recycle cycles.
             item_generators = [
                 (
                     generator.clone_state() if generator is not None else None,
                     row_generator.clone_state() if row_generator is not None else None,
                 )
-                for _ in valid_rows
+                for _ in range(n_items)
             ]
         for _ in range(n_cycle):
             sampled_features = cycle_features
             if self.msa_module.n_blocks > 0 and self.msa_module.config.sample_rows and "msa" in cycle_features:
                 # CPU sampling must stay outside graph capture.
                 sampled_features = self.msa_module._sample_rows(
-                    cycle_features, generator, row_generator, valid_rows=valid_rows, item_generators=item_generators
+                    cycle_features,
+                    generator,
+                    row_generator,
+                    valid_rows=valid_rows,
+                    item_generators=item_generators,
+                    n_tokens=n_true,
+                    token_mask=token_mask,
                 )
             s, z = self.graph(
                 s=s,

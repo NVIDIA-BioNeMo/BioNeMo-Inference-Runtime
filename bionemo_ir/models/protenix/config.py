@@ -179,6 +179,8 @@ class ConstraintEmbedderConfig(BaseConfig):
     contact_c_z_input: int = 2
     contact_atom_enable: bool = False
     contact_atom_c_z_input: int = 2
+    distance_enable: bool = False
+    distance_c_z_input: int = 5
     substructure_enable: bool = False
 
 
@@ -219,6 +221,8 @@ class DiffusionConditioningConfig(BaseConfig):
     c_noise_embedding: int = _Default.c_noise_embedding
     sigma_data: float = _Default.sigma_data
     relpe_config: BaseConfig = RelativePositionEncodingConfig()
+    # When set, ``z_trunk`` enters at this width and is compressed to ``c_z`` before pair conditioning (OpenDDE).
+    c_z_trunk: int | None = None
     # Pair-conditioning / noise single path stay fp32; store rollout-cached
     # ``pair_z`` in bf16 (consumed by bf16 transformers; fp32 would double resident mem).
     z_pair_dtype: str = "bfloat16"
@@ -397,6 +401,10 @@ class ProtenixMSAModuleConfig(MSAModuleStackConfig):
     msa_input_dim: int = 34  # one-hot msa (32) + has_deletion (1) + deletion (1)
     sample_rows: bool = Field(default=True, description="Resample MSA rows on every inference recycle.")
     sample_cutoff: int = Field(default=16384, ge=1, description="Maximum sampled MSA rows.")
+    sample_valid_first: bool = Field(
+        default=False,
+        description="Keep min(N_msa, sample_cutoff) rows, preferring rows with a valid msa_mask entry (OpenDDE).",
+    )
 
 
 class TrunkConfig(BaseConfig):

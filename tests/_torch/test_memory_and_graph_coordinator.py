@@ -92,6 +92,7 @@ def test_vram_budget_admission_and_oom_bump() -> None:
         est.estimate_total_bytes(RequestMemoryFeatures("protenix-v2", num_tokens=2048, batch_size=4))
     ).admitted
     assert est.record_oom() > 1.15
+    assert profile_for_model("opendde-v2").model_family == "opendde"
     assert profile_for_model("custom-new-model").model_family == "default"
 
 

@@ -64,7 +64,7 @@ def _resolve_model_class(model_name: str):
 
 
 @pytest.mark.parametrize(
-    "model_name", ["boltz-1", "boltz-2", "boltz-2-affinity", "openfold3", "protenix-v2", "alphafold2_1"]
+    "model_name", ["boltz-1", "boltz-2", "boltz-2-affinity", "openfold3", "protenix-v2", "opendde", "alphafold2_1"]
 )
 def test_graph_regions_capture_by_default(model_name, structural_model):
     model = structural_model(_resolve_model_class(model_name), model_name=model_name, include_load_weights=False).eval()

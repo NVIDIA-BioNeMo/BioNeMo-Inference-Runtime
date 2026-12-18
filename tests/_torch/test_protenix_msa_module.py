@@ -207,6 +207,167 @@ def test_protenix_msa_rows_sampled_per_call_from_the_seeded_generator(cutoff):
         assert len(set(kept)) == len(kept) and set(kept) <= set(range(10))
 
 
+@pytest.mark.parametrize("cutoff", [3, 16384])
+def test_protenix_msa_rows_sampled_valid_first(cutoff):
+    """``sample_valid_first`` keeps min(N_msa, cutoff) distinct rows on every call, rows with a valid mask first."""
+    config = _config(Scenario(dtype="float32")).model_copy(
+        update={"sample_rows": True, "sample_cutoff": cutoff, "sample_valid_first": True}
+    )
+    module = ProtenixMSAModule(config)
+    rows = torch.arange(10).repeat_interleave(4).reshape(1, 10, 4)
+    msa_mask = torch.ones(1, 10, 4, dtype=torch.bool)
+    msa_mask[:, 6:] = False
+    feat = {"msa": rows, "has_deletion": rows.float(), "deletion_value": rows.float(), "msa_mask": msa_mask}
+    valid_rows = module._valid_rows(feat)
+    generator = torch.Generator().manual_seed(7)
+    draws = []
+    for _ in range(8):
+        sampled = module._sample_rows(feat, generator, valid_rows=valid_rows)
+        depth = min(10, cutoff)
+        assert sampled["msa"].shape == (1, depth, 4) and bool(sampled["msa_row_mask"].all())
+        kept = sampled["msa"][0, :, 0].tolist()
+        assert len(set(kept)) == depth
+        valid = min(6, depth)
+        assert set(kept[:valid]) <= set(range(6)) and set(kept[valid:]) <= set(range(6, 10))
+        draws.append(tuple(kept))
+    assert len(set(draws)) > 1
+
+
+@pytest.mark.parametrize("cutoff", [4, 16384])
+def test_protenix_msa_rows_sampled_valid_first_batched(cutoff):
+    """Multi-item ``sample_valid_first`` keeps per-item valid rows first and replays with ``item_generators``."""
+    config = _config(Scenario(dtype="float32")).model_copy(
+        update={"sample_rows": True, "sample_cutoff": cutoff, "sample_valid_first": True}
+    )
+    module = ProtenixMSAModule(config)
+    rows = torch.arange(10).repeat_interleave(4).reshape(1, 10, 4).expand(2, -1, -1).clone()
+    msa_mask = torch.zeros(2, 10, 4, dtype=torch.bool)
+    msa_mask[0, :6] = True
+    msa_mask[1, [1, 4, 7]] = True
+    feat = {"msa": rows, "has_deletion": rows.float(), "deletion_value": rows.float(), "msa_mask": msa_mask}
+    depth = min(10, cutoff)
+
+    def draw():
+        item_generators = [
+            (torch.Generator().manual_seed(11), None),
+            (torch.Generator().manual_seed(29), None),
+        ]
+        return module._sample_rows(feat, None, item_generators=item_generators)
+
+    first = draw()
+    second = draw()
+    assert first["msa"].shape == (2, depth, 4)
+    assert first["msa_row_mask"].shape == (2, depth) and bool(first["msa_row_mask"].all())
+    torch.testing.assert_close(first["msa"], second["msa"])
+    torch.testing.assert_close(first["msa_mask"], second["msa_mask"])
+
+    kept0 = first["msa"][0, :, 0].tolist()
+    kept1 = first["msa"][1, :, 0].tolist()
+    assert len(set(kept0)) == depth and len(set(kept1)) == depth
+    v0, v1 = min(6, depth), min(3, depth)
+    assert set(kept0[:v0]) <= set(range(6)) and set(kept0[v0:]) <= set(range(6, 10))
+    assert set(kept1[:v1]) <= {1, 4, 7} and set(kept1[v1:]) <= set(range(10)) - {1, 4, 7}
+
+
+@pytest.mark.parametrize("cutoff", [4, 16384])
+@pytest.mark.parametrize("mask", ["absent", "all_true"])
+def test_protenix_msa_rows_valid_first_fall_back_to_gaps(cutoff, mask):
+    """With no informative ``msa_mask``, rows of only gaps (31) go last; a partly gapped row stays valid."""
+    config = _config(Scenario(dtype="float32")).model_copy(
+        update={"sample_rows": True, "sample_cutoff": cutoff, "sample_valid_first": True}
+    )
+    module = ProtenixMSAModule(config)
+    msa = torch.arange(10).repeat_interleave(4).reshape(1, 10, 4)
+    gaps = [2, 5, 8]
+    msa[:, gaps] = 31
+    msa[:, 3, 1:] = 31
+    row_ids = torch.arange(10.0).repeat_interleave(4).reshape(1, 10, 4)
+    feat = {"msa": msa, "has_deletion": row_ids, "deletion_value": row_ids}
+    if mask == "all_true":
+        feat["msa_mask"] = torch.ones(1, 10, 4, dtype=torch.bool)
+    valid_rows = module._valid_rows(feat)
+    generator = torch.Generator().manual_seed(3)
+    for _ in range(8):
+        sampled = module._sample_rows(feat, generator, valid_rows=valid_rows)
+        depth = min(10, cutoff)
+        kept = sampled["deletion_value"][0, :, 0].long().tolist()
+        assert len(set(kept)) == depth
+        valid = min(7, depth)
+        assert not set(kept[:valid]) & set(gaps) and set(kept[valid:]) <= set(gaps)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("cutoff", [4, 16384])
+def test_protenix_msa_rows_valid_first_ignores_token_padding(batch, cutoff):
+    """Padded ``msa`` (0) and ``msa_mask`` (False) columns past ``n_tokens`` keep gap-only rows last."""
+    config = _config(Scenario(dtype="float32")).model_copy(
+        update={"sample_rows": True, "sample_cutoff": cutoff, "sample_valid_first": True}
+    )
+    module = ProtenixMSAModule(config)
+    n_true, n_pad = 5, 8
+    msa = torch.arange(10).repeat_interleave(n_pad).reshape(1, 10, n_pad).expand(batch, -1, -1).clone()
+    gaps = [2, 5, 8]
+    msa[:, gaps, :n_true] = 31
+    msa[:, :, n_true:] = 0  # Token padding zero-fills msa (not gap=31).
+    msa_mask = torch.zeros(batch, 10, n_pad, dtype=torch.bool)
+    msa_mask[:, :, :n_true] = True  # Unpadded tokens are all-true; padded columns stay False.
+    row_ids = torch.arange(10.0).repeat_interleave(n_pad).reshape(1, 10, n_pad).expand(batch, -1, -1).clone()
+    feat = {"msa": msa, "has_deletion": row_ids, "deletion_value": row_ids, "msa_mask": msa_mask}
+    generator = torch.Generator().manual_seed(5)
+    depth = min(10, cutoff)
+    valid = min(7, depth)
+    for _ in range(4):
+        sampled = module._sample_rows(feat, generator, n_tokens=n_true)
+        assert not bool(sampled["msa_mask"][:, :, n_true:].any())
+        for i in range(batch):
+            kept = sampled["deletion_value"][i, :, 0].long().tolist()
+            assert len(set(kept)) == depth
+            assert not set(kept[:valid]) & set(gaps) and set(kept[valid:]) <= set(gaps)
+
+
+def test_protenix_msa_rows_valid_first_2d_and_token_mask_padding():
+    """Unbatched 2D inputs and caller ``token_mask`` padding inside ``n_tokens`` keep gap-only rows last."""
+    config = _config(Scenario(dtype="float32")).model_copy(
+        update={"sample_rows": True, "sample_cutoff": 5, "sample_valid_first": True}
+    )
+    module = ProtenixMSAModule(config)
+    n_active, n_total = 4, 6
+    msa_2d = torch.arange(8).repeat_interleave(n_total).reshape(8, n_total)
+    gaps = [1, 4, 6]
+    msa_2d[gaps, :n_active] = 31
+    msa_2d[:, n_active:] = 0
+    msa_mask_2d = torch.zeros(8, n_total, dtype=torch.bool)
+    msa_mask_2d[:, :n_active] = True
+    row_ids_2d = torch.arange(8.0).repeat_interleave(n_total).reshape(8, n_total)
+    token_mask_1d = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+
+    sampled_2d = module._sample_rows(
+        {"msa": msa_2d, "has_deletion": row_ids_2d, "deletion_value": row_ids_2d, "msa_mask": msa_mask_2d},
+        torch.Generator().manual_seed(7),
+        n_tokens=n_total,
+        token_mask=token_mask_1d,
+    )
+    assert sampled_2d["msa"].shape == (5, n_total)
+    kept_2d = sampled_2d["deletion_value"][:, 0].long().tolist()
+    assert not set(kept_2d) & set(gaps)
+
+    sampled_b2 = module._sample_rows(
+        {
+            "msa": msa_2d.unsqueeze(0).expand(2, -1, -1).clone(),
+            "has_deletion": row_ids_2d.unsqueeze(0).expand(2, -1, -1).clone(),
+            "deletion_value": row_ids_2d.unsqueeze(0).expand(2, -1, -1).clone(),
+            "msa_mask": msa_mask_2d.unsqueeze(0).expand(2, -1, -1).clone(),
+        },
+        torch.Generator().manual_seed(9),
+        n_tokens=n_total,
+        token_mask=token_mask_1d.unsqueeze(0).expand(2, -1),
+    )
+    assert sampled_b2["msa"].shape == (2, 5, n_total)
+    for i in range(2):
+        kept = sampled_b2["deletion_value"][i, :, 0].long().tolist()
+        assert not set(kept) & set(gaps)
+
+
 @pytest.mark.parametrize("cutoff", [5, 16384])
 @pytest.mark.parametrize("explicit_mask", [False, True])
 def test_protenix_msa_masked_rows_match_the_sampled_subset(cutoff, explicit_mask):

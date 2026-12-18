@@ -26,7 +26,7 @@ Builds a design workflow with :func:`~bionemo_ir.experimental.workflows.build_wo
 - ``best_of_n``: sample ``N`` trajectories per request and keep the candidate maximizing ``--metric``.
 - ``beam_search``: branch and prune trajectories at ``--checkpoints`` using the built-in ``design``
   :class:`~bionemo_ir.experimental.workflows.MetricsProvider` and an optional structure-folding
-  ``WorkflowOracle`` (e.g. ``boltz-2`` or ``openfold3``). Supports partial-diffusion starts
+  ``WorkflowOracle`` (e.g. ``boltz-2``, ``openfold3``, or ``opendde``). Supports partial-diffusion starts
   (``--partial-fraction``) and saving/resuming intermediate beam states (``--save-states-dir``,
   ``--resume-from``).
 - ``population_search``: batched top-K beam search over the rows of one state at ``--checkpoints``.
@@ -68,7 +68,12 @@ from bionemo_ir.experimental.workflows.tasks.design import (
     design_refolding_metrics,
     partial_t_for_fraction,
 )
-from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec, WorkflowOracle
+from bionemo_ir.experimental.workflows.tasks.folding import (
+    FoldingEngineSpec,
+    WorkflowOracle,
+    complex_request,
+    protein_request,
+)
 from bionemo_ir.registry import GenerativeRegistry
 
 HYDROPHOBIC_RESIDUES = frozenset("AVILMFW")
@@ -183,8 +188,22 @@ def _format_candidate(candidate: Candidate) -> str:
         f"reward={metrics['search.reward']:.4f}" if "search.reward" in metrics else None,
         f"oracle_plddt={metrics['oracle.plddt_0_100']:.1f}" if "oracle.plddt_0_100" in metrics else None,
         f"oracle_ptm={metrics['oracle.ptm']:.3f}" if "oracle.ptm" in metrics else None,
+        f"oracle_iptm={metrics['oracle.iptm']:.3f}" if "oracle.iptm" in metrics else None,
+        f"oracle_ipae={metrics['oracle.ipae']:.2f}A" if "oracle.ipae" in metrics else None,
+        f"oracle_sc={metrics['oracle.shape_comp_global_pred']:.3f}"
+        if "oracle.shape_comp_global_pred" in metrics
+        else None,
         f"sc_bb_rmsd={metrics['oracle.sc_backbone_rmsd']:.3f}A" if "oracle.sc_backbone_rmsd" in metrics else None,
         f"sc_ca_rmsd={metrics['oracle.sc_ca_rmsd']:.3f}A" if "oracle.sc_ca_rmsd" in metrics else None,
+        f"sc_binder_bb={metrics['oracle.sc_binder_backbone_rmsd']:.3f}A"
+        if "oracle.sc_binder_backbone_rmsd" in metrics
+        else None,
+        f"sc_tgt_binder_bb={metrics['oracle.sc_target_aligned_binder_backbone_rmsd']:.3f}A"
+        if "oracle.sc_target_aligned_binder_backbone_rmsd" in metrics
+        else None,
+        f"sc_motif_bb={metrics['oracle.sc_motif_backbone_rmsd']:.3f}A"
+        if "oracle.sc_motif_backbone_rmsd" in metrics
+        else None,
     ]
     summary = ", ".join(p for p in parts if p is not None)
     path = payload.get("designed_structure_path") or "<in-memory>"
@@ -305,7 +324,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--oracle",
-        choices=("none", "boltz-2", "openfold3", "protenix-v2", "boltz-1", "alphafold2_1"),
+        choices=("none", "boltz-2", "openfold3", "protenix-v2", "opendde", "boltz-1", "alphafold2_1"),
         default="none",
         help="optional WorkflowOracle refolding model for best_of_n / beam_search / population_search",
     )
@@ -314,6 +333,12 @@ def main() -> None:
         type=int,
         default=20,
         help="diffusion sampling steps for the folding oracle (when applicable)",
+    )
+    parser.add_argument(
+        "--oracle-recycling-steps",
+        type=int,
+        default=None,
+        help="optional recycling steps override for the folding oracle (e.g. 3 for fast pruning)",
     )
     parser.add_argument(
         "--oracle-metric",
@@ -388,17 +413,24 @@ def main() -> None:
             provider=CallableMetricsProvider.per_request("hydrophobic_fraction", hydrophobic_fraction)
         )
         if args.oracle != "none":
-            oracle_rt = (
-                {"num_sampling_steps": args.oracle_sampling_steps}
-                if args.oracle in {"boltz-1", "boltz-2", "openfold3", "protenix-v2"}
-                else {}
-            )
+            is_all_atom_oracle = args.oracle in {"boltz-1", "boltz-2", "opendde", "openfold3", "protenix-v2"}
+            oracle_rt: dict[str, Any] = {}
+            if is_all_atom_oracle:
+                oracle_rt["num_sampling_steps"] = args.oracle_sampling_steps
+                if args.oracle_recycling_steps is not None:
+                    oracle_rt["recycling_steps"] = args.oracle_recycling_steps
             oracle_cfg = WorkflowConfig(
-                engine=FoldingEngineSpec(model_source=args.oracle, runtime_args=oracle_rt),
+                engine=FoldingEngineSpec(
+                    model_source=args.oracle,
+                    runtime_args=oracle_rt,
+                ),
                 execution=ExecutionSpec(backend="inline", should_continue_on_error=True),
             )
             scorers["oracle"] = OracleScorerSpec(
-                provider=WorkflowOracle(oracle_cfg),
+                provider=WorkflowOracle(
+                    oracle_cfg,
+                    to_input=complex_request if is_all_atom_oracle else protein_request,
+                ),
                 score_response=design_refolding_metrics,
             )
 

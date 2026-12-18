@@ -41,6 +41,8 @@ class PairformerConfig(BaseConfig):
     # OpenFold-3 v0.5.0 builds the ending node's triangle bias from the
     # transposed pair representation; AlphaFold-2, Boltz and Protenix do not.
     tri_attn_transposed_bias: bool = False
+    # Pair-transition hidden width over ``token_z`` (OpenDDE's structural-token refiner uses 2).
+    pair_transition_factor: int = 4
     # Pad s/z/mask token dims to a multiple of 8 once before the owning
     # trunk's recycling/layer loop (bionemo_ir._torch.layers.token_padding).
     # TriangleMultiplicationNode's fused residual epilogue

@@ -38,7 +38,7 @@ from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
 from bionemo_ir.registry import ModelRegistry
 
 DEFAULT_INPUT = Path(__file__).resolve().parents[1] / "data" / "samples" / "monomers" / "T1031.json"
-DIFFUSION_MODELS = {"boltz-1", "boltz-2", "openfold3", "protenix-v2"}
+DIFFUSION_MODELS = {"boltz-1", "boltz-2", "opendde", "openfold3", "protenix-v2"}
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -112,7 +112,13 @@ def load_requests(path: Path) -> list[InputRequest]:
                     templates=_load_templates(polymer.get("templates"), path.parent),
                 )
             )
-        requests.append(InputRequest(input_id=entry["input_id"], polymers=polymers))
+        requests.append(
+            InputRequest(
+                input_id=entry["input_id"],
+                polymers=polymers,
+                distance_constraint=entry.get("distance_constraint"),
+            )
+        )
     return requests
 
 

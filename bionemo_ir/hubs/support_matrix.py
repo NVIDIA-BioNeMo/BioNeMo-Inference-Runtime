@@ -28,6 +28,7 @@ class FoldingSupportMatrix(_SupportMatrix):
     Boltz1 = "boltz-1"
     Boltz2 = "boltz-2"
     ProtenixV2 = "protenix-v2"
+    OpenDDE = "opendde"
     OpenFold2_FT2 = "openfold2_finetuning_2"
     OpenFold2_FT3 = "openfold2_finetuning_3"
     OpenFold2_FT4 = "openfold2_finetuning_4"

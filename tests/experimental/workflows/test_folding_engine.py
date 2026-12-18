@@ -341,7 +341,7 @@ def test_extras_json_handles_non_dict_mappings() -> None:
     assert encoded is not None and json.loads(encoded) == {"nested": {"a": 1}}
 
 
-@pytest.mark.parametrize("model", ["openfold3", "boltz-1", "boltz-2", "protenix-v2"])
+@pytest.mark.parametrize("model", ["openfold3", "boltz-1", "boltz-2", "protenix-v2", "opendde"])
 def test_a_folding_engine_spec_hands_the_ranking_to_the_postprocessor(model: str) -> None:
     from bionemo_ir.configs.base import EngineConfig
     from bionemo_ir.experimental.workflows.tasks.folding import FoldingEngineSpec

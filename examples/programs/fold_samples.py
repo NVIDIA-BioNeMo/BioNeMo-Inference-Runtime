@@ -20,7 +20,7 @@ Builds a folding workflow with the experimental ``build_workflow`` and runs one 
 - ``single_pass``: one forward per request with the request's own seed. The output is the same as
   ``examples/folding/run_demo.py`` writes for the same model, sample and seed.
 - ``best_of_n``: N forwards per request, each with its own sampling seed, keeping the member with the
-  best confidence. It needs a model that takes a sampling seed (Boltz-1, Boltz-2, OpenFold-3,
+  best confidence. It needs a model that takes a sampling seed (Boltz-1, Boltz-2, OpenDDE, OpenFold-3,
   Protenix); AlphaFold-2 and OpenFold-2 are deterministic and refuse it.
 
 Optional data collectors populate missing protein MSAs (ColabFold or NVIDIA MSA Search NIM) and
@@ -63,7 +63,7 @@ from bionemo_ir.experimental.workflows.tasks.folding.stages.configs import (
 from bionemo_ir.registry import ModelRegistry
 
 SAMPLES = Path(__file__).resolve().parents[1] / "data" / "samples"
-DIFFUSION_MODELS = {"boltz-1", "boltz-2", "openfold3", "protenix-v2"}
+DIFFUSION_MODELS = {"boltz-1", "boltz-2", "opendde", "openfold3", "protenix-v2"}
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -140,7 +140,13 @@ def load_requests(
             )
             for polymer in entry.get("polymers", [])
         ]
-        requests.append(InputRequest(input_id=entry["input_id"], polymers=polymers))
+        requests.append(
+            InputRequest(
+                input_id=entry["input_id"],
+                polymers=polymers,
+                distance_constraint=entry.get("distance_constraint"),
+            )
+        )
     return requests
 
 
@@ -197,6 +203,18 @@ def _has_missing_msa(requests: list[InputRequest], *, paired: bool) -> bool:
             if len({polymer["sequence"] for polymer in proteins}) >= 2:
                 return True
     return False
+
+
+def _validate_distance_constraints(requests: list[InputRequest], model_source: str) -> None:
+    """Reject requests carrying ``distance_constraint`` when ``model_source`` is not ``opendde``."""
+    if model_source == "opendde":
+        return
+    unsupported = [str(req.get("input_id")) for req in requests if req.get("distance_constraint") is not None]
+    if unsupported:
+        raise ValueError(
+            f"distance_constraint is only supported with --model-source opendde, not {model_source!r} "
+            f"(requests: {', '.join(unsupported)})"
+        )
 
 
 def _has_missing_templates(requests: list[InputRequest]) -> bool:
@@ -360,6 +378,7 @@ def main() -> None:
     input_ids = [request.get("input_id") for request in requests]
     if len(set(input_ids)) != len(input_ids):
         raise ValueError("Input files contain duplicate input_id values")
+    _validate_distance_constraints(requests, args.model_source)
     if (
         args.msa_collector != "none"
         and not args.drop_msas

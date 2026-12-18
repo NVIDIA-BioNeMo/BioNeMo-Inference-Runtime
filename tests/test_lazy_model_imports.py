@@ -30,11 +30,12 @@ import pytest
 
 import bionemo_ir
 
-MODELS = ("boltz1", "boltz2", "openfold2", "openfold3", "protenix", "rfproteina")
+MODELS = ("boltz1", "boltz2", "opendde", "openfold2", "openfold3", "protenix", "rfproteina")
 _PACKAGE_PARENT = Path(bionemo_ir.__file__).resolve().parent.parent
 
 # Boltz-1 reuses Boltz-2's MSA config, denoising graph policy and token vocabulary, and Boltz-2 converts its
 # Pairformer and diffusion transformer with Boltz-1's checkpoint mapping. The pair is one model family.
+# OpenDDE subclasses Protenix and shares its network modules and checkpoint converters.
 _MODEL_ALLOWED = {
     "boltz1": {
         "bionemo_ir.models.boltz2",
@@ -42,10 +43,39 @@ _MODEL_ALLOWED = {
         "bionemo_ir.models.boltz2.const",
     },
     "boltz2": {"bionemo_ir.models.boltz1", "bionemo_ir.models.boltz1.convert"},
+    "opendde": {
+        "bionemo_ir._torch.modules.protenix",
+        *(
+            f"bionemo_ir._torch.modules.protenix.{name}"
+            for name in (
+                "_common",
+                "atom_attention",
+                "confidence",
+                "diffusion",
+                "embedders",
+                "heads",
+                "summary",
+                "template",
+                "trunk",
+            )
+        ),
+        "bionemo_ir.models.protenix.config",
+        "bionemo_ir.models.protenix.convert",
+        "bionemo_ir.models.protenix.modeling",
+    },
 }
 
 # Pipelines another model's pipeline is built on. Boltz-1's data pipeline is Boltz-2's; Protenix shares Boltz-2's
-# atom vocabulary and OpenFold3's residue vocabulary and template selection.
+# atom vocabulary and OpenFold3's residue vocabulary and template selection; OpenDDE extends Protenix's pipeline.
+_PROTENIX_PIPELINE_ALLOWED = {
+    "bionemo_ir.models.boltz2",
+    "bionemo_ir.models.boltz2.const",
+    "bionemo_ir.models.openfold3",
+    "bionemo_ir.models.openfold3.const",
+    "bionemo_ir.models.openfold3.components",
+    "bionemo_ir.models.openfold3.components.common",
+    "bionemo_ir.models.openfold3.components.template_logic",
+}
 _PIPELINE_ALLOWED = {
     "boltz1": {
         "bionemo_ir.models.boltz2.components",
@@ -65,14 +95,23 @@ _PIPELINE_ALLOWED = {
             )
         ),
     },
-    "protenix": {
-        "bionemo_ir.models.boltz2",
-        "bionemo_ir.models.boltz2.const",
-        "bionemo_ir.models.openfold3",
-        "bionemo_ir.models.openfold3.const",
-        "bionemo_ir.models.openfold3.components",
-        "bionemo_ir.models.openfold3.components.common",
-        "bionemo_ir.models.openfold3.components.template_logic",
+    "protenix": _PROTENIX_PIPELINE_ALLOWED,
+    "opendde": {
+        *_PROTENIX_PIPELINE_ALLOWED,
+        "bionemo_ir.models.protenix.const",
+        "bionemo_ir.models.protenix.components",
+        *(
+            f"bionemo_ir.models.protenix.components.{name}"
+            for name in (
+                "feature_collators",
+                "feature_context",
+                "feature_generators",
+                "msa",
+                "postprocessor",
+                "structure",
+                "templates",
+            )
+        ),
     },
 }
 
@@ -126,6 +165,7 @@ def _unexpected(model: str, foreign: set[str]) -> list[str]:
     [
         ("boltz1", "Boltz1"),
         ("boltz2", "Boltz2"),
+        ("opendde", "OpenDDE"),
         ("openfold2", "OpenFold2"),
         ("openfold3", "OpenFold3"),
         ("protenix", "Protenix"),
@@ -149,6 +189,7 @@ def test_models_package_imports_no_model() -> None:
     [
         ("boltz1", "Boltz1Factory"),
         ("boltz2", "Boltz2Factory"),
+        ("opendde", "OpenDDEFactory"),
         ("openfold2", "OpenFold2Factory"),
         ("openfold2", "OpenFold2MultimerFactory"),
         ("openfold3", "OpenFold3Factory"),

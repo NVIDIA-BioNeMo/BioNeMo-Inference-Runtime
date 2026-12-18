@@ -332,10 +332,13 @@ class ParserUDF(StatefulStageUDF):
             label = input_id if input_id is not None else record_id
             raise ValueError(f"Input {label!r}: {e}" if label is not None else str(e)) from e
 
+        raw_distance_constraint = input.get("distance_constraint")
+        distance_constraint = numpy_to_dict(raw_distance_constraint) if raw_distance_constraint is not None else None
         return InputParsed(
             input_id=input_id,
             polymers=polymers_parsed,
             constraints=input.get("constraints"),
+            distance_constraint=distance_constraint,
         )
 
     async def udf_for_item(self, row: dict[str, Any]) -> dict[str, Any]:

@@ -161,6 +161,7 @@ class MetadataFile:
             locally only.
         filename: File name inside the repo.
         env: Environment variable for local override.
+        fallback_envs: Environment variables (and staged names) tried after ``env``.
         sha256: Expected SHA-256 digest for Hub downloads.
         prepare: Callable ``(downloaded_path, cache_dir) -> resolved_path``
             that transforms the raw download into whatever the model expects.
@@ -173,6 +174,7 @@ class MetadataFile:
     env: str
     sha256: str | None = None
     prepare: Callable[[str, Path], str] = field(default=_prepare_plain_file)
+    fallback_envs: tuple[str, ...] = ()
 
 
 HF_MODEL_METADATA: dict[str, list[MetadataFile]] = {
@@ -183,6 +185,16 @@ HF_MODEL_METADATA: dict[str, list[MetadataFile]] = {
             repo_id=None,
             filename="components.cif.rdkit_mol.pkl",
             env="BIOIR_PROTENIX_CCD_MOLS_PATH",
+        ),
+    ],
+    # OpenDDE shares Protenix's CCD conformer pickle; BIOIR_OPENDDE_* overrides, else falls back.
+    SupMat.OpenDDE: [
+        MetadataFile(
+            metadata_key="ccd_mols_path",
+            repo_id=None,
+            filename="components.cif.rdkit_mol.pkl",
+            env="BIOIR_OPENDDE_CCD_MOLS_PATH",
+            fallback_envs=("BIOIR_PROTENIX_CCD_MOLS_PATH",),
         ),
     ],
     SupMat.Boltz1: [
@@ -282,22 +294,26 @@ def load_metadata(
 
     metadata: dict[str, Any] = {}
     for meta_file in HF_MODEL_METADATA[model_name]:
-        local_path = resolve_from_env(meta_file.env)
+        envs = (meta_file.env, *meta_file.fallback_envs)
+        env, local_path = next(
+            ((env, path) for env in envs if (path := resolve_from_env(env)) is not None), (meta_file.env, None)
+        )
         if local_path is not None:
-            logger.info(f"Using local {meta_file.metadata_key} from env {meta_file.env}: {local_path}")
+            logger.info(f"Using local {meta_file.metadata_key} from env {env}: {local_path}")
             metadata[meta_file.metadata_key] = local_path
             continue
 
         # Fall back to an asset staged in the local cache before giving up
         # to the HuggingFace hub.
-        staged = resolve_cached_metadata(meta_file.env)
+        staged = next((path for env in envs if (path := resolve_cached_metadata(env)) is not None), None)
         if staged is not None:
             logger.info(f"Using staged local {meta_file.metadata_key} for {model_name}: {staged}")
             metadata[meta_file.metadata_key] = staged
             continue
 
         if meta_file.repo_id is None:
-            raise FileNotFoundError(f"{model_name} metadata {meta_file.filename} missing: set {meta_file.env}")
+            env_hint = " or ".join(envs)
+            raise FileNotFoundError(f"{model_name} metadata {meta_file.filename} missing: set {env_hint}")
 
         logger.info(f"Downloading {meta_file.metadata_key} from {meta_file.repo_id}/{meta_file.filename}")
         downloaded = download_hf_file(

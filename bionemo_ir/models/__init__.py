@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from .boltz1 import Boltz1
     from .boltz2 import Boltz2
     from .boltz2_affinity import Boltz2Affinity
+    from .opendde import OpenDDE
     from .openfold2 import OpenFold2
     from .openfold3 import OpenFold3
     from .rfproteina import RFProteina
@@ -35,6 +36,7 @@ _EXPORTS = {
     "Boltz1": ".boltz1",
     "Boltz2": ".boltz2",
     "Boltz2Affinity": ".boltz2_affinity",
+    "OpenDDE": ".opendde",
     "OpenFold2": ".openfold2",
     "OpenFold3": ".openfold3",
     "RFProteina": ".rfproteina",
@@ -44,6 +46,7 @@ __all__ = [
     "Boltz1",
     "Boltz2",
     "Boltz2Affinity",
+    "OpenDDE",
     "OpenFold2",
     "OpenFold3",
     "RFProteina",

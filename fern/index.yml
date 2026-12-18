@@ -34,6 +34,9 @@ navigation:
           - page: RFProteína Architecture
             path: ../docs/ref/rfproteina.md
             slug: rfproteina
+          - page: OpenDDE
+            path: ../docs/ref/opendde.md
+            slug: opendde
           - page: Support Matrix
             path: ../docs/ref/support-matrix.md
           - page: Model Weights

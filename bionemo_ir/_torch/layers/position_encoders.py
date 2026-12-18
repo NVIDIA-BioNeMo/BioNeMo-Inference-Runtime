@@ -235,18 +235,21 @@ class RelativePositionEncoder(nn.Module):
             return self.linear(relp.to(self.linear.weight.dtype))
 
         # Fast path: fused Triton kernel avoids the [B,N,N,C_in] intermediate.
-        # Requires CUDA, float32 weights, and no cyclic positional encoding.
+        # Requires CUDA, float32 weights, no cyclic positional encoding, and a
+        # power-of-two output width (``tl.arange(0, C_out)`` in the kernel).
         weight = self.linear.weight
+        C_out = weight.shape[0]
         can_fuse = (
             asym_id is not None
             and asym_id.is_cuda
             and asym_id.ndim == 2
             and weight.dtype == torch.float32
             and cyclic_period is None
+            and C_out > 0
+            and (C_out & (C_out - 1)) == 0
         )
         if can_fuse:
             B, N = asym_id.shape
-            C_out = weight.shape[0]
             z = torch.zeros(B, N, N, C_out, dtype=torch.float32, device=asym_id.device)
             fused_relpos_embed(
                 z,

@@ -122,7 +122,18 @@ class BondFeatureGenerator(FeatureGeneratorBase):
 
 def token_frames(atoms: struc.AtomArray, tokens: list[dict], positions: np.ndarray) -> torch.Tensor:
     """Flag tokens with a valid polymer backbone or nearest-neighbor ligand frame."""
-    valid = []
+    return token_frame_atoms(atoms, tokens, positions)[0]
+
+
+def token_frame_atoms(
+    atoms: struc.AtomArray, tokens: list[dict], positions: np.ndarray
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Frame validity ``[N_token]`` and frame atoms ``[N_token, 3]`` (a, b, c), as the release's ``get_token_frame``.
+
+    A polymer token without its three backbone atoms has frame ``[-1, -1, -1]``; a ligand token keeps its
+    nearest-neighbor atoms even when the frame is invalid, and ``[-1, center, -1]`` below three group atoms.
+    """
+    valid, frames = [], []
     groups: dict[int, tuple[np.ndarray, np.ndarray | None]] = {}
     for token in tokens:
         indices, center = token["atoms"], token["center"]
@@ -131,6 +142,7 @@ def token_frames(atoms: struc.AtomArray, tokens: list[dict], positions: np.ndarr
             lookup = {atoms.atom_name[i]: i for i in indices}
             frame = [lookup.get(n, -1) for n in labels]
             keep = -1 not in frame
+            frame = frame if keep else [-1, -1, -1]
         else:
             uid = atoms.ref_space_uid[center]
             if uid not in groups:
@@ -151,11 +163,14 @@ def token_frames(atoms: struc.AtomArray, tokens: list[dict], positions: np.ndarr
                     atoms.ref_mask[frame].all() and not np.isclose(nv, 0) and not np.isclose(nw, 0) and 25 < angle < 155
                 )
         valid.append(int(keep))
-    return torch.tensor(valid)
+        frames.append(frame)
+    return torch.tensor(valid), torch.tensor(frames, dtype=torch.int64).reshape(-1, 3)
 
 
 class ReferenceFeatureGenerator(FeatureGeneratorBase):
     """Augment cached reference conformers with request-local randomness."""
+
+    include_frame_atoms: bool = False
 
     def __call__(self, batch: dict, context: dict) -> dict:
         structure = structure_context(context)
@@ -169,8 +184,8 @@ class ReferenceFeatureGenerator(FeatureGeneratorBase):
             translation = rng.uniform(-1, 1, 3)
             rotation = _random_rotation_matrix(rng)
             positions[start:stop] = (centered + translation) @ rotation.T
-        frames = token_frames(atoms, structure["tokens"], positions)
-        return {
+        frames, frame_atom_index = token_frame_atoms(atoms, structure["tokens"], positions)
+        features = {
             "ref_pos": torch.as_tensor(positions, dtype=torch.float32),
             "ref_mask": torch.as_tensor(atoms.ref_mask),
             "ref_charge": torch.as_tensor(atoms.ref_charge),
@@ -179,3 +194,6 @@ class ReferenceFeatureGenerator(FeatureGeneratorBase):
             "ref_space_uid": torch.as_tensor(atoms.ref_space_uid),
             "has_frame": frames,
         }
+        if self.include_frame_atoms:
+            features["frame_atom_index"] = frame_atom_index
+        return features

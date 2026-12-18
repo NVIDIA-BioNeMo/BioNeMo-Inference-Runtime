@@ -246,6 +246,7 @@ def convert_constraint_embedder_torch(config: BaseConfig, weights: dict, prefix:
         (config.pocket_enable, "pocket_z_embedder"),
         (config.contact_enable, "contact_z_embedder"),
         (config.contact_atom_enable, "contact_atom_z_embedder"),
+        (config.distance_enable, "distance_z_embedder"),
     )
     for is_enabled, name in enabled:
         if is_enabled:
@@ -397,7 +398,7 @@ def convert_pairformer_stack_torch(config: BaseConfig, weights: dict, prefix: st
     for i in range(config.num_blocks):
         src_blk = _join(prefix, f"blocks.{i}")
         layer = f"layers.{i}"
-        _convert_pair_path(weights, src_blk, layer, out, dtype_str, config.token_z * 4)
+        _convert_pair_path(weights, src_blk, layer, out, dtype_str, config.token_z * config.pair_transition_factor)
         _convert_pairformer_single_path(weights, src_blk, layer, out, dtype)
     return out
 
@@ -516,7 +517,7 @@ def convert_msa_module_torch(config: BaseConfig, weights: dict, prefix: str = "m
         src_blk = _join(prefix, f"blocks.{i}")
         tgt = f"msa_stack.blocks.{i}"
         _convert_opm(weights, f"{src_blk}.outer_product_mean_msa", f"{tgt}.outer_product_mean", out, dtype)
-        if i != config.no_blocks - 1:  # non-last block keeps the MSA sublayers
+        if i != config.no_blocks - 1 or not config.opm_first:  # last block keeps MSA sublayers when OPM follows
             _convert_msa_pwa(
                 weights, f"{src_blk}.msa_stack.msa_pair_weighted_averaging", f"{tgt}.msa_att_row", out, dtype
             )
@@ -566,9 +567,15 @@ def convert_diffusion_conditioning_torch(
     out["relpe.linear.weight"] = weights[_join(prefix, "relpe.linear_no_bias.weight")].to(dtype)
 
     # Scale-only LayerNorms + bias-free projections (identical names).
-    for ln in ("layernorm_z", "layernorm_s", "layernorm_n"):
+    extra = ("z_trunk",) if config.c_z_trunk is not None else ()
+    for ln in ("layernorm_z", "layernorm_s", "layernorm_n", *(f"layernorm_{k}" for k in extra)):
         out[f"{ln}.weight"] = weights[_join(prefix, f"{ln}.weight")].to(dtype)
-    for lin in ("linear_no_bias_z", "linear_no_bias_s", "linear_no_bias_n"):
+    for lin in (
+        "linear_no_bias_z",
+        "linear_no_bias_s",
+        "linear_no_bias_n",
+        *(f"linear_no_bias_{k}" for k in extra),
+    ):
         out[f"{lin}.weight"] = weights[_join(prefix, f"{lin}.weight")].to(dtype)
 
     # FourierEmbedding: OSS frozen vectors w / b -> Linear(1, c) proj.

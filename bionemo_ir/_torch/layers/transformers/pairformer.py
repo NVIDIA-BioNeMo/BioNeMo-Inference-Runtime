@@ -260,6 +260,7 @@ class PairformerLayerV1(nn.Module):
         )
         if not self.no_update_s:
             mask_bias = precomputed_single_masks.mask_bias if precomputed_single_masks else None
+            extra_bias = kwargs.get("extra_attn_bias")
             s = s + self.attention(
                 s,
                 z,
@@ -268,6 +269,7 @@ class PairformerLayerV1(nn.Module):
                 mask_bias=mask_bias,
                 buffers=buffers,
                 projection_stream=projection_stream,
+                **({} if extra_bias is None else {"extra_bias": extra_bias}),
             )
             # ``s + attention`` above is a fresh tensor, so update it in place.
             s = self.transition_s(s, residual=True, inplace=True)
@@ -403,6 +405,8 @@ class PairformerLayerV2(PairformerLayerV1):
         buffers: PreallocatedBuffers | None = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        if kwargs.get("extra_attn_bias") is not None:
+            raise NotImplementedError("PairformerLayerV2 does not take extra_attn_bias")
         z = self._transform_z(
             z,
             pair_mask,
@@ -471,6 +475,7 @@ class PairformerModule(nn.Module):
                     trimul_mean_normalization=getattr(config, "trimul_mean_normalization", False),
                     s_path_dtype=config.s_path_dtype,
                     tri_attn_transposed_bias=config.tri_attn_transposed_bias,
+                    pair_transition_factor=getattr(config, "pair_transition_factor", 4),
                 )
             )
         self.pair_mask_left_aligned = self.layers[0].pair_mask_left_aligned
@@ -516,6 +521,7 @@ class PairformerModule(nn.Module):
             enabled=self.pair_mask_left_aligned,
         )
         inplace_safe = bool(kwargs.get("inplace_safe", False))
+        extra_attn_bias = kwargs.get("extra_attn_bias")
         for layer in self.layers:
             s, z = layer(
                 s,
@@ -528,5 +534,6 @@ class PairformerModule(nn.Module):
                 precomputed_single_masks=precomputed_single,
                 buffers=buffers,
                 inplace_safe=inplace_safe,
+                extra_attn_bias=extra_attn_bias,
             )
         return s, z

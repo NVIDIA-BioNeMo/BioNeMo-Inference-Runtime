@@ -1197,3 +1197,79 @@ def test_a_stated_none_centering_means_the_default_rather_than_an_error() -> Non
     assert factory.get_featurizer(runtime_args={}).centering == "residue_weighted"
     assert factory.get_featurizer(runtime_args=None).centering == "residue_weighted"
     assert factory.get_featurizer(runtime_args={"centering": "atom_mean"}).centering == "atom_mean"
+
+
+def test_compute_refolding_metrics_reports_ppi_binder_target_aligned_motif_and_ipae() -> None:
+    import io
+    import json
+
+    from biotite.structure.io import pdbx
+
+    from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure
+    from bionemo_ir.data.schemas import OracleResponse, OracleStatus
+    from bionemo_ir.experimental.workflows import Candidate
+    from bionemo_ir.experimental.workflows.tasks.design.metrics import to_atom_array
+
+    data_dir = Path(__file__).resolve().parent / "data"
+
+    # 1) Multi-chain PPI: shift binder (chain A) by +4.0 A relative to target (chain B)
+    ppi_des = read_annotated_structure(data_dir / "ppi_bb_only_trka_generated.cif.zst")
+    ppi_ref = to_atom_array(ppi_des, include_bonds=False).copy()
+    ppi_ref.coord[ppi_ref.chain_id == "A"] += np.array([4.0, 0.0, 0.0])
+    ppi_metrics = compute_refolding_metrics(ppi_des, ppi_ref)
+    assert ppi_metrics["sc_binder_ca_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert ppi_metrics["sc_binder_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert ppi_metrics["sc_target_aligned_binder_ca_rmsd"] == pytest.approx(4.0, abs=1e-3)
+    assert ppi_metrics["sc_target_aligned_binder_backbone_rmsd"] == pytest.approx(4.0, abs=1e-3)
+    assert "sc_motif_ca_rmsd" not in ppi_metrics
+
+    # 2) Motif scaffold: perturb unconditioned scaffold, keep conditioned motif exact
+    from bionemo_ir.experimental.workflows.tasks.design import condition_metrics
+
+    motif_des = read_annotated_structure(data_dir / "motif_indexed_1qjg_generated.cif.zst")
+    motif_ref = to_atom_array(motif_des, include_bonds=False).copy()
+    is_motif = np.asarray(
+        condition_metrics.coordinate_conditioned_mask(condition_metrics.annotation_view(motif_des)),
+        dtype=bool,
+    )
+    assert 0 < int(is_motif.sum()) < len(is_motif)
+    motif_ref.coord[~is_motif] += np.array([3.0, -2.0, 1.0])
+    motif_metrics = compute_refolding_metrics(motif_des, motif_ref)
+    assert motif_metrics["sc_motif_ca_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert motif_metrics["sc_motif_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert motif_metrics["sc_ca_rmsd"] > 0.2
+
+    # 3) Protein + ligand: fallback still computes protein scRMSD even if ligand residue is absent in refold
+    sam_des = read_annotated_structure(data_dir / "sm_binder_sam_generated.cif.zst")
+    sam_ref_protein_only = to_atom_array(sam_des, include_bonds=False)
+    sam_ref_protein_only = sam_ref_protein_only[~sam_ref_protein_only.hetero]
+    sam_metrics = compute_refolding_metrics(sam_des, sam_ref_protein_only)
+    assert sam_metrics["sc_ca_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert sam_metrics["sc_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)
+
+    # 4) Interface PAE (ipae / min_ipae) on protein + SAM ligand (polymer residue + heavy ligand atom tokens)
+    sam_full = to_atom_array(sam_des, include_bonds=False)
+    cif_file = pdbx.CIFFile()
+    pdbx.set_structure(cif_file, sam_full)
+    buf = io.StringIO()
+    cif_file.write(buf)
+    cif_text = buf.getvalue()
+
+    n_prot_res = len(set(sam_full.res_id[~sam_full.hetero].tolist()))
+    n_lig_heavy = int((sam_full.hetero & (sam_full.element != "H")).sum())
+    n_tokens = n_prot_res + n_lig_heavy
+    pae = np.full((n_tokens, n_tokens), 2.0, dtype=np.float64)
+    pae[:n_prot_res, n_prot_res:] = 7.5
+    pae[n_prot_res:, :n_prot_res] = 7.5
+    pae[0, n_prot_res] = 3.25
+    response = OracleResponse(
+        request_id="sam_0",
+        status=OracleStatus.OK,
+        metrics={"plddt_mean": 0.85, "plddt_max": 0.95},
+        output={"format": "cif", "output_raw": cif_text, "scores": json.dumps({"pae": pae.tolist()})},
+    )
+    extra = design_refolding_metrics(Candidate("sam_0", payload={"structure": sam_des}), response)
+    assert extra["plddt_0_100"] == pytest.approx(85.0)
+    assert extra["min_ipae"] == pytest.approx(3.25)
+    assert 3.25 < extra["ipae"] < 7.5
+    assert extra["sc_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)

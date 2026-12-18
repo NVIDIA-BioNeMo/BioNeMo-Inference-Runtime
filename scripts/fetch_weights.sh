@@ -54,7 +54,7 @@ NGC_TEAM="${BIOIR_NGC_TEAM:-}"
 # under --source public each file has its own URL in PUBLIC_URLS. A fetch pulls
 # only the files the active target needs — naming a family activates all of its
 # rows, naming a single weight activates just that one.
-FAMILIES=("alphafold2" "boltz" "openfold2" "openfold3" "protenix" "rfproteina")
+FAMILIES=("alphafold2" "boltz" "opendde" "openfold2" "openfold3" "protenix" "rfproteina")
 
 # One row per checkpoint file: "<family>|<filename>|<probe_dir>|<env_var>".
 #   family    — which FAMILIES model the file belongs to.
@@ -86,6 +86,7 @@ WEIGHTS=(
   "openfold2|finetuning_ptm_1.pt|openfold2_ptm_1|OPENFOLD2_PTM_1_CKPT"
   "openfold2|finetuning_ptm_2.pt|openfold2_ptm_2|OPENFOLD2_PTM_2_CKPT"
   "openfold3|of3-p2-155k.pt|openfold3|OPENFOLD3_CKPT"
+  "opendde|opendde_v2.pt|opendde|OPENDDE_CKPT"
   "protenix|protenix-v2.pt|protenix-v2|PROTENIX_V2_CKPT"
   "rfproteina|rfd4_proteina_flow-ema.ckpt|rfproteina|RFPROTEINA_LDM_CKPT"
   "rfproteina|rfd4_proteina_ae-ema.ckpt|rfproteina-ae|RFPROTEINA_AE_CKPT"

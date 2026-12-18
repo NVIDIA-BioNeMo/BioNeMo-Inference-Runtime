@@ -43,6 +43,7 @@ this software and the retrieved materials at your own risk.
 | OpenFold2  | every `openfold2_*` key                 | `nz/OpenFold`                | `finetuning_*.pt` (incl. `no_templ` / `ptm`) |
 | OpenFold3  | `openfold3`                             | `OpenFold/OpenFold3`         | `checkpoints/of3-p2-155k.pt`                 |
 | Protenix   | `protenix-v2`                           | none                         | local file only                              |
+| OpenDDE    | `opendde`                               | none                         | local file only (`OPENDDE_CKPT`)             |
 | AlphaFold2 | `alphafold2_*`, `alphafold2_multimer_*` | none                         | local file only                              |
 
 - **OpenFold2 Hub downloads come from a third-party mirror.** `nz/OpenFold` is
@@ -93,13 +94,14 @@ reports what already resolves.
 What the public source covers, per family — the per-file list is the
 `PUBLIC_URLS` table in the script, not restated here to avoid drift:
 
-| Family     | Source                                          | Licence     |
-| ---------- | ----------------------------------------------- | ----------- |
-| OpenFold2  | `openfold.s3.amazonaws.com`                     | CC BY 4.0   |
-| Boltz      | HuggingFace `boltz-community`, plus metadata    | MIT         |
-| OpenFold3  | HuggingFace `OpenFold/OpenFold3` (**gated**)    | Apache-2.0  |
-| Protenix   | none; stage your own file                       | Proprietary |
-| AlphaFold2 | stage monomer `.npz` or converted `.pt` weights | CC BY 4.0   |
+| Family     | Source                                          | Licence                      |
+| ---------- | ----------------------------------------------- | ---------------------------- |
+| OpenFold2  | `openfold.s3.amazonaws.com`                     | CC BY 4.0                    |
+| Boltz      | HuggingFace `boltz-community`, plus metadata    | MIT                          |
+| OpenFold3  | HuggingFace `OpenFold/OpenFold3` (**gated**)    | Apache-2.0                   |
+| Protenix   | none; stage your own file                       | Proprietary                  |
+| OpenDDE    | none; stage your own file                       | OpenDDE-v2 Community License |
+| AlphaFold2 | stage monomer `.npz` or converted `.pt` weights | CC BY 4.0                    |
 
 Downloads are resumable and skipped when already present. Hugging Face URLs
 name the same commits as `HF_REVISIONS`, and every file is checked against its
@@ -178,12 +180,13 @@ vars they are **not** validated — a bad path fails later inside the model.
 
 Local and Hub paths use the same family handlers:
 
-| Family                 | Handling                                                                 |
-| ---------------------- | ------------------------------------------------------------------------ |
-| Boltz-1/2              | `torch.load` under `safe_globals` (omegaconf), then `["state_dict"]`     |
-| OpenFold3              | `torch.load` under `safe_globals`, then `["ema"]["params"]` when present |
-| Protenix               | `torch.load`, then `["model"]`, strip a leading `module.` prefix         |
-| OpenFold2 / AlphaFold2 | `torch.load(weights_only=True)` or `.npz` for AlphaFold2 monomers        |
+| Family                 | Handling                                                                                        |
+| ---------------------- | ----------------------------------------------------------------------------------------------- |
+| Boltz-1/2              | `torch.load` under `safe_globals` (omegaconf), then `["state_dict"]`                            |
+| OpenFold3              | `torch.load` under `safe_globals`, then `["ema"]["params"]` when present                        |
+| Protenix               | `torch.load`, then `["model"]`, strip a leading `module.` prefix                                |
+| OpenDDE                | `torch.load`, `format_version == 2` (`"ema_model"` / `"model"`) or `["model"]`, strip `module.` |
+| OpenFold2 / AlphaFold2 | `torch.load(weights_only=True)` or `.npz` for AlphaFold2 monomers                               |
 
 After load, each family's `convert.py` remaps upstream names — refer to
 [architecture][architecture].
@@ -275,7 +278,9 @@ creates them. Workers then load only the components a request uses.
 pickle whose SHA-256 differs from the v2.0.0 release (`PROTENIX_MOLS_SHA256` in
 `hubs/metadata.py`) still loads but logs a warning, since a different pickle
 changes ligand features. The pickle and each component file load through the
-same restricted unpickler as the Boltz molecules.
+same restricted unpickler as the Boltz molecules. OpenDDE uses the same pickle:
+it checks `BIOIR_OPENDDE_CCD_MOLS_PATH` first, then falls back to
+`BIOIR_PROTENIX_CCD_MOLS_PATH`.
 
 ## AlphaFold2 Parameters
 

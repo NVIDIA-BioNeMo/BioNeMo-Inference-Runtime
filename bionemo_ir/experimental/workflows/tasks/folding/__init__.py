@@ -38,6 +38,7 @@ _EXPORTS = {
     "FoldingEngineSpec": ".adapter",
     "FoldingStagesSpec": ".adapter",
     "WorkflowOracle": ".oracle",
+    "complex_request": ".oracle",
     "protein_request": ".oracle",
 }
 

@@ -272,6 +272,12 @@ def _has_multiple_chains(chain_id: np.ndarray) -> bool:
     return len(chain_id) >= 2 and not bool((chain_id == chain_id[0]).all())
 
 
+def _superimpose_transform(fixed: np.ndarray, mobile: np.ndarray) -> Any:
+    """Return the Kabsch transformation aligning ``mobile`` onto ``fixed`` across biotite 1.x and 2.x."""
+    result = superimpose(fixed, mobile)
+    return result[1] if isinstance(result, tuple) else result
+
+
 def _superimposed(fixed: np.ndarray, mobile: np.ndarray) -> np.ndarray:
     """``mobile`` rotated and translated onto ``fixed``.
 
@@ -1543,22 +1549,31 @@ def _load_refolded_atom_array(response: OracleResponse) -> AtomArray | None:
     return None
 
 
-def compute_refolding_metrics(
-    designed: AnnotatedStructure | AtomArray,
-    refolded: AnnotatedStructure | AtomArray,
+def _with_condition_annotations(structure: AnnotatedStructure | AtomArray) -> AtomArray:
+    """Convert ``structure`` to an ``AtomArray``, preserving 1D conditioning annotations."""
+    atoms = _as_atom_array(structure, include_bonds=False)
+    if isinstance(structure, AnnotatedStructure):
+        for name, value in structure.annotations.items():
+            if (
+                name.startswith("condition_") or name in ("_is_seq_conditioned", "_is_crd_conditioned")
+            ) and value.ndim == 1:
+                atoms.set_annotation(name, value)
+    return atoms
+
+
+def _kabsch_subset_rmsds(
+    des_arr: AtomArray,
+    des_starts: np.ndarray,
+    des_stops: np.ndarray,
+    ref_arr: AtomArray,
+    ref_starts: np.ndarray,
+    ref_stops: np.ndarray,
+    indices: np.ndarray,
+    ca_key: str,
+    bb_key: str,
 ) -> dict[str, float]:
-    """Compute Kabsch-aligned self-consistency CA and backbone RMSDs between designed and refolded structures."""
-    des_arr = _as_atom_array(designed, include_bonds=False)
-    ref_arr = _as_atom_array(refolded, include_bonds=False)
-    des_starts = _atom_array_residue_starts(des_arr)
-    ref_starts = _atom_array_residue_starts(ref_arr)
-    if len(des_starts) == 0 or len(des_starts) != len(ref_starts):
-        return {}
-    des_stops = np.append(des_starts[1:], des_arr.array_length())
-    ref_stops = np.append(ref_starts[1:], ref_arr.array_length())
-    indices = np.arange(len(des_starts), dtype=np.int64)
     out: dict[str, float] = {}
-    for key, atom_filter in (("sc_ca_rmsd", frozenset({"CA"})), ("sc_backbone_rmsd", _BACKBONE_ATOMS)):
+    for key, atom_filter in ((ca_key, frozenset({"CA"})), (bb_key, _BACKBONE_ATOMS)):
         d_xyz, r_xyz = _common_atom_coords(
             des_arr,
             des_starts,
@@ -1575,9 +1590,207 @@ def compute_refolding_metrics(
     return out
 
 
+def _coordinate_conditioned_atom_mask(atoms: AtomArray) -> np.ndarray | None:
+    cats = set(atoms.get_annotation_categories())
+    if "_is_crd_conditioned" in cats:
+        return np.asarray(atoms.get_annotation("_is_crd_conditioned"), dtype=bool)
+    if not cats.isdisjoint({"condition_coordinate_1_atom", "condition_CoordinateGroup_1_atom"}):
+        return np.asarray(
+            condition_metrics.coordinate_conditioned_mask(condition_metrics.annotation_view(atoms)),
+            dtype=bool,
+        )
+    return None
+
+
+def _refolded_token_chains(refolded: AtomArray, n_tokens: int) -> np.ndarray | None:
+    """Map PAE token indices to chain IDs (1 token/polymer residue + 1 token/heavy ligand atom)."""
+    starts = _atom_array_residue_starts(refolded)
+    if len(starts) == 0:
+        return None
+    stops = np.append(starts[1:], refolded.array_length())
+    chain_col = np.asarray(refolded.chain_id, dtype=str)
+    hetero_col = np.asarray(refolded.hetero, dtype=bool)
+    elem_col = np.asarray(refolded.element, dtype=str)
+
+    all_atom_tokens: list[str] = []
+    for start, stop in zip(starts.tolist(), stops.tolist(), strict=True):
+        if not hetero_col[start]:
+            all_atom_tokens.append(str(chain_col[start]))
+        else:
+            for a_i in range(start, stop):
+                if str(elem_col[a_i]).strip().upper() != "H":
+                    all_atom_tokens.append(str(chain_col[a_i]))
+    if len(all_atom_tokens) == n_tokens:
+        return np.asarray(all_atom_tokens, dtype=str)
+    if len(starts) == n_tokens:
+        return chain_col[starts]
+    return None
+
+
+def _interface_pae_metrics(refolded: AtomArray, scores: Mapping[str, Any] | None) -> dict[str, float]:
+    """Compute mean and minimum inter-chain PAE (``ipae``, ``min_ipae``) for multi-chain refolds."""
+    if not _has_multiple_chains(np.asarray(refolded.chain_id, dtype=str)):
+        return {}
+    if not isinstance(scores, Mapping) or scores.get("pae") is None:
+        return {}
+    pae = np.asarray(scores["pae"], dtype=np.float64)
+    if pae.ndim != 2 or pae.shape[0] != pae.shape[1] or pae.shape[0] < 2:
+        return {}
+    token_chains = _refolded_token_chains(refolded, pae.shape[0])
+    if token_chains is None or not _has_multiple_chains(token_chains):
+        return {}
+    inter_mask = token_chains[:, None] != token_chains[None, :]
+    vals = pae[inter_mask]
+    vals = vals[np.isfinite(vals)]
+    if vals.size == 0:
+        return {}
+    return {
+        "ipae": float(np.mean(vals)),
+        "min_ipae": float(np.min(vals)),
+    }
+
+
+def compute_refolding_metrics(
+    designed: AnnotatedStructure | AtomArray,
+    refolded: AnnotatedStructure | AtomArray,
+) -> dict[str, float]:
+    """Compute self-consistency CA/backbone RMSDs between designed and refolded structures.
+
+    In addition to whole-complex ``sc_ca_rmsd`` and ``sc_backbone_rmsd``, reports:
+    - ``sc_binder_ca_rmsd`` / ``sc_binder_backbone_rmsd`` and
+      ``sc_target_aligned_binder_ca_rmsd`` / ``sc_target_aligned_binder_backbone_rmsd`` for
+      multi-chain protein complexes (using the designed chain of interest as binder).
+    - ``sc_motif_ca_rmsd`` / ``sc_motif_backbone_rmsd`` when a proper subset of residues on the
+      designed chain carries coordinate conditioning (motif scaffolding).
+    """
+    des_arr = _with_condition_annotations(designed)
+    ref_arr = _as_atom_array(refolded, include_bonds=False)
+    des_starts = _atom_array_residue_starts(des_arr)
+    ref_starts = _atom_array_residue_starts(ref_arr)
+    if len(des_starts) != len(ref_starts):
+        # Complexes with small-molecule ligands can differ in hetero residue tokenization between
+        # design and refold; fall back to aligning non-hetero polymer residues.
+        des_poly = des_arr[~np.asarray(des_arr.hetero, dtype=bool)]
+        ref_poly = ref_arr[~np.asarray(ref_arr.hetero, dtype=bool)]
+        des_starts = _atom_array_residue_starts(des_poly)
+        ref_starts = _atom_array_residue_starts(ref_poly)
+        if len(des_starts) == 0 or len(des_starts) != len(ref_starts):
+            return {}
+        des_arr, ref_arr = des_poly, ref_poly
+    if len(des_starts) == 0:
+        return {}
+
+    des_stops = np.append(des_starts[1:], des_arr.array_length())
+    ref_stops = np.append(ref_starts[1:], ref_arr.array_length())
+    indices = np.arange(len(des_starts), dtype=np.int64)
+    out = _kabsch_subset_rmsds(
+        des_arr,
+        des_starts,
+        des_stops,
+        ref_arr,
+        ref_starts,
+        ref_stops,
+        indices,
+        "sc_ca_rmsd",
+        "sc_backbone_rmsd",
+    )
+
+    des_res_chains = np.asarray(des_arr.chain_id[des_starts], dtype=str)
+    des_res_names = np.asarray(des_arr.res_name[des_starts], dtype=str)
+    des_res_hetero = np.asarray(des_arr.hetero[des_starts], dtype=bool)
+    protein_mask = (~des_res_hetero) & np.isin(des_res_names, list(_STANDARD_AA_SET))
+    protein_chains = sorted(set(des_res_chains[protein_mask].tolist()))
+
+    coi = _chain_of_interest(des_arr) if protein_chains else None
+    if len(protein_chains) >= 2 and coi is not None:
+        binder_indices = np.flatnonzero(protein_mask & (des_res_chains == coi))
+        target_indices = np.flatnonzero(protein_mask & (des_res_chains != coi))
+        if len(binder_indices) > 0:
+            out.update(
+                _kabsch_subset_rmsds(
+                    des_arr,
+                    des_starts,
+                    des_stops,
+                    ref_arr,
+                    ref_starts,
+                    ref_stops,
+                    binder_indices,
+                    "sc_binder_ca_rmsd",
+                    "sc_binder_backbone_rmsd",
+                )
+            )
+        if len(binder_indices) > 0 and len(target_indices) > 0:
+            for key, atom_filter in (
+                ("sc_target_aligned_binder_ca_rmsd", frozenset({"CA"})),
+                ("sc_target_aligned_binder_backbone_rmsd", _BACKBONE_ATOMS),
+            ):
+                d_tgt, r_tgt = _common_atom_coords(
+                    des_arr,
+                    des_starts,
+                    des_stops,
+                    ref_arr,
+                    ref_starts,
+                    ref_stops,
+                    target_indices,
+                    atom_filter=atom_filter,
+                )
+                d_bnd, r_bnd = _common_atom_coords(
+                    des_arr,
+                    des_starts,
+                    des_stops,
+                    ref_arr,
+                    ref_starts,
+                    ref_stops,
+                    binder_indices,
+                    atom_filter=atom_filter,
+                )
+                if len(d_tgt) >= 3 and len(d_bnd) >= 1:
+                    tf = _superimpose_transform(r_tgt, d_tgt)
+                    out[key] = float(rmsd(r_bnd, tf.apply(d_bnd)))
+
+    if coi is not None:
+        crd_cond = _coordinate_conditioned_atom_mask(des_arr)
+        if crd_cond is not None and crd_cond.any():
+            coi_protein = protein_mask & (des_res_chains == coi)
+            res_crd_cond = np.array(
+                [bool(crd_cond[s:e].any()) for s, e in zip(des_starts.tolist(), des_stops.tolist(), strict=True)],
+                dtype=bool,
+            )
+            motif_on_coi = coi_protein & res_crd_cond
+            n_motif = int(motif_on_coi.sum())
+            if 0 < n_motif < int(coi_protein.sum()):
+                out.update(
+                    _kabsch_subset_rmsds(
+                        des_arr,
+                        des_starts,
+                        des_stops,
+                        ref_arr,
+                        ref_starts,
+                        ref_stops,
+                        np.flatnonzero(motif_on_coi),
+                        "sc_motif_ca_rmsd",
+                        "sc_motif_backbone_rmsd",
+                    )
+                )
+
+    return out
+
+
 def design_refolding_metrics(candidate: Candidate, response: OracleResponse) -> dict[str, float]:
-    """Callback for :class:`OracleScorer` extracting normalized pLDDT and self-consistency RMSDs."""
+    """Callback for :class:`OracleScorer` extracting normalized pLDDT, interface PAE, and self-consistency RMSDs."""
     extra: dict[str, float] = {}
+    parsed_scores: Mapping[str, Any] | None = None
+
+    def _scores() -> Mapping[str, Any] | None:
+        nonlocal parsed_scores
+        if parsed_scores is not None:
+            return parsed_scores
+        raw_scores = response.output.get("scores") if isinstance(response.output, Mapping) else None
+        loaded = json.loads(raw_scores) if isinstance(raw_scores, str) else raw_scores
+        if isinstance(loaded, Mapping):
+            parsed_scores = loaded
+        return parsed_scores
+
     plddt_mean = response.metrics.get("plddt_mean")
     if isinstance(plddt_mean, int | float) and not isinstance(plddt_mean, bool) and math.isfinite(float(plddt_mean)):
         # The largest per-residue value says which scale the oracle reports on. The folding scores reader
@@ -1585,20 +1798,21 @@ def design_refolding_metrics(candidate: Candidate, response: OracleResponse) -> 
         # parsed again per candidate; an older response without it is parsed here.
         largest = response.metrics.get("plddt_max")
         if largest is None:
-            raw_scores = response.output.get("scores") if isinstance(response.output, Mapping) else None
-            parsed_scores = json.loads(raw_scores) if isinstance(raw_scores, str) else raw_scores
-            if isinstance(parsed_scores, Mapping) and isinstance(parsed_scores.get("plddt"), list | np.ndarray):
-                plddt_arr = np.asarray(parsed_scores["plddt"], dtype=np.float64)
+            scores = _scores()
+            if scores is not None and isinstance(scores.get("plddt"), list | np.ndarray):
+                plddt_arr = np.asarray(scores["plddt"], dtype=np.float64)
                 if plddt_arr.size > 0:
                     largest = float(np.nanmax(plddt_arr))
         scale = 100.0 if largest is not None and math.isfinite(largest) and largest <= 1.05 else 1.0
         extra["plddt_0_100"] = float(plddt_mean) * scale
 
-    payload = candidate.payload
-    designed = payload.get("structure") if isinstance(payload, Mapping) else payload
-    if isinstance(designed, AnnotatedStructure | AtomArray):
-        refolded = _load_refolded_atom_array(response)
-        if refolded is not None:
+    refolded = _load_refolded_atom_array(response)
+    if refolded is not None:
+        if "ipae" not in response.metrics and _has_multiple_chains(np.asarray(refolded.chain_id, dtype=str)):
+            extra.update(_interface_pae_metrics(refolded, _scores()))
+        payload = candidate.payload
+        designed = payload.get("structure") if isinstance(payload, Mapping) else payload
+        if isinstance(designed, AnnotatedStructure | AtomArray):
             extra.update(compute_refolding_metrics(designed, refolded))
     return extra
 

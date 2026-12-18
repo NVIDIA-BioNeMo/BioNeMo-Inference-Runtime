@@ -50,6 +50,7 @@ available yet.
 | `boltz-2`                                                                  | `Boltz2`                      | Yes                         | same as Boltz-1                                                                 |
 | `openfold3`                                                                | `OpenFold3`                   | Yes                         | same Boltz-style names ([`api.md` runtime args](api.md#runtime-args))           |
 | `protenix-v2`                                                              | `Protenix`                    | Yes                         | `{recycling_steps: 9, num_sampling_steps: 200, diffusion_samples: 5}`           |
+| `opendde`                                                                  | `OpenDDE`                     | Yes                         | `{recycling_steps: 9, num_sampling_steps: 200, diffusion_samples: 5}`           |
 | `boltz-2-affinity`                                                         | `Boltz2Affinity`              | Scoring workflow only       | `{recycling_steps: 5, num_sampling_steps: 200, diffusion_samples: 3}`           |
 
 The `alphafold2_{k}_ptm` presets add pTM and PAE scores to the corresponding
@@ -70,13 +71,18 @@ data pipeline. Its postprocessor requires `return_full_data=True`;
 except the postprocessor's (`keep_input_features`). The default
 `compact_confidence=True` sets `ProtenixConfig.compact_output`.
 
+`opendde` implements OpenDDE v2.0.0 (`c_s=512`, `c_z=512`,
+`c_z_pair_diffusion=256`), reusing the Protenix v2 pipeline and adding
+structural tokens, `distance_constraint` conditioning, and unknown-residue
+binder backbone design. Refer to [OpenDDE](opendde.md).
+
 Like the Protenix v2.0.0 release, the trunk keeps a random subset of MSA rows
 on every recycle (`msa_module_config.sample_rows`, seeded by the request seed).
 The release also applies Monte Carlo dropout to the recycled pair state for a
 random 40% of requests; BioIR does not.
 
-Ligand *structure* prediction on Boltz-1/2, OpenFold3, and Protenix is
-supported; affinity prediction is not.
+Ligand *structure* prediction on Boltz-1/2, OpenFold3, Protenix, and OpenDDE
+is supported; affinity prediction is not.
 
 Input coverage for the bundled data pipeline (`InputRequest` → parser →
 writer). "Supported" means the pipeline accepts the input and produces a
@@ -89,11 +95,12 @@ structure. "—" means the mode does not apply to that family.
 | `boltz-1`, `boltz-2` | Yes     | Yes                     | Required on protein | Optional   | Yes (protein)                   | Yes       | Yes                    | —               |
 | `openfold3`          | Yes     | Yes                     | Required on protein | Optional   | Yes (protein)                   | Yes       | Yes                    | —               |
 | `protenix-v2`        | Yes     | Yes                     | Optional            | Optional   | Yes (protein)                   | Yes       | Yes                    | —               |
+| `opendde`            | Yes     | Yes                     | Optional            | Optional   | Yes (protein)                   | Yes       | Yes                    | —               |
 
 Notes:
 
-- Nucleic acids and ligands are Boltz-1/2, OpenFold3, and Protenix only.
-  OpenFold2 / AlphaFold2 fold protein chains exclusively.
+- Nucleic acids and ligands are Boltz-1/2, OpenFold3, Protenix, and OpenDDE
+  only. OpenFold2 / AlphaFold2 fold protein chains exclusively.
 - Templates are allowed only on `polymer_type="protein"`. BioIR does
   **not** run HHsearch / HMMsearch; pass CIF (or PDB) hits you already have.
   Protenix accepts mmCIF only, attaches every supplied template that aligns,

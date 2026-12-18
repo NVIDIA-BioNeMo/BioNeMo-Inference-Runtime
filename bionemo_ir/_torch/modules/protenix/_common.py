@@ -43,6 +43,7 @@ DENOISER_FEATURE_KEYS: tuple[str, ...] = (
     "atom_mask",
     "token_mask",
     "pair_mask",
+    "structural_pair_attn_bias",
 )
 
 

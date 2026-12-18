@@ -86,6 +86,11 @@ class ProtenixDiffusionConditioning(nn.Module):
             dtype=dtype,
             skip_create_weights=skip,
         )
+        # OpenDDE conditions on a narrower pair than its trunk's: z_trunk is first compressed to c_z.
+        self.c_z_trunk = config.c_z_trunk
+        if self.c_z_trunk is not None:
+            self.layernorm_z_trunk = nn.LayerNorm(self.c_z_trunk, bias=False, eps=eps, dtype=dtype)
+            self.linear_no_bias_z_trunk = Linear(self.c_z_trunk, c_z, bias=False, dtype=dtype, skip_create_weights=skip)
         self.layernorm_z = nn.LayerNorm(2 * c_z, bias=False, eps=eps, dtype=dtype)
         self.linear_no_bias_z = Linear(2 * c_z, c_z, bias=False, dtype=dtype, skip_create_weights=skip)
         self.transition_z = nn.ModuleList(
@@ -115,24 +120,26 @@ class ProtenixDiffusionConditioning(nn.Module):
     def forward(
         self,
         t_hat_noise_level: torch.Tensor,
-        relp: torch.Tensor,
+        relp: torch.Tensor | None,
         s_inputs: torch.Tensor,
         s_trunk: torch.Tensor,
         z_trunk: torch.Tensor,
+        relp_features: dict[str, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Condition single/pair trunk embeddings on noise (AF3 Alg. 21).
 
         Args:
             t_hat_noise_level: ``[B, S]`` or ``[B, 1]`` for shared sample noise
-            relp: relative-position features for ``relpe``
+            relp: precomputed relative-position features for ``relpe``, or ``None`` when ``relp_features`` is given
             s_inputs: ``[B, N_token, c_s_inputs]``
             s_trunk: ``[B, N_token, c_s]``
             z_trunk: ``[B, N_token, N_token, c_z]``
+            relp_features: optional 1D token index dict for fused ``relpe`` without materializing ``relp``
 
         Returns:
             ``s`` ``[B, S, N_token, c_s]`` or ``[B, 1, N_token, c_s]`` for singleton noise, ``z`` ``[B, N_token, N_token, c_z]``
         """
-        pair_z = self.prepare_pair(relp, z_trunk)
+        pair_z = self.prepare_pair(relp, z_trunk, relp_features=relp_features)
         single_s = self.forward_single(t_hat_noise_level, s_inputs, s_trunk)
         return single_s, pair_z
 
@@ -159,17 +166,61 @@ class ProtenixDiffusionConditioning(nn.Module):
         output.mul_(rstd)
         return output
 
-    def prepare_pair(self, relp: torch.Tensor, z_trunk: torch.Tensor) -> torch.Tensor:
+    def compress_z_trunk(self, z_trunk: torch.Tensor, chunk_min: int = 1024, chunk_rows: int = 128) -> torch.Tensor:
+        """OpenDDE's ``c_z_trunk -> c_z`` trunk-pair compression, in fp32.
+
+        Above ``chunk_min`` tokens it runs ``chunk_rows`` pair rows at a time (LayerNorm and Linear act per
+        element row), so a ``[B, N, N, c_z_trunk]`` fp32 copy or LayerNorm output is never held.
+
+        Args:
+            z_trunk: Trunk pair representation ``[B, N, N, c_z_trunk]``.
+            chunk_min: Token-count threshold above which the chunked path runs.
+            chunk_rows: Number of pair rows processed per chunk on the chunked path.
+        """
+        rows = z_trunk.shape[-3]
+        if rows <= chunk_min:
+            return self.linear_no_bias_z_trunk(self.layernorm_z_trunk(z_trunk.float()))
+        out = None
+        for start in range(0, rows, chunk_rows):
+            chunk = z_trunk[..., start : start + chunk_rows, :, :].float()
+            chunk = self.linear_no_bias_z_trunk(self.layernorm_z_trunk(chunk))
+            if out is None:
+                out = chunk.new_empty((*z_trunk.shape[:-1], chunk.shape[-1]))
+            out[..., start : start + chunk_rows, :, :] = chunk
+        return out
+
+    def prepare_pair(
+        self,
+        relp: torch.Tensor | None,
+        z_trunk: torch.Tensor,
+        relp_features: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """Pair conditioning (noise-independent; cacheable across the EDM loop).
 
         Args:
-            relp: relative-position features for ``relpe``
-            z_trunk: ``[B, N_token, N_token, c_z]``
+            relp: precomputed relative-position features for ``relpe``, or ``None`` when ``relp_features`` is given
+            z_trunk: ``[B, N_token, N_token, c_z]``; with ``c_z_trunk``, the trunk pair or its
+                :meth:`compress_z_trunk`
+            relp_features: optional 1D token index dict (``asym_id``, ``residue_index``, ``entity_id``,
+                ``token_index``, ``sym_id``) for fused ``relpe`` without materializing ``relp``
 
         Returns:
             ``[B, N_token, N_token, c_z]`` conditioned pair (``z_pair_dtype``)
         """
-        relpe_z = self.relpe(relp=relp)
+        if self.c_z_trunk is not None and z_trunk.shape[-1] == self.c_z_trunk:
+            z_trunk = self.compress_z_trunk(z_trunk)
+        if relp is not None:
+            relpe_z = self.relpe(relp=relp)
+        elif relp_features is not None:
+            relpe_z = self.relpe(
+                asym_id=relp_features["asym_id"],
+                residue_index=relp_features["residue_index"],
+                entity_id=relp_features["entity_id"],
+                token_index=relp_features["token_index"],
+                sym_id=relp_features["sym_id"],
+            )
+        else:
+            raise ValueError("prepare_pair requires either relp or relp_features")
         pair_z = self._joint_layernorm_linear_z(z_trunk, relpe_z).to(self.z_pair_dtype)
         # The FP32 relative-position pair is dead once projected; keeping it
         # alive through the transitions' hidden activations raises the peak.
@@ -262,15 +313,17 @@ class ProtenixDiffusionModule(nn.Module):
         input_feature_dict: dict[str, Any],
         s_inputs: torch.Tensor,
         s_trunk: torch.Tensor,
-        z_trunk: torch.Tensor,
+        z_trunk: torch.Tensor | None,
         attn_metadata: AttentionMetadata | None = None,
+        pair_z: torch.Tensor | None = None,
     ) -> dict[str, Any]:
         """Precompute step-invariant shared vars (pair_z + atom encoder base).
 
         Args:
             s_inputs: ``[B, N_token, c_s_inputs]``
             s_trunk: ``[B, N_token, c_s]``
-            z_trunk: ``[B, N_token, N_token, c_z]``
+            z_trunk: ``[B, N_token, N_token, c_z]`` (unused when ``pair_z`` is given)
+            pair_z: optional already conditioned pair ``[B, N_token, N_token, c_z]``
 
         Returns:
             Cache dict with ``pair_z`` ``[B, N_token, N_token, c_z]``,
@@ -284,7 +337,10 @@ class ProtenixDiffusionModule(nn.Module):
             and ``atom_reduction`` (token slots, or ``None`` for
             scatter).
         """
-        pair_z = self.diffusion_conditioning.prepare_pair(input_feature_dict["relp"], z_trunk)
+        if pair_z is None:
+            pair_z = self.diffusion_conditioning.prepare_pair(
+                input_feature_dict.get("relp"), z_trunk, relp_features=input_feature_dict
+            )
         atom_c_l, atom_p_lm, attn_metadata = self.atom_attention_encoder.prepare_coords_cache(
             **atom_encoder_kwargs(input_feature_dict), s=s_trunk, z=pair_z, attn_metadata=attn_metadata
         )
@@ -320,7 +376,9 @@ class ProtenixDiffusionModule(nn.Module):
         # A wrapped or engine-backed token transformer keeps its own bias path.
         if isinstance(self.diffusion_transformer, ProtenixDiffusionTransformer):
             cache["token_pair_biases"] = self.diffusion_transformer.prepare_pair_biases(
-                pair_z, pair_mask=input_feature_dict.get("pair_mask")
+                pair_z,
+                pair_mask=input_feature_dict.get("pair_mask"),
+                extra_bias=input_feature_dict.get("structural_pair_attn_bias"),
             )
             # Read from the live parameters each rollout, as the pair-bias mega weight is.
             weights = self.diffusion_transformer.conditioning_weights()
@@ -382,7 +440,12 @@ class ProtenixDiffusionModule(nn.Module):
                 )
 
             s_single, z_pair = self.diffusion_conditioning(
-                t_hat_noise_level, input_feature_dict["relp"], s_inputs, s_trunk, z_trunk
+                t_hat_noise_level,
+                input_feature_dict.get("relp"),
+                s_inputs,
+                s_trunk,
+                z_trunk,
+                relp_features=input_feature_dict,
             )
 
             s_trunk_s = s_trunk.unsqueeze(1).expand(B, S, *s_trunk.shape[1:])
@@ -426,10 +489,15 @@ class ProtenixDiffusionModule(nn.Module):
             self.diffusion_transformer, ProtenixDiffusionTransformer
         ):
             token_kwargs["prepared_pair_biases"] = self.diffusion_transformer.prepare_pair_biases(
-                z_pair, pair_mask=input_feature_dict["pair_mask"]
+                z_pair,
+                pair_mask=input_feature_dict["pair_mask"],
+                extra_bias=input_feature_dict.get("structural_pair_attn_bias"),
             )
+        elif input_feature_dict.get("structural_pair_attn_bias") is not None:
+            # OpenDDE's structural-token bias, added to every token-attention pair bias.
+            token_kwargs["extra_bias"] = input_feature_dict["structural_pair_attn_bias"]
         # Prepared biases replace the pair, which then skips its cast.
-        z_token = z_pair if token_kwargs else z_pair.to(self._token_dtype)
+        z_token = z_pair if "prepared_pair_biases" in token_kwargs else z_pair.to(self._token_dtype)
         if cache is not None and "token_conditioning_weights" in cache:
             token_kwargs["prepared_conditioning_weights"] = cache["token_conditioning_weights"]
         token_mask = input_feature_dict.get("token_mask")
@@ -609,11 +677,22 @@ class ProtenixDiffusionSampler(nn.Module):
         schedule = self.noise_schedule(num_sampling_steps, device, torch.float32)
         sampling_features = input_feature_dict
         if not self.use_cache:
+            extra: dict[str, Any] = {}
             reduction = self.diffusion_module.atom_attention_encoder.prepare_reduction(
                 input_feature_dict["atom_to_token_idx"], s_trunk.shape[-2], input_feature_dict.get("atom_mask")
             )
             if reduction is not None:
-                sampling_features = {**input_feature_dict, "atom_reduction": reduction}
+                extra["atom_reduction"] = reduction
+            if "relp" not in input_feature_dict:
+                extra["relp"] = self.diffusion_module.diffusion_conditioning.relpe.generate_relp(
+                    asym_id=input_feature_dict["asym_id"],
+                    residue_index=input_feature_dict["residue_index"],
+                    entity_id=input_feature_dict["entity_id"],
+                    token_index=input_feature_dict["token_index"],
+                    sym_id=input_feature_dict["sym_id"],
+                )
+            if extra:
+                sampling_features = {**input_feature_dict, **extra}
         cache = None
         if self.use_cache:
             cache = self.diffusion_module.prepare_cache(input_feature_dict, s_inputs, s_trunk, z_trunk, attn_metadata)
@@ -627,6 +706,8 @@ class ProtenixDiffusionSampler(nn.Module):
             if drop_consumed_features:
                 for name in DIFFUSION_CONSUMED_FEATURES:
                     input_feature_dict.pop(name, None)
+                if "token_pair_biases" in cache:
+                    input_feature_dict.pop("structural_pair_attn_bias", None)
             elif drop_consumed_relp:
                 input_feature_dict.pop("relp", None)
         # Cached denoising never reads z_trunk; passing None avoids cloning [B, N, N, c_z] into the CUDA graph.

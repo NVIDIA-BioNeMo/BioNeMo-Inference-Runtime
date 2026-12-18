@@ -142,7 +142,27 @@ def _batch_features(features: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _trim_empty_atom_tail(batch: dict[str, Any], queries: int, keys: int) -> int:
+_PROTENIX_TRIM_ATOM_KEYS = (
+    "atom_mask",
+    "atom_to_token_idx",
+    "atom_to_tokatom_idx",
+    "distogram_rep_atom_mask",
+    "is_ligand",
+    "ref_pos",
+    "ref_space_uid",
+    "ref_charge",
+    "ref_mask",
+    "ref_element",
+    "ref_atom_name_chars",
+)
+
+
+def _trim_empty_atom_tail(
+    batch: dict[str, Any],
+    queries: int,
+    keys: int,
+    atom_keys: Collection[str] = _PROTENIX_TRIM_ATOM_KEYS,
+) -> int:
     """Remove a batch-wide empty tail before atom GEMMs. Its length can change their rounding.
 
     Keep the full common extent up to the last occupied atom across all requests.
@@ -155,19 +175,7 @@ def _trim_empty_atom_tail(batch: dict[str, Any], queries: int, keys: int) -> int
     if not occupied.numel():
         return 0
     extent = int(occupied[-1]) + 1
-    for name in (
-        "atom_mask",
-        "atom_to_token_idx",
-        "atom_to_tokatom_idx",
-        "distogram_rep_atom_mask",
-        "is_ligand",
-        "ref_pos",
-        "ref_space_uid",
-        "ref_charge",
-        "ref_mask",
-        "ref_element",
-        "ref_atom_name_chars",
-    ):
+    for name in atom_keys:
         if name in batch:
             batch[name] = batch[name][:, :extent].contiguous()
     blocks = -(-extent // queries)
@@ -211,6 +219,8 @@ def _configure_inference_precision(config: BaseConfig) -> BaseConfig:
 
 class Protenix(nn.Module, OptimizedModuleSetterMixin):
     """ProtenixV2 model — input embedder + trunk + diffusion + heads."""
+
+    _TRIM_ATOM_KEYS: tuple[str, ...] = _PROTENIX_TRIM_ATOM_KEYS
 
     GRAPH_REGIONS = {
         "trunk": "trunk.graph",
@@ -419,12 +429,15 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         if token_bonds is not None:
             z_init.add_(self.linear_no_bias_token_bond(token_bonds.unsqueeze(-1).to(self.dtype)))
         del token_bonds
-        if "constraint_feature" in batch:
-            z_constraint = self.constraint_embedder(batch["constraint_feature"])
+        constraint_feature = batch.get("constraint_feature")
+        if constraint_feature is None and batch.get("distance_constraint") is not None:
+            constraint_feature = {"distance": batch["distance_constraint"]}
+        if constraint_feature is not None:
+            z_constraint = self.constraint_embedder(constraint_feature)
             if z_constraint is not None:
                 z_init.add_(z_constraint)
             del z_constraint
-        drop_features("token_bonds", "constraint_feature")
+        drop_features("token_bonds", "constraint_feature", "distance_constraint")
         z_init = z_init.to(pair_state_dtype)
         return s_init, z_init
 
@@ -621,6 +634,13 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
             seed=sampling_seed,
         )
 
+    def _release_graphs_for_batch(self, batch: dict[str, torch.Tensor]) -> None:
+        if "asym_id" in batch:
+            _release_unused_graphs(
+                (self.trunk.graph, self.diffusion_sampler.graph, self.confidence_head.pairformer_graph),
+                num_tokens=batch["asym_id"].shape[-1],
+            )
+
     def forward(
         self,
         batch: dict[str, torch.Tensor],
@@ -682,11 +702,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         if compact_output is None:
             compact_output = self.config.compact_output
         num_cycles = recycling_steps + 1
-        if "asym_id" in batch:
-            _release_unused_graphs(
-                (self.trunk.graph, self.diffusion_sampler.graph, self.confidence_head.pairformer_graph),
-                num_tokens=batch["asym_id"].shape[-1],
-            )
+        self._release_graphs_for_batch(batch)
 
         # Precompute relp once (shared by trunk RPE and diffusion conditioning).
         # Destructive mode takes ownership; otherwise shallow-copy the shell.
@@ -694,7 +710,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         kept = {name: batch[name] for name in keep_input_features if name in batch} if consume_input_features else {}
         if batch["ref_pos"].ndim == 2:
             batch.update(_batch_features(batch))
-        atom_tail = _trim_empty_atom_tail(batch, self.n_queries, self.n_keys)
+        atom_tail = _trim_empty_atom_tail(batch, self.n_queries, self.n_keys, atom_keys=self._TRIM_ATOM_KEYS)
         ProtenixTemplateEmbedder.drop_trailing_empty_slots(batch, owned=consume_input_features)
         attn_metadata = self.generate_attn_metadata(batch)
         if not all(name in batch for name in ("d_lm", "v_lm", "pad_info")):

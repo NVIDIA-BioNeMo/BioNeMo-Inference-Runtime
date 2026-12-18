@@ -17,12 +17,15 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Literal
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from bionemo_ir.data.parsers.annotated_structure import read_annotated_structure
+from bionemo_ir.data.resolvers import OracleResolutionError, annotated_structure_to_resolved
 from bionemo_ir.data.schemas import (
     AtomIdentity,
     AtomTypes,
@@ -36,6 +39,7 @@ from bionemo_ir.data.schemas import (
     ResolvedStructure,
     ResTypes,
 )
+from bionemo_ir.data.schemas.design import AnnotatedStructure
 from bionemo_ir.experimental.workflows import (
     Candidate,
     CandidateSet,
@@ -45,7 +49,13 @@ from bionemo_ir.experimental.workflows import (
     Workflow,
     WorkflowConfig,
 )
-from bionemo_ir.experimental.workflows.tasks.folding import FoldingAdapter, WorkflowOracle, protein_request
+from bionemo_ir.experimental.workflows.tasks.folding import (
+    FoldingAdapter,
+    FoldingEngineSpec,
+    WorkflowOracle,
+    complex_request,
+    protein_request,
+)
 from bionemo_ir.experimental.workflows.tasks.folding import oracle as oracle_module
 
 
@@ -219,3 +229,90 @@ def test_an_owned_workflow_is_built_once_continues_on_error_and_is_closed(monkey
     [config] = build.call_args.args
     assert build.call_count == 1 and config.execution.should_continue_on_error
     built.close.assert_called_once_with()
+
+
+def test_opendde_owned_workflow_enables_keep_extras_by_default_and_respects_opt_out() -> None:
+    exec_inline = ExecutionSpec(backend="inline")
+
+    auto_folding = WorkflowOracle(
+        WorkflowConfig(engine=FoldingEngineSpec(model_source="opendde"), execution=exec_inline)
+    )
+    assert isinstance(auto_folding._config.engine, FoldingEngineSpec)
+    assert auto_folding._config.engine.keep_extras is True
+
+    auto_generic = WorkflowOracle(WorkflowConfig(engine=EngineSpec(model_source="opendde"), execution=exec_inline))
+    assert isinstance(auto_generic._config.engine, FoldingEngineSpec)
+    assert auto_generic._config.engine.keep_extras is True
+
+    opted_out = WorkflowOracle(
+        WorkflowConfig(engine=FoldingEngineSpec(model_source="opendde", keep_extras=False), execution=exec_inline)
+    )
+    assert isinstance(opted_out._config.engine, FoldingEngineSpec)
+    assert opted_out._config.engine.keep_extras is False
+
+    boltz = WorkflowOracle(WorkflowConfig(engine=FoldingEngineSpec(model_source="boltz-2"), execution=exec_inline))
+    assert isinstance(boltz._config.engine, FoldingEngineSpec)
+    assert boltz._config.engine.keep_extras is False
+
+
+def test_annotated_structure_to_resolved_and_complex_request_handle_ligands_dna_and_rna() -> None:
+    data_dir = Path(__file__).resolve().parents[2] / "experimental" / "design" / "data"
+
+    # Protein + CCD ligand (SAM)
+    sam_struct = read_annotated_structure(data_dir / "sm_binder_sam_generated.cif.zst")
+    sam_resolved = annotated_structure_to_resolved(sam_struct)
+    assert {r.polymer_type for r in sam_resolved.residues} == {PolymerType.PROTEIN, PolymerType.CCD_LIGAND}
+    sam_req = complex_request(OracleRequest("sam", sam_resolved))
+    assert [(p["polymer_type"], p["chain_id"]) for p in sam_req["polymers"]] == [
+        ("protein", "A"),
+        ("ccd_ligand", "B"),
+    ]
+    assert sam_req["polymers"][1]["sequence"] == "SAM"
+    assert sam_req["polymers"][0]["msas"][0]["content"].startswith(">query\n")
+    with pytest.raises(ValueError, match="complex_request"):
+        protein_request(OracleRequest("sam", sam_resolved))
+
+    # DNA + protein
+    dna_struct = read_annotated_structure(data_dir / "dna_7m5w_structure_context_generated.cif.zst")
+    dna_resolved = annotated_structure_to_resolved(dna_struct)
+    dna_req = complex_request(OracleRequest("dna", dna_resolved))
+    assert [p["polymer_type"] for p in dna_req["polymers"]] == ["dna", "dna", "protein"]
+    assert set(dna_req["polymers"][0]["sequence"]) <= set("ACGT")
+
+    # Protein + multiple hetero cofactors (FAD, DAL, PER)
+    enz_struct = read_annotated_structure(data_dir / "mcsa37_m0110_generated.cif.zst")
+    enz_req = complex_request(OracleRequest("enz", annotated_structure_to_resolved(enz_struct)))
+    lig_seqs = {p["sequence"] for p in enz_req["polymers"] if p["polymer_type"] == "ccd_ligand"}
+    assert lig_seqs == {"FAD", "DAL", "PER"}
+
+    # Canonical RNA chain
+    rna = AnnotatedStructure(
+        chain_id=np.array(["A", "A", "A", "A"], dtype=str),
+        res_id=np.array([1, 2, 3, 4], dtype=np.int64),
+        ins_code=np.array(["", "", "", ""], dtype=str),
+        res_name=np.array(["A", "U", "G", "C"], dtype=str),
+        atom_name=np.array(["P", "P", "P", "P"], dtype=str),
+        element=np.array(["P", "P", "P", "P"], dtype=str),
+        coord=np.arange(12, dtype=np.float64).reshape(4, 3),
+        hetero=np.zeros(4, dtype=bool),
+        occupancy=np.ones(4, dtype=np.float64),
+        b_factor=np.zeros(4, dtype=np.float64),
+    )
+    rna_req = complex_request(OracleRequest("rna", annotated_structure_to_resolved(rna)))
+    assert [(p["polymer_type"], p["sequence"]) for p in rna_req["polymers"]] == [("rna", "AUGC")]
+
+    # Masked non-hetero token still fails canonical resolution
+    masked = AnnotatedStructure(
+        chain_id=np.array(["A"], dtype=str),
+        res_id=np.array([1], dtype=np.int64),
+        ins_code=np.array([""], dtype=str),
+        res_name=np.array(["<M>"], dtype=str),
+        atom_name=np.array(["CA"], dtype=str),
+        element=np.array(["C"], dtype=str),
+        coord=np.zeros((1, 3), dtype=np.float64),
+        hetero=np.zeros(1, dtype=bool),
+        occupancy=np.ones(1, dtype=np.float64),
+        b_factor=np.zeros(1, dtype=np.float64),
+    )
+    with pytest.raises(OracleResolutionError, match="unsupported residue"):
+        annotated_structure_to_resolved(masked)

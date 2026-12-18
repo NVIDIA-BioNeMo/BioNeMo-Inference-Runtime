@@ -656,8 +656,8 @@ class Polymer(dict):
     # one through reaches feature generation as a KeyError.
     _SEQUENCE_ALPHABETS = {
         PolymerType.PROTEIN.value: ("ACDEFGHIKLMNPQRSTVWXY", "BJOUZ", "X"),
-        PolymerType.RNA.value: ("ACGNU", "BDHKMRSTVWY", "N"),
-        PolymerType.DNA.value: ("ACGNT", "BDHKMRSUVWY", "N"),
+        PolymerType.RNA.value: ("ACGNU", "BDHKMRSTVWXY", "N"),
+        PolymerType.DNA.value: ("ACGNT", "BDHKMRSUVWXY", "N"),
     }
 
     @staticmethod
@@ -1016,6 +1016,7 @@ class InputRequest(dict):
         input_id: str | None = None,
         polymers: list[Polymer] | None = None,
         constraints: list[PocketConstraint | ContactConstraint | BondConstraint | dict] | None = None,
+        distance_constraint: dict[str, object] | None = None,
     ):
         super().__init__(
             input_id=input_id,
@@ -1032,6 +1033,8 @@ class InputRequest(dict):
                         f"that are not a chain_id of any polymer (known: {sorted(known)})"
                     )
             self["constraints"] = normalized
+        if distance_constraint is not None:
+            self["distance_constraint"] = distance_constraint
 
 
 class MSAParsed(dict):
@@ -1123,17 +1126,20 @@ class PolymerParsed(dict):
 
 
 class InputParsed(dict):
-    """Parsed input. ``constraints`` (already validated by :class:`InputRequest`) is set only when given."""
+    """Parsed input. ``constraints`` and ``distance_constraint`` are set only when given."""
 
     def __init__(
         self,
         input_id: str | None = None,
         polymers: list[PolymerParsed] | None = None,
         constraints: list[dict] | None = None,
+        distance_constraint: dict[str, object] | None = None,
     ):
         super().__init__(input_id=input_id, polymers=polymers)
         if constraints:
             self["constraints"] = constraints
+        if distance_constraint is not None:
+            self["distance_constraint"] = distance_constraint
 
 
 # Canonical mol-type encoding used by ``FoldingOutput.mol_types``. Producers

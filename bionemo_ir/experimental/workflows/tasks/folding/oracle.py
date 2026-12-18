@@ -26,7 +26,10 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from bionemo_ir.data.resolvers import resolved_structure_to_input_request
+from bionemo_ir.data.resolvers import (
+    resolved_structure_to_complex_input_request,
+    resolved_structure_to_input_request,
+)
 from bionemo_ir.data.schemas import (
     InputRequest,
     OracleRequest,
@@ -36,7 +39,23 @@ from bionemo_ir.data.schemas import (
 from bionemo_ir.experimental.workflows import CandidateSet
 from bionemo_ir.experimental.workflows.config import WorkflowConfig
 from bionemo_ir.experimental.workflows.providers import OracleProvider
+from bionemo_ir.experimental.workflows.tasks.folding.adapter import FoldingEngineSpec
 from bionemo_ir.experimental.workflows.workflow import Workflow, build_workflow
+from bionemo_ir.hubs.support_matrix import FoldingSupportMatrix as SupMat
+
+
+def _from_supplied_input_request(request: OracleRequest) -> InputRequest | None:
+    if request.input_request is None:
+        return None
+    polymers = request.input_request.get("polymers")
+    if not polymers:
+        raise ValueError("input_request must contain at least one polymer")
+    return InputRequest(
+        input_id=request.request_id,
+        polymers=polymers,
+        constraints=request.input_request.get("constraints"),
+        distance_constraint=request.input_request.get("distance_constraint"),
+    )
 
 
 def protein_request(request: OracleRequest, query_msa: bool = True) -> InputRequest:
@@ -61,12 +80,34 @@ def protein_request(request: OracleRequest, query_msa: bool = True) -> InputRequ
     Raises:
         ValueError: No polymers or residues, a residue is not protein, or lacks a one-letter code.
     """
-    if request.input_request is not None:
-        polymers = request.input_request.get("polymers")
-        if not polymers:
-            raise ValueError("input_request must contain at least one polymer")
-        return InputRequest(input_id=request.request_id, polymers=polymers)
+    supplied = _from_supplied_input_request(request)
+    if supplied is not None:
+        return supplied
     return resolved_structure_to_input_request(request.request_id, request.structure, query_msa=query_msa)
+
+
+def complex_request(request: OracleRequest, query_msa: bool = True) -> InputRequest:
+    """Build a multi-entity pipeline request supporting protein, RNA, DNA, and CCD ligand chains.
+
+    Use this as ``to_input=complex_request`` on :class:`WorkflowOracle` when refolding multi-entity
+    designs (for example protein + small-molecule ligand binders or protein + nucleic-acid complexes)
+    with all-atom folding models such as OpenDDE, Boltz-2, Protenix-v2, or OpenFold3.
+
+    Args:
+        request: The oracle request.
+        query_msa: Attach a query-only MSA to each protein chain built from the structure.
+
+    Returns:
+        A pipeline request; its ``input_id`` is the oracle request id.
+
+    Raises:
+        ValueError: No polymers or residues, an unsupported polymer type, or a polymer residue
+            lacking a one-letter code.
+    """
+    supplied = _from_supplied_input_request(request)
+    if supplied is not None:
+        return supplied
+    return resolved_structure_to_complex_input_request(request.request_id, request.structure, query_msa=query_msa)
 
 
 class WorkflowOracle(OracleProvider):
@@ -99,7 +140,17 @@ class WorkflowOracle(OracleProvider):
         else:
             # A workflow the provider owns reports every failure on the response, never by raising.
             execution = workflow.execution.model_copy(update={"should_continue_on_error": True})
-            config, self._workflow, self._owned = workflow.model_copy(update={"execution": execution}), None, True
+            updates: dict[str, Any] = {"execution": execution}
+            engine = workflow.engine
+            if engine is not None and engine.model_source == SupMat.OpenDDE:
+                # OpenDDE's oracle value includes scalar shape-complementarity extras; enable them
+                # on owned configs unless the caller explicitly opted out with keep_extras=False.
+                if isinstance(engine, FoldingEngineSpec):
+                    if "keep_extras" not in engine.model_fields_set:
+                        updates["engine"] = engine.model_copy(update={"keep_extras": True})
+                else:
+                    updates["engine"] = FoldingEngineSpec.model_validate({**engine.model_dump(), "keep_extras": True})
+            config, self._workflow, self._owned = workflow.model_copy(update=updates), None, True
         config.execution.require_in_caller("an oracle")
         self._config = config
         primary = config.engine or next(iter(config.resolved_engines().values()), None)
@@ -144,7 +195,14 @@ class WorkflowOracle(OracleProvider):
                     )
                     continue
                 # The request id names the pipeline row, whatever id the builder chose.
-                pending.append(InputRequest(input_id=request.request_id, polymers=polymers))
+                pending.append(
+                    InputRequest(
+                        input_id=request.request_id,
+                        polymers=polymers,
+                        constraints=built.get("constraints"),
+                        distance_constraint=built.get("distance_constraint"),
+                    )
+                )
                 seeds.append(request.seed)
         if pending:
             workflow = self._built()

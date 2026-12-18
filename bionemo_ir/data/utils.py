@@ -64,7 +64,7 @@ def get_all_residue_types(model: str, include_gap: bool = True) -> list[ResType]
             + [ResTypes.DA, ResTypes.DG, ResTypes.DC, ResTypes.DT]
             + [ResTypes.DX]
         )
-    elif "openfold3" in model or "protenix" in model:
+    elif "openfold3" in model or "protenix" in model or "opendde" in model:
         # Order must match RESTYPES_3 in models/openfold3/const.py (32 types):
         #   idx 21-25: A, G, C, U, N   idx 26-30: DA, DG, DC, DT, DN
         # ResTypes has no RN (RNA any-nucleotide) or DN (DNA any-nucleotide) entries;
@@ -88,7 +88,7 @@ def get_all_residue_types(model: str, include_gap: bool = True) -> list[ResType]
     else:
         raise ValueError(
             f"Invalid model: {model}. The vocabulary follows the model name, which must contain 'openfold2', "
-            "'alphafold2', 'boltz', 'openfold3' or 'protenix'. A derived model under another name sets "
+            "'alphafold2', 'boltz', 'openfold3', 'protenix' or 'opendde'. A derived model under another name sets "
             "ModelComponentsFactory.vocabulary_family to the shipped model it shares a vocabulary with."
         )
 

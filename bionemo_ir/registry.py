@@ -36,6 +36,7 @@ from bionemo_ir.logger import logger
 from bionemo_ir.models.boltz1.factory import Boltz1Factory
 from bionemo_ir.models.boltz2.factory import Boltz2Factory
 from bionemo_ir.models.boltz2_affinity.factory import Boltz2AffinityFactory
+from bionemo_ir.models.opendde.factory import OpenDDEFactory
 from bionemo_ir.models.openfold2.factory import OpenFold2Factory, OpenFold2MultimerFactory
 from bionemo_ir.models.openfold3.factory import OpenFold3Factory
 from bionemo_ir.models.protenix.factory import ProtenixFactory
@@ -50,6 +51,7 @@ __all__ = [
     "GenerativeRegistry",
     "ModelComponentsFactory",
     "ModelRegistry",
+    "OpenDDEFactory",
     "OpenFold2Factory",
     "OpenFold2MultimerFactory",
     "OpenFold3Factory",
@@ -178,6 +180,7 @@ def register_all_factories():
         Boltz2Factory,
         OpenFold3Factory,
         ProtenixFactory,
+        OpenDDEFactory,
     ]
     for factory in factories:
         ModelRegistry.register_factory(factory)

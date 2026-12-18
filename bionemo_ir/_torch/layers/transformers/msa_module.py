@@ -89,7 +89,8 @@ class MSAModuleBlock(EvoformerBlock):
             tri_attn_transposed_bias=tri_attn_transposed_bias,
         )
 
-        if not last_block:
+        # The last block's MSA update only reaches z when the OPM follows it (``opm_first=False``, OpenDDE).
+        if not last_block or not opm_first:
             if hasattr(self, "msa_att_row"):
                 del self.msa_att_row
 

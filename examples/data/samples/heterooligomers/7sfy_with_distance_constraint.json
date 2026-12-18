@@ -1,0 +1,60 @@
+[
+    {
+        "input_id": "7sfy_with_distance_constraint",
+        "polymers": [
+          {
+            "polymer_type": "protein",
+            "chain_id": ["A1", "B1"],
+            "sequence": "SNAELFNLESRVEIEKSLTQMEDVLKALQMKLWEAESKLSFATCKS",
+            "msas": [
+              {
+                "path": "msas/7sfy_0.a3m",
+                "format": "a3m"
+              }
+            ],
+            "paired_msas": [
+              {
+                "path": "msas/7sfy_0_paired.a3m",
+                "format": "a3m"
+              }
+            ],
+            "templates": null
+          },
+          {
+            "polymer_type": "protein",
+            "chain_id": ["C1"],
+            "sequence": "QNVPLSEKIAELKEKIVLTHNRLKSLMKILSEVTPDQSKPEN",
+            "msas": [
+              {
+                "path": "msas/7sfy_1.a3m",
+                "format": "a3m"
+              }
+            ],
+            "paired_msas": [
+              {
+                "path": "msas/7sfy_1_paired.a3m",
+                "format": "a3m"
+              }
+            ],
+            "templates": null
+          }
+        ],
+        "distance_constraint": {
+          "pair": [
+            {
+              "left": [{"entity": 1, "copy": 1, "positions": [10, 14]}],
+              "right": [{"entity": 2, "copy": 1, "positions": [12, 16]}],
+              "min_distance": 4.0,
+              "max_distance": 12.0
+            }
+          ],
+          "site": [
+            {
+              "source": [{"entity": 1, "copy": 2, "positions": [20, 24]}],
+              "site": [{"entity": 2, "copy": 1, "positions": [25, 29]}],
+              "max_distance": 15.0
+            }
+          ]
+        }
+      }
+]

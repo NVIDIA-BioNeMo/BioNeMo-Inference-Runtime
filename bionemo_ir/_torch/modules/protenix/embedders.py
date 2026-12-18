@@ -101,10 +101,11 @@ class ProtenixInputFeatureEmbedder(nn.Module):
 
 
 class ProtenixConstraintEmbedder(nn.Module):
-    """Optional constraint pair embedders (pocket / contact / contact-atom).
+    """Optional constraint pair embedders (pocket / contact / contact-atom / distance).
 
     protenix-v2 disables all of them (no parameters; ``forward`` returns ``None``).
-    Substructure embedder is not ported — enabling it raises.
+    OpenDDE v2 enables ``distance_enable`` to project canonical 5-channel distance
+    constraints into pair space. Substructure embedder is not ported — enabling it raises.
     """
 
     def __init__(self, config: BaseConfig) -> None:
@@ -115,12 +116,13 @@ class ProtenixConstraintEmbedder(nn.Module):
         self.pocket_enable = config.pocket_enable
         self.contact_enable = config.contact_enable
         self.contact_atom_enable = config.contact_atom_enable
+        self.distance_enable = config.distance_enable
         if config.substructure_enable:
             raise NotImplementedError(
                 "Protenix substructure constraint embedder is not ported (disabled in protenix-v2)."
             )
 
-        def _embedder(c_in: int):
+        def _embedder(c_in: int) -> Linear:
             return Linear(c_in, c, bias=False, dtype=dtype, skip_create_weights=config.skip_create_weights)
 
         if self.pocket_enable:
@@ -129,18 +131,25 @@ class ProtenixConstraintEmbedder(nn.Module):
             self.contact_z_embedder = _embedder(config.contact_c_z_input)
         if self.contact_atom_enable:
             self.contact_atom_z_embedder = _embedder(config.contact_atom_c_z_input)
+        if self.distance_enable:
+            self.distance_z_embedder = _embedder(config.distance_c_z_input)
+            if not config.skip_create_weights:
+                nn.init.zeros_(self.distance_z_embedder.weight)
 
-    def forward(self, constraint_feature_dict: dict[str, Any]) -> torch.Tensor | None:
-        """Sum enabled constraint pair projections, or ``None`` if none enabled.
+    def forward(self, constraint_feature_dict: dict[str, Any] | None = None) -> torch.Tensor | None:
+        """Sum enabled constraint pair projections, or ``None`` if none enabled or no input given.
 
         Args:
             constraint_feature_dict: optional ``pocket`` / ``contact`` /
-                ``contact_atom`` features
+                ``contact_atom`` / ``distance`` features, or ``None``
 
         Returns:
             ``z_constraint`` ``[..., N_token, N_token, c_constraint_z]``, or
-            ``None`` when all constraint embedders are disabled
+            ``None`` when ``constraint_feature_dict`` is ``None`` or all
+            constraint embedders are disabled
         """
+        if constraint_feature_dict is None:
+            return None
         z_constraint: torch.Tensor | None = None
 
         def _add(z: torch.Tensor | None, update: torch.Tensor) -> torch.Tensor:
@@ -152,4 +161,18 @@ class ProtenixConstraintEmbedder(nn.Module):
             z_constraint = _add(z_constraint, self.contact_z_embedder(constraint_feature_dict["contact"]))
         if self.contact_atom_enable:
             z_constraint = _add(z_constraint, self.contact_atom_z_embedder(constraint_feature_dict["contact_atom"]))
+        if self.distance_enable:
+            from bionemo_ir._torch.utils.distance_constraint import validate_distance_constraint_tensor
+
+            if "distance" not in constraint_feature_dict:
+                raise KeyError("constraint_feature requires distance")
+            distance = validate_distance_constraint_tensor(
+                constraint_feature_dict["distance"],
+                name="constraint_feature['distance']",
+            )
+            weight = self.distance_z_embedder.weight
+            z_constraint = _add(
+                z_constraint,
+                self.distance_z_embedder(distance.to(device=weight.device, dtype=weight.dtype)),
+            )
         return z_constraint

@@ -425,6 +425,11 @@ class CrossTriangleAttention(nn.Module):
         return attn_output
 
 
+def _pad_keys(bias: torch.Tensor, n_keys: int) -> torch.Tensor:
+    """``bias`` with its key axis zero-padded to ``n_keys``."""
+    return F.pad(bias, (0, n_keys - bias.shape[-1])) if bias.shape[-1] < n_keys else bias
+
+
 class AttentionPairBias(nn.Module):
     """
     Self-attention with pair bias and tensor-parallel projections.
@@ -890,6 +895,7 @@ class AttentionPairBias(nn.Module):
         z: torch.Tensor | None,
         mask: torch.Tensor,
         mask_bias: torch.Tensor | None,
+        extra_bias: torch.Tensor | None = None,
     ) -> list[torch.Tensor]:
         """Build the ``[mask_bias, pair_bias]`` list consumed by the attention kernel.
 
@@ -907,6 +913,8 @@ class AttentionPairBias(nn.Module):
                 - Atom path: ``[B, K, N_q]``.
             mask_bias: Optional precomputed additive mask bias.  When ``None``,
                 computed from *mask* (see below).
+            extra_bias: Optional ``[B, N_q, N_k]`` bias added to every head's
+                projected pair bias (OpenDDE's structural-token bias).
 
         Shape logic by backend:
 
@@ -935,6 +943,10 @@ class AttentionPairBias(nn.Module):
         if mask is None and mask_bias is None:
             if z is None or self.attn_backend == "CuTeDSL":
                 raise ValueError("attention without a mask needs a pair bias that carries the key mask")
+            if extra_bias is not None:
+                raise NotImplementedError(
+                    "extra_bias needs a mask or mask_bias; the key-mask-carrying pair bias would drop it"
+                )
             pair_bias = self.project_pair_bias(z) if self.bias_proj else z
             while pair_bias.ndim < s.ndim + 1:
                 pair_bias = pair_bias.unsqueeze(1)
@@ -949,12 +961,16 @@ class AttentionPairBias(nn.Module):
                 mask_bias = (1 - mask.float()) * -self.inf
 
         if z is None:
+            if extra_bias is not None:
+                raise ValueError("extra_bias requires a pair representation z")
             if self.attn_backend != "CuTeDSL":
                 while mask_bias.ndim < s.ndim + 1:
                     mask_bias = mask_bias.unsqueeze(1)
             return [mask_bias]
 
         pair_bias = self.project_pair_bias(z) if self.bias_proj else z
+        if extra_bias is not None:
+            pair_bias = pair_bias + _pad_keys(extra_bias, pair_bias.shape[-1]).unsqueeze(-3).to(pair_bias.dtype)
 
         if not self.mask_left_aligned:
             valid_keys = F.pad(
@@ -1001,6 +1017,7 @@ class AttentionPairBias(nn.Module):
         output_gate_logits: torch.Tensor | None = None,
         adaln_conditioning: tuple[torch.Tensor, ...] | None = None,
         projection_stream: torch.cuda.Stream | None = None,
+        extra_bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Single and TP Distributed version for AttentionPairBias.
 
@@ -1053,6 +1070,8 @@ class AttentionPairBias(nn.Module):
                 ``single_embedding``; they replace its two AdaLN projections.
                 The key conditions are gathered, or in the query rows when this
                 call runs on :attr:`window_attention`.
+            extra_bias: Optional ``[B, N_q, N_k]`` bias added to every head's
+                pair bias; needs a pair representation ``z`` and a mask.
 
         Returns:
             Output tensor with the same shape as *s*.
@@ -1080,7 +1099,7 @@ class AttentionPairBias(nn.Module):
             for value in (q, k, v, g, mask, mask_bias):
                 if value is not None:
                     value.record_stream(current)
-        biases = self._prep_mask_bias(s, z, mask, mask_bias)
+        biases = self._prep_mask_bias(s, z, mask, mask_bias, extra_bias)
         if windowed:
             mha_o = self._windowed_attention(q, k, v, biases[0])
         else:

@@ -60,16 +60,17 @@ reproduces the same members and writes the same structure. `--metric` picks
 members of one model only. With `--keep 3`, the three best members are written,
 best first, each from its own forward.
 
-`best_of_n` needs a model whose forward takes a sampling seed: Boltz-1,
-Boltz-2, OpenFold-3 and Protenix. AlphaFold-2 and OpenFold-2 are deterministic,
+`best_of_n` needs a model whose forward takes a sampling seed: Boltz-1, Boltz-2,
+OpenDDE, OpenFold-3 and Protenix. AlphaFold-2 and OpenFold-2 are deterministic,
 so `build_workflow` refuses them before any weights load.
 
 ### Samples of one forward
 
-Boltz-1, Boltz-2, OpenFold-3 and Protenix compute several diffusion samples in
-one forward (`--diffusion-samples`; Protenix defaults to five) and keep the best
-by the model's own confidence. `--all-samples` reads every sample out instead,
-and `single_pass` ranks them by `--metric` for the cost of one trunk:
+Boltz-1, Boltz-2, OpenDDE, OpenFold-3 and Protenix compute several diffusion
+samples in one forward (`--diffusion-samples`; Protenix and OpenDDE default to
+five) and keep the best by the model's own confidence. `--all-samples` reads
+every sample out instead, and `single_pass` ranks them by `--metric` for the
+cost of one trunk:
 
 ```bash
 python examples/programs/fold_samples.py \
@@ -121,10 +122,10 @@ structure path and the scalar scores (`plddt_mean` among them), or one per kept
 member. With `--keep-going`, a failed request prints its error and the others
 continue.
 
-Some models need local setup first. AlphaFold-2 and OpenFold-2 load local
-checkpoints only, OpenFold-3's weights are gated on Hugging Face, and Protenix
-reads its CCD metadata from local staging only; refer to
-[Model weights](../../docs/ref/model-weights.md) and its
+Some models need local setup first. AlphaFold-2, OpenFold-2, Protenix and
+OpenDDE load local checkpoints only, OpenFold-3's weights are gated on Hugging
+Face, and Protenix/OpenDDE read their CCD metadata from local staging only;
+refer to [Model weights](../../docs/ref/model-weights.md) and its
 [Protenix metadata](../../docs/ref/model-weights.md#protenix-metadata) section.
 
 ## Design (`design_samples.py`)
@@ -190,7 +191,7 @@ python examples/programs/design_samples.py \
     --length 100 --seed 11 --output-dir output
 
 # Reward-guided beam search with clean-prediction pruning at step 20
-# and Boltz-2 WorkflowOracle refolding at step 60 (or --oracle openfold3)
+# and Boltz-2 WorkflowOracle refolding at step 60 (or --oracle openfold3 / opendde)
 python examples/programs/design_samples.py \
     --bundle /path/to/rfd4_bundle \
     --program beam_search --checkpoints 20 60 --beam-width 2 --n-branch 2 \

@@ -48,8 +48,8 @@ W1_BLOCKS = {"relu": 1, "silu_gate": 2}
 #: The hidden activations: ReLU, and SwiGLU ``silu(gate) * value`` with W1's first ``hidden`` rows making ``value`` and
 #: the next ``hidden`` rows ``gate``.
 ACTIVATIONS = tuple(W1_BLOCKS)
-#: GEMM operand types an entry may ship: ``"bf16"`` everywhere, and ``"e4m3"`` for SM90 ReLU shapes that quantize
-#: both GEMM 1 and GEMM 2 operands to E4M3FN.
+#: GEMM operand types an entry may ship: ``"bf16"`` everywhere, and ``"e4m3"`` for SM90 and SM120 ReLU shapes that
+#: quantize both GEMM 1 and GEMM 2 operands to E4M3FN.
 AB_DTYPES = ("bf16", "e4m3")
 #: Blackwell ReLU widths whose GEMM2 runs in fp16 (the SM100 kernel's ``F16_WIDTHS``): the pack holds W2 in fp16.
 F16_WIDTHS = (384,)
@@ -94,22 +94,28 @@ def f16_gemm2(width: int, activation: str, kernel_abi: str) -> bool:
 def image_elements(
     width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90", ab_dtype: str = "bf16"
 ) -> int:
-    """BF16 elements of the ABI-specific image, including the Blackwell ReLU correction or SM90 E4M3 W1."""
+    """Elements of the ABI-specific weight image, including Blackwell ReLU correction or SM90/SM120 E4M3."""
     if ab_dtype == "e4m3":
-        if kernel_abi != "sm90" or activation != "relu" or width % 128 != 0:
-            raise ValueError(f"E4M3 fused transition image requires SM90 ReLU with width % 128 == 0, got {kernel_abi}")
-        # Both W1 and W2 hold 1 byte per element (width * hidden bytes each = width * hidden bf16 elements total).
-        return width * hidden
+        if kernel_abi == "sm90" and activation == "relu" and width % 128 == 0:
+            # Both W1 and W2 hold 1 byte per element (width * hidden bytes each = width * hidden bf16 elements total).
+            return width * hidden
+        if kernel_abi == "sm120" and activation == "relu":
+            # Row-major float8_e4m3fn W1 [H, C] followed by W2 [C, H] (1 byte per element).
+            return (W1_BLOCKS[activation] + 1) * width * hidden
+        raise ValueError(
+            f"E4M3 fused transition image requires SM90 (width % 128 == 0) or SM120 ReLU, got {kernel_abi}"
+        )
     if ab_dtype != "bf16":
         raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
     copies = 2 if kernel_abi == "sm100" and activation == "relu" else 1
     return (copies * W1_BLOCKS[activation] + 1) * width * hidden
 
 
-def vec_elements(width: int, hidden: int, activation: str, *, ab_dtype: str = "bf16") -> int:
-    """fp32 elements of the packed bias vector: one per W1 row (plus its E4M3 row scale when ``ab_dtype == 'e4m3'``),
-    then one per output channel (plus scalar W2 scale ``(s_w2, 1/s_w2)`` when ``ab_dtype == 'e4m3'``)."""
+def vec_elements(width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90", ab_dtype: str = "bf16") -> int:
+    """fp32 elements of the packed bias (and E4M3 weight scale) vector."""
     if ab_dtype == "e4m3":
+        if kernel_abi == "sm120":
+            return 2 * (W1_BLOCKS[activation] * hidden + width)
         return 2 * hidden + width + 2
     if ab_dtype != "bf16":
         raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
@@ -175,12 +181,12 @@ def parse_layouts(entry: Mapping[str, Any], where: str) -> tuple[tuple[float, in
 
 
 def parse_ab_dtype(entry: Mapping[str, Any], where: str, *, kernel_abi: str = "sm90", activation: str = "relu") -> str:
-    """An entry's GEMM operand dtype (``"bf16"`` by default, or ``"e4m3"`` on SM90 ReLU); raise if malformed."""
+    """An entry's GEMM operand dtype (``"bf16"`` by default, or ``"e4m3"`` on SM90/SM120 ReLU); raise if malformed."""
     ab_dtype = entry.get("ab_dtype", "bf16")
     if ab_dtype not in AB_DTYPES:
         raise ValueError(f"{where}: ab_dtype must be one of {AB_DTYPES}, got {ab_dtype!r}")
-    if ab_dtype == "e4m3" and (kernel_abi != "sm90" or activation != "relu"):
-        raise ValueError(f"{where}: ab_dtype='e4m3' is supported only for SM90 ReLU entries")
+    if ab_dtype == "e4m3" and (kernel_abi not in ("sm90", "sm120") or activation != "relu"):
+        raise ValueError(f"{where}: ab_dtype='e4m3' is supported only for SM90/SM120 ReLU entries")
     return ab_dtype
 
 

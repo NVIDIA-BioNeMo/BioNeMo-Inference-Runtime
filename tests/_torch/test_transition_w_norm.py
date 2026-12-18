@@ -732,3 +732,81 @@ def test_pair_transition_enable_fp8_falls_back_when_cubin_missing(
         out_fallback = layer(z, mask, residual=True)
         assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "bf16"
         torch.testing.assert_close(out_fallback, _unfused(layer, z, mask, True), atol=ATOL, rtol=RTOL)
+
+
+def test_pair_update_block_forwards_enable_fp8_to_pair_transition(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PairUpdateBlock forwards enable_fp8 to its PairTransition child."""
+    from bionemo_ir._torch.layers import transition as transition_mod
+    from bionemo_ir._torch.layers.transformers.blocks import PairUpdateBlock
+    from tests._torch import SM_VERSION
+
+    seen: list[bool] = []
+    real_get = transition_mod.get_transition_mlp_w_norm_op
+
+    def spy(*args: object, **kwargs: object) -> object:
+        seen.append(bool(kwargs.get("allow_e4m3", False)))
+        return real_get(*args, **kwargs)
+
+    monkeypatch.setattr(transition_mod, "get_transition_mlp_w_norm_op", spy)
+    common = {
+        "layer_idx": 0,
+        "token_dim": 384,
+        "pair_dim": 384,
+        "trimul_hidden_dim": 256,
+        "pair_transition_expansion": 2,
+        "pair_mask_left_aligned": False,
+        "trimul_high_precision": False,
+        "eps": 1e-5,
+        "dtype": torch.bfloat16,
+        "use_tri_mult": False,
+    }
+    block_bf16 = PairUpdateBlock(**common, enable_fp8=False)
+    block_fp8 = PairUpdateBlock(**common, enable_fp8=True)
+    assert seen == [False, True]
+    if SM_VERSION == 120:
+        assert block_bf16.transition_out._w_norm_op is not None
+        assert not block_bf16.transition_out._w_norm_op.runs_e4m3
+        op_fp8 = block_fp8.transition_out._w_norm_op
+        assert op_fp8 is not None and op_fp8.offers_e4m3
+        if op_fp8.backend.ships(384, 768, "relu", ab_dtype="e4m3"):
+            assert op_fp8.runs_e4m3
+        else:
+            # Forced-CUBIN or source-free build lacking E4M3 images falls back cleanly to BF16.
+            assert (op_fp8.backend.force_cubin() or not w_norm_cutedsl._source_available()) and not op_fp8.runs_e4m3
+
+
+def test_sm120_existing_op_falls_back_to_bf16_when_switching_to_forced_cubin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An existing SM120 E4M3-capable op switches cleanly to BF16 when forced CUBIN lacks E4M3 images."""
+    from bionemo_ir._torch.custom_ops.transition_mlp_w_norm.ops import TransitionMlpWNormOp
+    from bionemo_ir._torch.utils.kernel import CuTeDSLKernelVariantUnavailable
+
+    backend = TransitionMlpWNormCuTe(120)
+    op = TransitionMlpWNormOp(backend, 384, 768, "relu", allow_e4m3=True)
+    probes = 0
+
+    def missing_e4m3(*args: object, **kwargs: object) -> object:
+        nonlocal probes
+        if kwargs.get("ab_e4m3"):
+            probes += 1
+            raise CuTeDSLKernelVariantUnavailable("missing SM120 E4M3 CUBIN")
+        raise AssertionError("unexpected BF16 CUBIN load during E4M3 probe")
+
+    with monkeypatch.context() as mp:
+        mp.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+        mp.setattr(w_norm_cutedsl, "_source_available", lambda: True)
+        assert op.offers_e4m3 is True
+        assert op.runs_e4m3 is True
+        assert op.ab_dtype == "e4m3"
+
+        mp.setenv("CUTEDSL_FORCE_CUBIN", "1")
+        mp.setattr(backend, "_load_cubin_executable", missing_e4m3)
+        assert op.runs_e4m3 is False
+        assert op.ab_dtype == "bf16"
+        assert op.runs_e4m3 is False
+        assert probes == 1
+
+        mp.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+        assert op.runs_e4m3 is True
+        assert op.ab_dtype == "e4m3"

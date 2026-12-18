@@ -111,6 +111,16 @@ def test_sm120_k1_configs_and_selection() -> None:
         # A config describes its layout even in a stripped build whose library predates SM120.
         assert backend.supports(C, D, expected_variant, "dense") == backend.ships(C, D)
         assert not backend.supports(C, D, expected_variant, "padded")
+    assert backend.supports(384, 256, "K1_S1", "padded", ab_dtype="e4m3") == backend.ships(384, 256)
+    assert k1_config.ab_dtypes(120, 384, 256) == {128: "e4m3"}
+    assert set(k1_config.ab_dtypes(120, 128, 128).values()) == {"bf16"}
+    assert k1_config.select(120, 384, 256, 256).ab_dtype == "e4m3"
+    assert k1_config.select(120, 384, 256, 256).planes(256, "e4m3").ab_layout == "dense"
+    assert k1_config.select(120, 384, 256, 264).ab_dtype == "e4m3"
+    assert k1_config.select(120, 384, 256, 264).planes(264, "e4m3").ab_layout == "padded"
+    assert k1_config.select(120, 384, 256, 504).ab_dtype == "e4m3"
+    assert k1_config.select(120, 384, 256, 504).planes(504, "e4m3").ab_layout == "padded"
+    assert k1_config.select(120, 384, 256, 256).planes(256, "bf16").ab_dtype == "bf16"
 
 
 def test_sm120_k1_invalid_variant_shape_rejected_at_selection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -88,6 +88,7 @@ _SM120_KEYS = frozenset(
         "epi_stages",
     }
 )
+_SM120_OPTIONAL = frozenset({"ab_dtype", "group_m"})
 #: SM90 bf16 contraction k-block. E4M3 fits twice as many elements in the same 128 bytes.
 TILE_K = 64
 #: Words of a dynamic tile's work counter (one used; the rest keep it on its own 16-byte line).
@@ -187,11 +188,8 @@ class TrimulKFK2Sm120Tile(NamedTuple):
     blocks_per_sm: int
     epi_n: int
     epi_stages: int
-
-    @property
-    def ab_dtype(self) -> str:
-        """Blackwell tiles read BF16 planes."""
-        return "bf16"
+    ab_dtype: str = "bf16"
+    group_m: int = 1
 
     @property
     def dynamic(self) -> bool:
@@ -213,11 +211,12 @@ _SM120_SMEM_ALIGN = 1024
 
 def sm120_tile_smem_bytes(tile: TrimulKFK2Sm120Tile) -> int:
     """Per-CTA dynamic shared memory in bytes for an SM120 K2 tile (matches ``SharedStorage`` layout)."""
+    ab_bytes = 1 if tile.ab_dtype == "e4m3" else 2
     members = (
-        (16 * tile.stages, 8),
-        (2 * tile.tile_m * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
-        (2 * tile.tile_n * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
+        (ab_bytes * tile.tile_m * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
+        (ab_bytes * tile.tile_n * tile.tile_k * tile.stages, _SM120_SMEM_ALIGN),
         (2 * tile.tile_m * tile.epi_n * tile.epi_stages, _SM120_SMEM_ALIGN),
+        (16 * tile.stages, 8),
     )
     offset, struct_align = 0, 1
     for size, align in members:
@@ -245,8 +244,14 @@ def _parse_sm120_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm120Tile
     variant = entry.get("kernel_variant")
     if variant not in SM120_KERNEL_VARIANTS:
         raise ValueError(f"{source}: unknown SM120 K2 variant {variant!r}; expected one of {SM120_KERNEL_VARIANTS}")
-    if set(entry) != _SM120_KEYS:
-        raise ValueError(f"{source}: {variant} takes exactly {sorted(_SM120_KEYS)}")
+    if not _SM120_KEYS <= set(entry) <= _SM120_KEYS | _SM120_OPTIONAL:
+        raise ValueError(
+            f"{source}: {variant} takes exactly {sorted(_SM120_KEYS)}, optionally {sorted(_SM120_OPTIONAL)}"
+        )
+    ab_dtype = entry.get("ab_dtype", "bf16")
+    if ab_dtype not in AB_DTYPES:
+        raise ValueError(f"{source}: {variant} takes ab_dtype as one of {AB_DTYPES}, got {ab_dtype!r}")
+    group_m = _parse_sm120_int(entry, "group_m", source) if "group_m" in entry else 1
     tile = TrimulKFK2Sm120Tile(
         variant,
         tile_m=_parse_sm120_int(entry, "tile_m", source),
@@ -258,11 +263,14 @@ def _parse_sm120_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm120Tile
         blocks_per_sm=_parse_sm120_int(entry, "blocks_per_sm", source),
         epi_n=_parse_sm120_int(entry, "epi_n", source),
         epi_stages=_parse_sm120_int(entry, "epi_stages", source),
+        ab_dtype=ab_dtype,
+        group_m=group_m,
     )
+    valid_tile_k = (64, 128) if ab_dtype == "e4m3" else (32, 64)
     supported = (
         tile.tile_m in (64, 128)
         and tile.tile_n in (64, 128)
-        and tile.tile_k in (32, 64)
+        and tile.tile_k in valid_tile_k
         and tile.stages >= 2
         and tile.warp_m >= 1
         and tile.warp_n >= 1
@@ -273,6 +281,7 @@ def _parse_sm120_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm120Tile
         and tile.epi_n % (tile.warp_n * 16) == 0
         and tile.blocks_per_sm in (1, 2)
         and tile.epi_stages in (1, 2)
+        and tile.group_m >= 1
     )
     if not supported:
         raise ValueError(f"{source}: unsupported {variant} tile {tile}")
@@ -484,6 +493,8 @@ def select(sm: int, D: int, n: int, outgoing: bool = True, ab_dtype: str = "bf16
     or ``None`` if ``D`` does not ship or, for ``e4m3``, the nearest anchor names no E4M3 tile for the direction."""
     if ab_dtype not in AB_DTYPES:
         raise ValueError(f"unknown trimul KF K2 ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
+    if ab_dtype == "e4m3" and KERNEL_ABIS.get(sm) == "sm120" and n < 256:
+        return None
     entries = anchors(sm, D, outgoing)
     if not entries:
         return None

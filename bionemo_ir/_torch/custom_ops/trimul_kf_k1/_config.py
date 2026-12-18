@@ -89,13 +89,13 @@ AB_LAYOUTS = ("dense", "padded")
 #: Row alignment of the ``padded`` layout, in elements: one 128-byte line of bf16.
 AB_PAD_ALIGN = 64
 #: Variants that write the ``padded`` layout (a compile-time flavour of each kernel).
-PADDED_VARIANTS = frozenset(ABI_VARIANTS["sm90"] + ABI_VARIANTS["sm100"])
+PADDED_VARIANTS = frozenset(ABI_VARIANTS["sm90"] + ABI_VARIANTS["sm100"] + ("K1_S1",))
 #: Rules an anchor names for its layout, see :func:`ab_layout`.
 AB_LAYOUT_RULES = ("dense", "pad_n_mod_16_8", "pad_n_mod_64_56")
 #: Types an anchor names for its planes.
 AB_DTYPES = ("bf16", "e4m3")
 #: Variants that may write E4M3 planes.
-E4M3_VARIANTS = frozenset({"K1_2"})
+E4M3_VARIANTS = frozenset({"K1_2", "K1_S0", "K1_S1"})
 E4M3_LAYOUTS = (*AB_LAYOUTS, "transposed")
 #: Row pitch E4M3 planes need, in elements: K2's TMA reads rows in whole 16-byte units.
 E4M3_PITCH_ALIGN = 16
@@ -202,6 +202,11 @@ class TrimulKFK1Selection(NamedTuple):
                 raise ValueError("only SM90 E4M3 planes can be stored transposed")
             return self._replace(ab_layout="transposed", ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3)
         if ab_dtype == "e4m3" and self.ab_pitch(n) % E4M3_PITCH_ALIGN:
+            if self.kernel_variant not in PADDED_VARIANTS:
+                raise ValueError(
+                    f"trimul KF K1 {self.kernel_variant} writes dense E4M3 planes only; N={n} is not "
+                    f"a multiple of {E4M3_PITCH_ALIGN}"
+                )
             return self._replace(ab_layout="padded", ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3)
         if self.ab_dtype == ab_dtype and self.gemm_e4m3 == gemm_e4m3:
             return self
@@ -353,7 +358,10 @@ def select(sm: int, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
     bucket = nearest_bucket(list(entries), n)
     anchor = entries[bucket]
     layout = ab_layout(anchor.ab_layout, n)
-    return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, anchor.ab_dtype)
+    ab_dtype = anchor.ab_dtype
+    if ab_dtype == "e4m3" and anchor.kernel_variant not in PADDED_VARIANTS and ab_pitch(n, layout) % E4M3_PITCH_ALIGN:
+        ab_dtype = "bf16"
+    return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, ab_dtype)
 
 
 def shipped_shapes(sm: int) -> frozenset[tuple[int, int]]:

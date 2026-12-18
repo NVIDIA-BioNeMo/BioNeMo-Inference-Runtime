@@ -655,7 +655,7 @@ class PairTransition(_ReluTransition):
             dtype: Weight dtype; ``None`` uses PyTorch's default.
             skip_create_weights: Defer weight allocation until weights are loaded.
             auto_chunk_policy: Optional chunking policy for the unfused fallback path.
-            enable_fp8: Opt-in FP8 E4M3 operand path (changes numerics). Affects only SM90
+            enable_fp8: Opt-in FP8 E4M3 operand path (changes numerics). Selects E4M3 on SM90 and SM120
                 ``(c_z=384, n * c_z=768)`` when the config specifies E4M3 and E4M3 images are
                 available; otherwise stays on BF16.
         """

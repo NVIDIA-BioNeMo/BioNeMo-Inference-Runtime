@@ -136,10 +136,10 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("Hopper E4M3 GEMM requires E4M3 planes on trimul KF K1_2");
     return;
   }
-  if (spec.planes_e4m3 || spec.transposed || spec.gemm_e4m3)
-    throw std::invalid_argument("E4M3 trimul KF K1 requires Hopper");
   if (config.cubin.kernel_sm == 100 && abi != nullptr && std::strcmp(abi, kSM100LaunchAbi) == 0)
   {
+    if (spec.planes_e4m3 || spec.transposed || spec.gemm_e4m3)
+      throw std::invalid_argument("SM100 trimul KF K1 writes BF16 planes only");
     embedded::SM100LaunchInfo const& sm100 = config.embedded_image->sm100;
     if (!sm100.enabled)
       throw std::invalid_argument("trimul KF K1 CUBIN is missing its Blackwell launch metadata");
@@ -160,9 +160,10 @@ void validate_image(KernelConfig const& config)
   {
     auto const& launch = config.embedded_image->sm100;
     if (
-      spec.target_sm != 120 || spec.kernel_variant < 0 || spec.kernel_variant > 1 || spec.padded
+      spec.target_sm != 120 || spec.kernel_variant < 0 || spec.kernel_variant > 1
+      || (spec.padded && !(spec.planes_e4m3 && spec.kernel_variant == 1)) || spec.transposed || spec.gemm_e4m3
       || !(spec.tile == KernelTile{}) || !launch.enabled || config.cubin.non_portable_cluster_size_allowed)
-      throw std::invalid_argument("trimul KF K1 CUBIN has an invalid dense SM120 variant");
+      throw std::invalid_argument("trimul KF K1 CUBIN has an invalid SM120 variant");
     if (
       launch.x.rank != 3 || launch.w_proj.rank != 2 || launch.w_gate.rank != 2 || launch.a.rank != 3
       || launch.b.rank != 3 || launch.planes.rank != 0 || launch.x.box_dims[1] == 0 || launch.w_proj.box_dims[1] == 0
@@ -402,6 +403,8 @@ void launch_k1_blackwell(
   std::int64_t const nb = params.nb;
   if (n <= 0 || nb <= 0)
     throw std::invalid_argument("trimul KF K1 needs positive n and nb");
+  if (sm120 && spec.planes_e4m3 && !spec.padded && n % 16 != 0)
+    throw std::invalid_argument("SM120 dense E4M3 trimul KF K1 requires n a multiple of 16");
   std::int64_t const nn = checked_mul(n, n, "trimul KF K1 rows");
   std::int64_t const rows = checked_mul(nb, nn, "trimul KF K1 rows");
   std::int64_t const pitch = ab_pitch(n, spec.padded);
@@ -439,11 +442,17 @@ void launch_k1_blackwell(
   }
 
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
+  CUtensorMapDataType const plane_dtype = (sm120 && spec.planes_e4m3) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
+  CUtensorMapDataType const weight_dtype = (sm120 && spec.planes_e4m3) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::BlackwellParams device_params{};
-  auto const encode
-    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  auto const encode = [&](
+                        CUtensorMap& descriptor,
+                        TmaDescriptorInfo const& info,
+                        CUtensorMapDataType dtype,
+                        TmaTensorSource const& source,
+                        char const* name)
   {
-    encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    encode_tma_descriptor(descriptor, info, dtype, source, name);
     finalize_sm100_tma_atom(descriptor);
   };
   auto const u64 = [](std::int64_t value) { return static_cast<std::uint64_t>(value); };
@@ -456,9 +465,14 @@ void launch_k1_blackwell(
     x_source = TmaTensorSource{params.x.data, {u64(n), u64(C), u64(n), u64(nb)}, {u64(C), 1, u64(n * C), u64(nn * C)}};
   else
     x_source = TmaTensorSource{params.x.data, {u64(n), u64(C), u64(nb * n), 0}, {u64(C), 1, u64(n * C), 0}};
-  encode(device_params.x_tma, metadata.x, x_source, "x");
-  encode(device_params.w_proj_tma, metadata.w_proj, matrix_source(params.w_in.data, 2 * D, C), "w_in");
-  encode(device_params.w_gate_tma, metadata.w_gate, matrix_source(params.w_gate_in.data, 2 * D, C), "w_gate_in");
+  encode(device_params.x_tma, metadata.x, expected_dtype, x_source, "x");
+  encode(device_params.w_proj_tma, metadata.w_proj, weight_dtype, matrix_source(params.w_in.data, 2 * D, C), "w_in");
+  encode(
+    device_params.w_gate_tma,
+    metadata.w_gate,
+    weight_dtype,
+    matrix_source(params.w_gate_in.data, 2 * D, C),
+    "w_gate_in");
   if (spec.padded && tiled)
     device_params.x_coord3 = CoordTensorS3{{i32(n), i32(n), i32(nb)}};
   else if (spec.padded)
@@ -473,20 +487,24 @@ void launch_k1_blackwell(
       {u64(ab_positions), u64(D), 2, u64(nb)},
       {1, u64(plane), u64(nb * D * plane), u64(D * plane)},
     };
-    encode(device_params.planes_tma, metadata.planes, planes_source, "planes");
+    encode(device_params.planes_tma, metadata.planes, plane_dtype, planes_source, "planes");
     device_params.planes_coord = CoordTensorS2{{i32(ab_positions), i32(nb)}};
   }
   else
   {
     auto const ab_source = [&](FlatTensorView const& view)
     {
+      if (sm120 && spec.padded)
+        return TmaTensorSource{view.data, {u64(ab_positions), u64(D), u64(nb), 0}, {1, u64(plane), u64(D * plane), 0}};
       return spec.padded
         ? TmaTensorSource{view.data, {u64(n), u64(D), u64(n), u64(nb)}, {1, u64(plane), u64(pitch), u64(D * plane)}}
         : TmaTensorSource{view.data, {u64(nn), u64(D), u64(nb), 0}, {1, u64(nn), u64(D * nn), 0}};
     };
-    encode(device_params.a_tma, metadata.a, ab_source(params.a), "a");
-    encode(device_params.b_tma, metadata.b, ab_source(params.b), "b");
-    if (spec.padded)
+    encode(device_params.a_tma, metadata.a, plane_dtype, ab_source(params.a), "a");
+    encode(device_params.b_tma, metadata.b, plane_dtype, ab_source(params.b), "b");
+    if (sm120 && spec.padded)
+      device_params.ab_coord2 = CoordTensorS2{{i32(ab_positions), i32(nb)}};
+    else if (spec.padded)
       device_params.ab_coord3 = CoordTensorS3{{i32(n), i32(n), i32(nb)}};
     else
       device_params.ab_coord2 = CoordTensorS2{{i32(nn), i32(nb)}};

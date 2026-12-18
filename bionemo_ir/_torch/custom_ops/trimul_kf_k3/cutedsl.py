@@ -34,7 +34,7 @@ from bionemo_ir.dsl_kernels.cute_cache import FORCE_CUBIN_ENV, CuteKernelCache
 from bionemo_ir.logger import logger
 
 from ..trimul_kf_k1.cutedsl import MAX_LAUNCH_ROWS, batch_chunks, flat_batch
-from ._config import KERNEL_ABIS, PITCHED_VARIANTS, TrimulKFK3Selection, anchors, select
+from ._config import E4M3_VARIANTS, KERNEL_ABIS, PITCHED_VARIANTS, TrimulKFK3Selection, anchors, select, w_dtypes
 from ._cubin import TrimulKFK3CubinExecutable, TrimulKFK3Sm100CubinExecutable, TrimulKFK3Sm120CubinExecutable
 
 __all__ = ["TrimulKFK3CuTe"]
@@ -46,7 +46,7 @@ CUBIN_ABIS = frozenset({"sm90", "sm100", "sm120"})
 _DISK_CACHE_TAGS = {
     "sm90": "trimul_kf_k3_cute_v3",
     "sm100": "trimul_kf_k3_cute_sm100_v1",
-    "sm120": "trimul_kf_k3_cute_sm120_v2",
+    "sm120": "trimul_kf_k3_cute_sm120_v3",
 }
 
 
@@ -77,9 +77,51 @@ class TrimulKFK3CuTe(CuteKernelCache):
             sm_version = major * 10 + minor
         self._sm_version = sm_version
 
-    def select(self, C: int, D: int, n: int) -> TrimulKFK3Selection | None:
-        """The anchor and K3 variant a call over ``n`` tokens runs, or ``None`` when ``(C, D)`` does not ship."""
-        return select(self._sm_version, C, D, n)
+    def select(self, C: int, D: int, n: int, *, allow_e4m3: bool = False) -> TrimulKFK3Selection | None:
+        """The anchor and K3 variant a call over ``n`` tokens runs, or ``None`` when ``(C, D)`` does not ship.
+
+        Args:
+            C: Pair channel width.
+            D: TriMul hidden width.
+            n: Sequence token count.
+            allow_e4m3: Permit selecting an E4M3 weight variant where configured for ``(C, D)``.
+        """
+        return select(self._sm_version, C, D, n, allow_e4m3=allow_e4m3)
+
+    def offers_e4m3(self, C: int, D: int) -> bool:
+        """Whether any shipped anchor for ``(C, D)`` on this SM declares E4M3 weights.
+
+        Args:
+            C: Pair channel width.
+            D: TriMul hidden width.
+        """
+        dtypes = w_dtypes(self._sm_version, C, D)
+        return bool(dtypes and "e4m3" in dtypes.values())
+
+    def supports_e4m3(self, C: int, D: int, kernel_variant: str, residual: bool) -> bool:
+        """Whether this build can run ``kernel_variant`` with dynamic-scale E4M3 weights.
+
+        Args:
+            C: Pair channel width.
+            D: TriMul hidden width.
+            kernel_variant: K3 variant name (e.g. ``"K3_S1"``).
+            residual: Whether the fused residual-add variant is queried.
+        """
+        if kernel_variant not in E4M3_VARIANTS or KERNEL_ABIS.get(self._sm_version) != "sm120":
+            return False
+        if not self.force_cubin():
+            try:
+                load_source_module(__package__)
+            except ImportError:
+                pass
+            else:
+                return True
+        key = self._key(C, D, kernel_variant, residual, w_dtype="e4m3")
+        try:
+            self._load_cubin_executable(key, C, D, kernel_variant, residual, w_dtype="e4m3")
+        except (CuTeDSLKernelLibraryError, RuntimeError):
+            return False
+        return True
 
     def ships(self, C: int, D: int, residual: bool) -> bool:
         """Whether this build can run ``(C, D)`` with or without the residual, from source or packaged CUBINs."""
@@ -102,12 +144,16 @@ class TrimulKFK3CuTe(CuteKernelCache):
             return False
         return True
 
-    def _key(self, C: int, D: int, kernel_variant: str, residual: bool, pitched: bool = False) -> tuple:
+    def _key(
+        self, C: int, D: int, kernel_variant: str, residual: bool, pitched: bool = False, w_dtype: str = "bf16"
+    ) -> tuple:
         # Two devices can have the same SM generation but different persistent grids and CUDA contexts.
         # A registry-only query on a CPU host must not initialize CUDA.
         device = torch.cuda.current_device() if torch.cuda.is_initialized() else None
         key = (self._sm_version, C, D, kernel_variant, residual, device)
-        return (*key, "pitched") if pitched else key
+        if pitched:
+            key = (*key, "pitched")
+        return (*key, w_dtype) if w_dtype != "bf16" else key
 
     def _load_cubin_executable(
         self,
@@ -118,6 +164,7 @@ class TrimulKFK3CuTe(CuteKernelCache):
         residual: bool,
         source_error: Exception | None = None,
         pitched: bool = False,
+        w_dtype: str = "bf16",
     ) -> Any:
         kernel_abi = KERNEL_ABIS[self._sm_version]
         if kernel_abi not in CUBIN_ABIS:
@@ -130,6 +177,7 @@ class TrimulKFK3CuTe(CuteKernelCache):
                 f"trimul KF K3 runs from source only on SM{self._sm_version}, and this build has no kernel sources"
             ) from source_error
         product = "pitched" if pitched else "dense"
+        e4m3 = w_dtype == "e4m3"
         cached = self._compiled_cache.get(key)
         if isinstance(cached, CuTeDSLKernelLibraryExecutable):
             return cached
@@ -138,13 +186,15 @@ class TrimulKFK3CuTe(CuteKernelCache):
 
         def make(library: ModuleType, launcher: Any) -> CuTeDSLKernelLibraryExecutable:
             if kernel_abi == "sm90":
+                if e4m3:
+                    raise CuTeDSLKernelVariantUnavailable(f"trimul KF K3 {kernel_variant} does not support E4M3")
                 return TrimulKFK3CubinExecutable(
                     library, launcher, self._sm_version, C, D, kernel_variant, residual, pitched
                 )
             if pitched:
                 raise CuTeDSLKernelVariantUnavailable(f"trimul KF K3 {kernel_variant} reads a dense product only")
             cls = TrimulKFK3Sm120CubinExecutable if kernel_abi == "sm120" else TrimulKFK3Sm100CubinExecutable
-            return cls(library, launcher, self._sm_version, C, D, kernel_variant, residual)
+            return cls(library, launcher, self._sm_version, C, D, kernel_variant, residual, e4m3=e4m3)
 
         try:
             executable = populate_compiled_cache_from_library(TrimulKFK3CuTe._compiled_cache, key, "trimul_kf_k3", make)
@@ -152,12 +202,13 @@ class TrimulKFK3CuTe(CuteKernelCache):
             if self.force_cubin():
                 raise RuntimeError(
                     f"{FORCE_CUBIN_ENV}=1 forces the trimul KF K3 CUBIN path, but no CUBIN is available for "
-                    f"SM{self._sm_version}, C={C}, D={D}, {kernel_variant}, residual={residual}, {product} product"
+                    f"SM{self._sm_version}, C={C}, D={D}, {kernel_variant}, residual={residual}, "
+                    f"{product} product, w_dtype={w_dtype}"
                 ) from library_error
             raise library_error from source_error
         logger.info(
             f"CuTeDSL trimul KF K3: using CUBIN kernel for SM{self._sm_version}, C={C}, D={D}, {kernel_variant}, "
-            f"residual={residual}, {product} product"
+            f"residual={residual}, {product} product, w_dtype={w_dtype}"
         )
         return executable
 
@@ -179,30 +230,44 @@ class TrimulKFK3CuTe(CuteKernelCache):
             return False
         return True
 
-    def _get_or_compile(self, C: int, D: int, kernel_variant: str, residual: bool, pitched: bool = False) -> Any:
-        key = self._key(C, D, kernel_variant, residual, pitched)
+    def _get_or_compile(
+        self, C: int, D: int, kernel_variant: str, residual: bool, pitched: bool = False, w_dtype: str = "bf16"
+    ) -> Any:
+        key = self._key(C, D, kernel_variant, residual, pitched, w_dtype)
         executable = TrimulKFK3CuTe._compiled_cache.get(key)
         force_cubin = self.force_cubin()
         if executable is not None and (not force_cubin or isinstance(executable, CuTeDSLKernelLibraryExecutable)):
             return executable
         if force_cubin:
-            return self._load_cubin_executable(key, C, D, kernel_variant, residual, pitched=pitched)
+            return self._load_cubin_executable(key, C, D, kernel_variant, residual, pitched=pitched, w_dtype=w_dtype)
         try:
             source = load_source_module(__package__)
         except ImportError as source_error:
-            return self._load_cubin_executable(key, C, D, kernel_variant, residual, source_error, pitched)
+            return self._load_cubin_executable(
+                key, C, D, kernel_variant, residual, source_error, pitched, w_dtype=w_dtype
+            )
 
         num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         kernel_abi = KERNEL_ABIS[self._sm_version]
-        disk_key = (_DISK_CACHE_TAGS[kernel_abi], self._sm_version, C, D, kernel_variant, residual, pitched, num_sms)
+        disk_key = (
+            _DISK_CACHE_TAGS[kernel_abi],
+            self._sm_version,
+            C,
+            D,
+            kernel_variant,
+            residual,
+            pitched,
+            num_sms,
+            *(("e4m3",) if w_dtype == "e4m3" else ()),
+        )
         executable = self.load_from_cache(disk_key)
         if executable is None:
             logger.info(
                 f"CuTeDSL trimul KF K3: compiling {kernel_variant} residual={residual} for SM{self._sm_version}, "
-                f"C={C}, D={D}, {'pitched' if pitched else 'dense'} product"
+                f"C={C}, D={D}, {'pitched' if pitched else 'dense'} product, w_dtype={w_dtype}"
             )
             executable = source.compile_trimul_kf_k3_source(
-                self.compile, kernel_variant, C, D, residual, num_sms, pitched
+                self.compile, kernel_variant, C, D, residual, num_sms, pitched, w_dtype=w_dtype
             )
             self.save_to_cache(disk_key, executable)
         TrimulKFK3CuTe._compiled_cache[key] = executable
@@ -220,11 +285,17 @@ class TrimulKFK3CuTe(CuteKernelCache):
         eps: float,
         selection: TrimulKFK3Selection,
         out: torch.Tensor,
+        *,
+        w_dtype: str = "bf16",
     ) -> torch.Tensor:
         """Run ``selection``'s variant into ``out``; the caller has validated the operands.
 
         ``prod`` is dense or, for one of the :data:`PITCHED_VARIANTS`, a view of K2's ``[B, D, N, P]`` buffer: rows
         ``P`` elements apart, channels ``N`` rows apart. A pitched product runs the variant's per-row image.
+
+        Args:
+            w_dtype: Dtype of the ``w_out`` and ``w_gate_out`` tensors actually passed to ``run`` (``"bf16"`` or
+                ``"e4m3"``); this may differ from ``selection.w_dtype`` when the backend falls back to BF16.
         """
         B, N, _, C = x.shape
         D = prod.shape[1]
@@ -239,7 +310,7 @@ class TrimulKFK3CuTe(CuteKernelCache):
         # Source compilation sizes its persistent grid on the current device; launch selects that device's stream.
         on_device = x.get_device() == torch.cuda.current_device()
         with contextlib.nullcontext() if on_device else torch.cuda.device(x.device):
-            executable = self._get_or_compile(C, D, selection.kernel_variant, residual, pitched)
+            executable = self._get_or_compile(C, D, selection.kernel_variant, residual, pitched, w_dtype=w_dtype)
             if single_launch:
                 # Tiles never straddle batches and every offset past a batch is 64-bit: one launch
                 # covers the whole batch. The kernel reduces its own row statistics.

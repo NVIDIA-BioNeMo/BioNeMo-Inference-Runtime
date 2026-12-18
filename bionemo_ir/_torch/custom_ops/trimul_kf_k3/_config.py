@@ -69,6 +69,9 @@ CENTRED_VARIANTS = frozenset({"K3_4"})
 ONE_LAUNCH_VARIANTS = frozenset({"K3_4"})
 #: Variants that also read a product at a row pitch past N, from per-row tiles: every variant a shipped shape selects.
 PITCHED_VARIANTS = frozenset({"K3_0", "K3_2", "K3_3", "K3_4"})
+#: Variants that also ship a dynamic-scale E4M3 weight/MMA specialization.
+E4M3_VARIANTS = frozenset({"K3_S1"})
+W_DTYPES = ("bf16", "e4m3")
 PROD_LAYOUTS = ("dense", "pitched")
 PROD_LAYOUT_RULES = ("dense", "pitched", "pitched_n_mod_64_ge_56")
 #: The ``(C, D)`` pairs each SM100 variant is built and validated for.
@@ -107,6 +110,7 @@ class TrimulKFK3Selection(NamedTuple):
     bucket: int
     kernel_variant: str
     prod_layout: str = "dense"
+    w_dtype: str = "bf16"
 
     @property
     def reads_stats(self) -> bool:
@@ -165,9 +169,11 @@ def parse_configs(configs: dict[str, Any], source: str = "configs", kernel_abi: 
         if (
             not isinstance(entry, dict)
             or "kernel_variant" not in entry
-            or set(entry) - {"kernel_variant", "prod_layout"}
+            or set(entry) - {"kernel_variant", "prod_layout", "w_dtype"}
         ):
-            raise ValueError(f"{source}: {key} must hold one 'kernel_variant' and optionally its 'prod_layout' rule")
+            raise ValueError(
+                f"{source}: {key} must hold one 'kernel_variant' and optionally 'prod_layout' and 'w_dtype'"
+            )
         variant = entry["kernel_variant"]
         if variant not in variants:
             raise ValueError(
@@ -176,6 +182,9 @@ def parse_configs(configs: dict[str, Any], source: str = "configs", kernel_abi: 
         rule = entry.get("prod_layout", "dense")
         if rule not in PROD_LAYOUT_RULES or (rule != "dense" and variant not in PITCHED_VARIANTS):
             raise ValueError(f"{source}: {key} names product layout rule {rule!r} {variant} cannot follow")
+        w_dtype = entry.get("w_dtype", "bf16")
+        if w_dtype not in W_DTYPES or (w_dtype != "bf16" and variant not in E4M3_VARIANTS):
+            raise ValueError(f"{source}: {key} names weight dtype {w_dtype!r} {variant} does not support")
         entries[int(match["bucket"])] = variant
     if not entries:
         raise ValueError(f"{source}: declares no K3 variant")
@@ -187,6 +196,13 @@ def parse_layout_rules(configs: dict[str, Any], source: str = "configs", kernel_
     parse_configs(configs, source, kernel_abi)
     rules = {int(_KEY_RE.fullmatch(key)["bucket"]): entry.get("prod_layout", "dense") for key, entry in configs.items()}
     return dict(sorted(rules.items()))
+
+
+def parse_w_dtypes(configs: dict[str, Any], source: str = "configs", kernel_abi: str = "sm90") -> dict[int, str]:
+    """``anchor -> weight dtype`` for one bundle's ``configs`` (validated by :func:`parse_configs`)."""
+    parse_configs(configs, source, kernel_abi)
+    dtypes = {int(_KEY_RE.fullmatch(key)["bucket"]): entry.get("w_dtype", "bf16") for key, entry in configs.items()}
+    return dict(sorted(dtypes.items()))
 
 
 def _bundle_entries(sm: int, C: int, D: int, parse: Any = parse_configs) -> dict[int, str] | None:
@@ -217,19 +233,25 @@ def layout_rules(sm: int, C: int, D: int) -> dict[int, str] | None:
     return _bundle_entries(sm, C, D, parse_layout_rules)
 
 
+def w_dtypes(sm: int, C: int, D: int) -> dict[int, str] | None:
+    """``anchor -> weight dtype`` shipped for ``(C, D)`` on ``sm``, or ``None``."""
+    return _bundle_entries(sm, C, D, parse_w_dtypes)
+
+
 def nearest_bucket(buckets: tuple[int, ...] | list[int], seqlen: int) -> int:
     """The anchor closest to ``seqlen``, ties going to the smaller."""
     return min(buckets, key=lambda anchor: (abs(anchor - seqlen), anchor))
 
 
-def select(sm: int, C: int, D: int, n: int) -> TrimulKFK3Selection | None:
-    """The anchor, K3 variant and product layout a call over ``n`` tokens runs, or ``None`` when ``(C, D)`` does not
-    ship."""
+def select(sm: int, C: int, D: int, n: int, *, allow_e4m3: bool = False) -> TrimulKFK3Selection | None:
+    """The anchor, K3 variant, product layout and weight dtype a call over ``n`` tokens runs, or ``None`` when
+    ``(C, D)`` does not ship."""
     entries = anchors(sm, C, D)
     if not entries:
         return None
     bucket = nearest_bucket(list(entries), n)
-    return TrimulKFK3Selection(bucket, entries[bucket], prod_layout(layout_rules(sm, C, D)[bucket], n))
+    w_dtype = w_dtypes(sm, C, D)[bucket] if allow_e4m3 else "bf16"
+    return TrimulKFK3Selection(bucket, entries[bucket], prod_layout(layout_rules(sm, C, D)[bucket], n), w_dtype)
 
 
 def shipped_shapes(sm: int) -> frozenset[tuple[int, int]]:

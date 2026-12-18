@@ -241,6 +241,9 @@ class _Sm100Spec:
     sm120: tuple[tuple[str, int | tuple[int, ...]], ...] = ()
     # Per-launch-ABI (operand, rank) pairs when a family ships several SM120 ABIs with distinct map sets.
     sm120_by_abi: tuple[tuple[str, tuple[tuple[str, int | tuple[int, ...]], ...]], ...] = ()
+    byte_field: str = ""
+    byte_operands: tuple[str, ...] = ()
+    byte_sm120_only: bool = False
 
     def sm120_operands(self, launch_abi: str) -> tuple[tuple[str, int | tuple[int, ...]], ...] | None:
         if self.sm120_by_abi:
@@ -564,7 +567,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             # The persistent image of a shape (the full tile at split 1 only) beside the one taking every layout;
             # every image published before the field is the latter's predecessor.
             _Field("is_persistent", _BOOL, "bool is_persistent;", default=False),
-            # SM90 ReLU image with E4M3 GEMM 1 operands (bf16 GEMM 2); legacy images default to bf16.
+            # SM90 or SM120 ReLU image with E4M3 GEMM operands; legacy images default to bf16.
             _Field("ab_e4m3", _BOOL, "bool ab_e4m3;", default=False),
         ),
         runtime_key=("is_bfloat16", "width", "hidden", "is_silu_gate", "is_persistent", "ab_e4m3"),
@@ -578,6 +581,9 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             optional=(("output", 2),),
             fp16_operands=(("w2", "transition_mlp_w_norm_sm100_f16_v1"),),
             sm120=(("x", 2), ("w1", 2), ("w2", 2), ("output", 2)),
+            byte_field="ab_e4m3",
+            byte_operands=("w1", "w2"),
+            byte_sm120_only=True,
         ),
     ),
     # A sample-major image maps x and the output as [atoms, C, samples] (rank 3), the others as rows (rank 2).
@@ -741,6 +747,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             ranks=((3, 4), 2, 2),
             optional=(("planes", 4), ("a", (3, 4)), ("b", (3, 4))),
             sm120=(("x", 3), ("w_proj", 2), ("w_gate", 2), ("a", 3), ("b", 3)),
+            byte_field="planes_e4m3",
+            byte_operands=("w_proj", "w_gate", "a", "b"),
         ),
     ),
     "trimul_kf_k2": _FamilySpec(
@@ -772,6 +780,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("epi_n", _COUNT, "std::uint32_t epi_n;", suffix="U", default=0),
             _Field("epi_stages", _COUNT, "std::uint32_t epi_stages;", suffix="U", default=0),
             _Field("ab_e4m3", _BOOL, "bool ab_e4m3;", default=False),
+            _Field("group_m", _POSITIVE, "std::uint32_t group_m;", suffix="U", default=1),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -794,6 +803,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "epi_n",
             "epi_stages",
             "ab_e4m3",
+            "group_m",
         ),
         sm90=_Sm90Spec("enabled", ("a", "b", "prod"), rank=3, byte_field="ab_e4m3", byte_operands=("a", "b")),
         # K2_B2 also loads its narrow tails of b (b_tail) and of a (a_tail), b in a's place (b_as_a), and stores
@@ -805,6 +815,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             clusters=True,
             optional=(("b_tail", 3), ("a_tail", 3), ("b_as_a", 3), ("prod_t", 3)),
             sm120=(("a", 3), ("b", 3), ("prod", 3)),
+            byte_field="ab_e4m3",
+            byte_operands=("a", "b"),
         ),
     ),
     "trimul_kf_k3": _FamilySpec(
@@ -831,8 +843,9 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             # Every image published before the pitched product read a dense one.
             _Field("pitched", _BOOL, "bool pitched;", default=False),
             _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
+            _Field("e4m3", _BOOL, "bool e4m3;", default=False),
         ),
-        runtime_key=("is_bfloat16", "C", "D", "kernel_variant", "residual", "pitched"),
+        runtime_key=("is_bfloat16", "C", "D", "kernel_variant", "residual", "pitched", "e4m3"),
         # A weights-resident image stores its output from registers and records no output map. A pitched image
         # reads the product as (N, D, N, B) and x, and stores the output, as (N, C, B * N).
         sm90=_Sm90Spec(
@@ -845,6 +858,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             clusters=True,
             ranks=(3, 3, 2, 2, 3),
             sm120=(("prod", 3), ("x", 3), ("w_out", 2), ("w_gate", 2), ("output", 3)),
+            byte_field="e4m3",
+            byte_operands=("w_out", "w_gate"),
         ),
     ),
     # The SM90 image loads with cp.async, not TMA, so neither ABI records tensor maps.
@@ -1200,7 +1215,7 @@ def _validate_sm90_launch(
 
 
 def _validate_sm100_launch(
-    spec: _Sm100Spec, value: object, where: str, dtype: str, kernel_sm: int, launch_abi: str
+    spec: _Sm100Spec, value: object, where: str, dtype: str, kernel_sm: int, launch_abi: str, byte: bool = False
 ) -> None:
     has_sm120 = bool(spec.sm120 or spec.sm120_by_abi)
     if kernel_sm != 100 and not (has_sm120 and kernel_sm == 120):
@@ -1233,15 +1248,25 @@ def _validate_sm100_launch(
             _fail(f"{where}: unsupported SM120 launch_abi {launch_abi!r}")
         _exact_keys(descriptors, {name for name, _ in expected_operands}, f"{where}.tma_descriptors")
         for name, rank in expected_operands:
-            _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank)
+            _validate_tma_descriptor(
+                descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, byte and name in spec.byte_operands
+            )
         return
+    if byte and spec.byte_sm120_only:
+        _fail(f"{where} does not support {spec.byte_field}=true for kernel_sm={kernel_sm}; only SM120 is supported")
     recorded_optional = set(descriptors) & {name for name, _ in spec.optional}
     _exact_keys(descriptors, set(spec.operands) | recorded_optional, f"{where}.tma_descriptors")
     ranks = spec.ranks or (spec.rank,) * len(spec.operands)
     for name, rank in (*zip(spec.operands, ranks, strict=True), *spec.optional):
         if name in descriptors:
             operand_dtype = "f16" if (name, launch_abi) in spec.fp16_operands else dtype
-            _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", operand_dtype, rank)
+            _validate_tma_descriptor(
+                descriptors[name],
+                f"{where}.tma_descriptors.{name}",
+                operand_dtype,
+                rank,
+                byte and name in spec.byte_operands,
+            )
     recorded_ranks = tuple(descriptors[name]["rank"] for name in spec.operands)
     if spec.kernels and (cluster, recorded_ranks) not in spec.kernels:
         expected = " or ".join(f"cluster {list(c)} with ranks {list(r)}" for c, r in spec.kernels)
@@ -1382,6 +1407,7 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
             variant.dtype,
             variant.kernel_sm,
             variant.launch_abi,
+            bool(spec.sm100.byte_field and metadata.get(spec.sm100.byte_field, False)),
         )
     if "num_threads" in metadata and cast(int, metadata["num_threads"]) > 1024:
         _fail(f"{where}.num_threads exceeds 1024")

@@ -154,8 +154,13 @@ void validate_image(KernelConfig const& config)
     throw std::invalid_argument(
       "embedded CUBIN does not support configured device SM" + std::to_string(config.spec.target_sm));
   KernelSpec const& spec = config.spec;
-  if (spec.ab_e4m3 && (!sm90 || spec.activation != Activation::kReLU || spec.width % 128 != 0))
-    throw std::invalid_argument("fused transition E4M3 CUBIN is supported only for SM90 ReLU with width % 128 == 0");
+  if (spec.ab_e4m3)
+  {
+    bool const valid_sm90 = sm90 && spec.activation == Activation::kReLU && spec.width % 128 == 0;
+    bool const valid_sm120 = sm120 && spec.activation == Activation::kReLU && spec.width == 384 && spec.hidden == 768;
+    if (!valid_sm90 && !valid_sm120)
+      throw std::invalid_argument("fused transition E4M3 CUBIN is supported only for SM90 or SM120 ReLU");
+  }
   if (
     spec.width <= 0 || spec.hidden <= 0 || spec.num_threads < kWarpgroupThreads || spec.num_threads > 1024
     || spec.num_threads % (sm120 ? 32U : kWarpgroupThreads) != 0 || spec.tile_m == 0 || spec.tile_m % num_wg(spec) != 0
@@ -209,11 +214,24 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
   bool const has_mask = params.mask.data != 0;
   if (has_mask)
     validate_flat(params.mask, rows, kBf16Bytes, device, "mask");
+  bool const sm120 = config.cubin.kernel_sm == 120;
   std::int64_t image_elements = 0;
+  std::uint64_t image_elem_bytes = kBf16Bytes;
   if (spec.ab_e4m3)
   {
-    /* E4M3 W1 and W2 each hold 1 byte per element (width * hidden bf16-viewed elements total). */
-    image_elements = checked_mul(width, hidden, "fused transition image");
+    if (sm120)
+    {
+      /* SM120 E4M3 packs float8_e4m3fn W1 and W2 (1 byte per element, (blocks + 1) * width * hidden elements). */
+      image_elements
+        = checked_mul(checked_mul(blocks + 1, width, "fused transition image"), hidden, "fused transition image");
+      image_elem_bytes = 1;
+    }
+    else
+    {
+      /* SM90 E4M3 packs uint8 W1 and W2 in a bf16-viewed tensor (width * hidden bf16 elements = 2*width*hidden bytes).
+       */
+      image_elements = checked_mul(width, hidden, "fused transition image");
+    }
   }
   else
   {
@@ -225,9 +243,11 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
   validate_flat(params.image, image_elements, 16, device, "image");
   validate_tensor(params.vec, "vec", 16);
   check_device(params.vec.device, device, "vec");
-  std::int64_t const expected_vec = spec.ab_e4m3 ? 2 * hidden + width + 2 : blocks * hidden + width;
+  std::int64_t const expected_vec = !spec.ab_e4m3 ? blocks * hidden + width
+    : sm120                                       ? 2 * (blocks * hidden + width)
+                                                  : 2 * hidden + width + 2;
   if (params.vec.shape[0] != expected_vec)
-    throw std::invalid_argument("vec must hold one fp32 bias per W1 row and per output channel");
+    throw std::invalid_argument("vec must hold the expected fp32 biases (and E4M3 weight scales when ab_e4m3)");
 
   /* Each row is read before the thread that writes it stores it, so output may be x itself. A partial overlap would
    * let one tile write rows another has yet to read, and every CTA reads the mask, the lengths and the weights.
@@ -239,7 +259,7 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
     throw std::invalid_argument("fused transition output must be x itself or not overlap it");
   Span const read_only[] = {
     {params.mask.data, has_mask ? static_cast<std::uint64_t>(rows) * kBf16Bytes : 0, "mask"},
-    {params.image.data, static_cast<std::uint64_t>(image_elements) * kBf16Bytes, "image"},
+    {params.image.data, static_cast<std::uint64_t>(image_elements) * image_elem_bytes, "image"},
     {params.vec.data, static_cast<std::uint64_t>(params.vec.shape[0]) * kWordBytes, "vec"},
     {params.n_valid.data, pair_map ? static_cast<std::uint64_t>(params.n_valid.shape[0]) * kWordBytes : 0, "n_valid"},
   };
@@ -444,20 +464,22 @@ void launch_sm120(
   std::uint64_t const hidden = spec.hidden;
   std::uint64_t const blocks = w1_blocks(spec.activation);
   std::uint64_t const rows = params.rows;
+  std::uint64_t const w_elem_bytes = spec.ab_e4m3 ? 1 : kBf16Bytes;
   TmaTensorSource const x_source{params.x.data, {width, rows, 0, 0}, {1, width, 0, 0}};
   TmaTensorSource const output_source{params.output.data, {width, rows, 0, 0}, {1, width, 0, 0}};
   TmaTensorSource const w1_source{params.image.data, {width, blocks * hidden, 0, 0}, {1, width, 0, 0}};
   TmaTensorSource const w2_source{
-    params.image.data + blocks * width * hidden * kBf16Bytes,
+    params.image.data + blocks * width * hidden * w_elem_bytes,
     {hidden, width, 0, 0},
     {1, hidden, 0, 0},
   };
   abi::SM120Params device_params{};
   auto const dtype = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+  auto const w_dtype = spec.ab_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : dtype;
   encode_tma_descriptor(device_params.x_tma, metadata.x, dtype, x_source, "x");
   encode_tma_descriptor(device_params.output_tma, metadata.output, dtype, output_source, "output");
-  encode_tma_descriptor(device_params.w1_tma, metadata.w1, dtype, w1_source, "w1");
-  encode_tma_descriptor(device_params.w2_tma, metadata.w2, dtype, w2_source, "w2");
+  encode_tma_descriptor(device_params.w1_tma, metadata.w1, w_dtype, w1_source, "w1");
+  encode_tma_descriptor(device_params.w2_tma, metadata.w2, w_dtype, w2_source, "w2");
   finalize_sm100_tma_atom(device_params.x_tma);
   finalize_sm100_tma_atom(device_params.output_tma);
   finalize_sm100_tma_atom(device_params.w1_tma);

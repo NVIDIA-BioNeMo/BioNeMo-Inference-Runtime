@@ -90,6 +90,9 @@ class TrimulKFInputFold:
     centred: bool = False
     ab_scale: torch.Tensor | None = None
     gemm_e4m3: bool = False
+    e4m3_proj: torch.Tensor | None = None
+    e4m3_gate: torch.Tensor | None = None
+    e4m3_vec: torch.Tensor | None = None
     C: int = field(init=False)
     D: int = field(init=False)
     device: torch.device = field(init=False)
@@ -121,6 +124,22 @@ class TrimulKFInputFold:
             or not self.ab_scale.is_contiguous()
         ):
             raise ValueError(f"TrimulKFInputFold needs a contiguous fp32 ab_scale [{rows}] beside the folds")
+        if any(t is not None for t in (self.e4m3_proj, self.e4m3_gate, self.e4m3_vec)) and (
+            self.e4m3_proj is None
+            or self.e4m3_gate is None
+            or self.e4m3_vec is None
+            or self.e4m3_proj.shape != (rows, C)
+            or self.e4m3_gate.shape != (rows, C)
+            or self.e4m3_vec.shape != (8 * D,)
+            or self.e4m3_proj.dtype != torch.float8_e4m3fn
+            or self.e4m3_gate.dtype != torch.float8_e4m3fn
+            or self.e4m3_vec.dtype != torch.float32
+            or any(
+                not t.is_contiguous() or t.device != self.proj.device
+                for t in (self.e4m3_proj, self.e4m3_gate, self.e4m3_vec)
+            )
+        ):
+            raise ValueError("TrimulKFInputFold E4M3 weights must be contiguous float8_e4m3fn [2D, C] + fp32 [8D]")
         object.__setattr__(self, "C", C)
         object.__setattr__(self, "D", D)
         object.__setattr__(self, "device", self.proj.device)
@@ -283,7 +302,29 @@ def fold_input_weights(
     gate, gate_sum, gate_shift = fold(folded[rows:], g_in_weight, g_in_bias)
     pairs = torch.stack((proj.view(-1, 8, C), gate.view(-1, 8, C)), dim=1).reshape(2 * rows, C)
     vec = torch.cat((proj_sum, proj_shift, gate_sum, gate_shift)).contiguous()
-    return TrimulKFInputFold(proj, gate, pairs, vec, centred, ab_scale)
+    e4m3_proj = e4m3_gate = e4m3_vec = None
+    if ab_scale is not None:
+
+        def quant_rows(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            row_max = w.abs().amax(dim=-1)
+            scale = torch.where(row_max > 0, row_max / E4M3_MAX, torch.ones_like(row_max))
+            q = (w / scale[:, None]).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn).contiguous()
+            return q, scale.contiguous()
+
+        e4m3_proj, s_wp = quant_rows(scaled[:rows])
+        e4m3_gate, s_wg = quant_rows(scaled[rows:])
+        e4m3_vec = torch.cat((s_wp, proj_shift, s_wg, gate_shift)).contiguous()
+    return TrimulKFInputFold(
+        proj,
+        gate,
+        pairs,
+        vec,
+        centred,
+        ab_scale,
+        e4m3_proj=e4m3_proj,
+        e4m3_gate=e4m3_gate,
+        e4m3_vec=e4m3_vec,
+    )
 
 
 @dataclass(frozen=True)
@@ -449,10 +490,19 @@ class TrimulKFK1Op:
             )
         if launch.centred and not launch.gemm_e4m3 and not fold.centred:
             raise ValueError(f"trimul KF K1 {launch.kernel_variant} needs fold_input_weights(..., centred=True)")
-        w_in, w_gate_in = (fold.interleaved, None) if launch.interleaved else (fold.proj, fold.gate)
-        if any(t.data_ptr() % 16 for t in (w_in, w_gate_in, fold.vec) if t is not None):
+        use_e4m3_weights = (
+            self.backend.kernel_abi == "sm120" and launch.ab_dtype == "e4m3" and launch.kernel_variant == "K1_S1"
+        )
+        if use_e4m3_weights:
+            if fold.e4m3_proj is None or fold.e4m3_gate is None or fold.e4m3_vec is None:
+                raise ValueError("SM120 E4M3 trimul KF K1 requires fold_input_weights(..., ab_scale=...)")
+            w_in, w_gate_in, vec_in = fold.e4m3_proj, fold.e4m3_gate, fold.e4m3_vec
+        else:
+            w_in, w_gate_in = (fold.interleaved, None) if launch.interleaved else (fold.proj, fold.gate)
+            vec_in = fold.vec
+        if any(t.data_ptr() % 16 for t in (w_in, w_gate_in, vec_in) if t is not None):
             raise ValueError("trimul KF K1 needs 16-byte-aligned folded weights and terms")
-        return self.backend.run(x, actual_seqlen, w_in, w_gate_in, fold.vec, float(eps), launch)
+        return self.backend.run(x, actual_seqlen, w_in, w_gate_in, vec_in, float(eps), launch)
 
 
 def get_trimul_kf_k1_op(

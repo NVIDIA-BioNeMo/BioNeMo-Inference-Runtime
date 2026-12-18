@@ -382,7 +382,9 @@ class TriangleMultiplicationNode(nn.Module):
                 False for checkpoints trained without one, which would
                 otherwise load a bias the weights do not carry.
             enable_fp8: Allow K1 and K2 to exchange E4M3 planes where both
-                kernels support them. K2 still writes a BF16 product for K3.
+                kernels support them, and enable K3 to use dynamic-scale E4M3
+                weights independently on SM120. K2 still writes a BF16 product
+                for K3.
         """
         super().__init__()
         if hidden_dim is None:
@@ -549,7 +551,7 @@ class TriangleMultiplicationNode(nn.Module):
         ops = (
             get_trimul_kf_k1_op(self.dtype, self.dim, self.hidden_dim, allow_e4m3=self.enable_fp8),
             get_trimul_kf_k2_op(self.dtype, self.hidden_dim, outgoing),
-            get_trimul_kf_k3_op(self.dtype, self.dim, self.hidden_dim),
+            get_trimul_kf_k3_op(self.dtype, self.dim, self.hidden_dim, allow_e4m3=self.enable_fp8),
         )
         return None if any(op is None for op in ops) else ops
 
@@ -586,7 +588,7 @@ class TriangleMultiplicationNode(nn.Module):
         def on(weight: torch.Tensor | None) -> torch.Tensor | None:
             return None if weight is None else weight.to(device)
 
-        k1, k2, _ = self._kf_ops
+        k1, k2, k3 = self._kf_ops
         norm = on(self.norm_in.weight), on(self.norm_in.bias)
         proj, bias = on(self.p_in.weight), on(self.p_in.bias)
         inputs = (*norm, proj, on(self.g_in.weight), bias, on(self.g_in.bias))
@@ -606,6 +608,7 @@ class TriangleMultiplicationNode(nn.Module):
             on(self.g_out.weight),
             on(self.p_out.bias),
             on(self.g_out.bias),
+            quantize_e4m3=k3.runs_e4m3,
         )
         self._kf_folds = _KFFolds(bf16, output, e4m3)
 

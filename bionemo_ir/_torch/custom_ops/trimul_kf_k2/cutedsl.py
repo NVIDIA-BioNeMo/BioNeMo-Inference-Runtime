@@ -118,6 +118,8 @@ class TrimulKFK2CuTe(CuteKernelCache):
     def _key(self, outgoing: bool, tile: K2Tile) -> tuple:
         if self._sm_version == 90 and tile.ab_dtype == "bf16":
             return (self._sm_version, outgoing, *tile[:-1])
+        if isinstance(tile, TrimulKFK2Sm120Tile) and tile.ab_dtype == "bf16" and tile.group_m == 1:
+            return (self._sm_version, outgoing, *tile[:-2])
         return (self._sm_version, outgoing, *tile)
 
     def _load_cubin_executable(

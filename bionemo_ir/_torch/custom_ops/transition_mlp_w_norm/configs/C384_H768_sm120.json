@@ -2,6 +2,7 @@
   "kernel_abi": "sm120",
   "configs": {
     "act=relu": {
+      "ab_dtype": "e4m3",
       "layouts": [
         {
           "waves": 1.0,

@@ -57,7 +57,8 @@ void bind(nb::module_& parent)
     .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
     .def_ro("epi_n", &KernelSpec::epi_n)
     .def_ro("epi_stages", &KernelSpec::epi_stages)
-    .def_ro("ab_e4m3", &KernelSpec::ab_e4m3);
+    .def_ro("ab_e4m3", &KernelSpec::ab_e4m3)
+    .def_ro("group_m", &KernelSpec::group_m);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -114,7 +115,9 @@ void bind(nb::module_& parent)
     "warp_n"_a,
     "blocks_per_sm"_a,
     "epi_n"_a,
-    "epi_stages"_a);
+    "epi_stages"_a,
+    "ab_e4m3"_a = false,
+    "group_m"_a = 1U);
   module.def(
     "launch",
     [](KernelConfig const& config, LaunchParams const& params)

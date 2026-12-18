@@ -282,3 +282,91 @@ def test_sm120_swiglu_negative_gates(mode: str, monkeypatch: pytest.MonkeyPatch)
             torch.testing.assert_close(got.float(), ref, atol=2e-2, rtol=2e-2)
 
     run_cutedsl_test_mode(mode, monkeypatch, TransitionMlpWNormCuTe, w_norm_cutedsl, operation)
+
+
+@pytest.mark.parametrize("mode", _MODES)
+def test_sm120_e4m3_transition_accuracy_edge_cases_and_graph(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM120 C=384, H=768 ReLU E4M3 handles zero/constant rows, masks, residual, in-place, and CUDA graphs."""
+    _require_sm120()
+    if mode == "cubin":
+        require_cubin_family("transition_mlp_w_norm")
+    from bionemo_ir._torch.layers.transition import PairTransition
+
+    def operation() -> None:
+        op_e4m3 = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, 384, 768, activation="relu", allow_e4m3=True)
+        op_bf16 = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, 384, 768, activation="relu", allow_e4m3=False)
+        assert op_e4m3 is not None and op_e4m3.offers_e4m3
+        if not op_e4m3.runs_e4m3 and (mode == "cubin" or not w_norm_cutedsl._source_available()):
+            pytest.skip("packaged transition_mlp_w_norm corpus lacks the SM120 C=384 H=768 E4M3 image")
+        assert op_e4m3.runs_e4m3
+        assert op_bf16 is not None and not op_bf16.offers_e4m3 and not op_bf16.runs_e4m3
+
+        params = _make_params(384, 768, "relu", seed=777)
+        gamma, beta, w1, b1, w2, b2 = params
+        w1 = w1.clone()
+        w2 = w2.clone()
+        w1[0].zero_()
+        w2[0].zero_()
+        pack = w_norm.pack_weights(gamma, beta, w1, b1, w2, b2, activation="relu", ab_dtype="e4m3")
+        assert pack.image.dtype == torch.float8_e4m3fn and pack.ab_dtype == "e4m3"
+
+        for rows, residual, in_place in ((37, True, False), (512, False, False), (4096, True, True)):
+            z = torch.randn(rows, 384, device="cuda", dtype=torch.bfloat16)
+            z[0].zero_()
+            z[1].fill_(3.25)
+            mask = (torch.rand(rows, device="cuda") > 0.2).to(torch.bfloat16)
+            ref = w_norm.transition_mlp_w_norm_reference(
+                z, mask, gamma, beta, w1, b1, w2, b2, _EPS, activation="relu", residual=residual
+            )
+            z_in = z.clone()
+            out = z_in if in_place else torch.empty_like(z_in)
+            got = op_e4m3(z_in, mask, pack, _EPS, residual=residual, out=out)
+            assert torch.isfinite(got).all()
+            if in_place:
+                assert got.data_ptr() == z_in.data_ptr()
+            expected_zero = z[mask == 0] if residual else torch.zeros_like(z[mask == 0])
+            assert torch.equal(got[mask == 0], expected_zero)
+            rel_l2 = (got.float() - ref).norm().item() / max(ref.norm().item(), 1e-12)
+            assert rel_l2 < 0.08
+
+        # CUDA graph capture/replay bit-identical to eager.
+        z_s = torch.randn(1024, 384, device="cuda", dtype=torch.bfloat16)
+        m_s = (torch.rand(1024, device="cuda") > 0.25).to(torch.bfloat16)
+        o_s = torch.empty_like(z_s)
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            op_e4m3(z_s, m_s, pack, _EPS, residual=True, out=o_s)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            op_e4m3(z_s, m_s, pack, _EPS, residual=True, out=o_s)
+        z_new = torch.randn(1024, 384, device="cuda", dtype=torch.bfloat16)
+        z_s.copy_(z_new)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(o_s, op_e4m3(z_new, m_s, pack, _EPS, residual=True))
+
+        # PairTransition(enable_fp8=True) routes to E4M3; enable_fp8=False stays BF16.
+        with torch.no_grad():
+            pt_bf16 = PairTransition(384, 2, dtype=torch.bfloat16, enable_fp8=False).cuda().eval()
+            pt_fp8 = PairTransition(384, 2, dtype=torch.bfloat16, enable_fp8=True).cuda().eval()
+            # ``Linear`` allocates uninitialized storage; populate finite weights before folding.
+            for name, param in pt_bf16.named_parameters():
+                if name.endswith("weight") and "layer_norm" in name:
+                    param.fill_(1.0)
+                elif name.endswith("bias") and "layer_norm" in name:
+                    param.zero_()
+                else:
+                    param.normal_(0.0, 0.05)
+            pt_bf16.post_load_weights()
+            pt_fp8.load_state_dict(pt_bf16.state_dict())
+            assert pt_bf16._w_norm_op is not None and not pt_bf16._w_norm_op.runs_e4m3
+            assert pt_fp8._w_norm_op is not None and pt_fp8._w_norm_op.runs_e4m3
+            x_p = torch.randn(1, 64, 64, 384, device="cuda", dtype=torch.bfloat16)
+            m_p = torch.ones(1, 64, 64, device="cuda", dtype=torch.bfloat16)
+            y_b = pt_bf16(x_p, m_p, residual=True)
+            y_f = pt_fp8(x_p, m_p, residual=True)
+            rel_l2 = (y_f.float() - y_b.float()).norm().item() / max(y_b.float().norm().item(), 1e-12)
+            assert rel_l2 < 0.06
+
+    run_cutedsl_test_mode(mode, monkeypatch, TransitionMlpWNormCuTe, w_norm_cutedsl, operation)

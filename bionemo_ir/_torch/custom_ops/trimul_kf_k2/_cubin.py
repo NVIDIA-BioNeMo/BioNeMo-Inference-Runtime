@@ -130,10 +130,11 @@ class _DenseK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
 
     dynamic = False
 
-    def __init__(self, kernel_library: ModuleType, launcher: Any, config: Any) -> None:
+    def __init__(self, kernel_library: ModuleType, launcher: Any, config: Any, *, scaled: bool = False) -> None:
         self._kernel_library = kernel_library
         self._launcher = launcher
         self._config = config
+        self._scaled = scaled
 
     def __call__(
         self,
@@ -144,7 +145,10 @@ class _DenseK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
         l: int,  # noqa: E741
         ab_pitch: int,
         ab_plane: int,
+        *extra: torch.Tensor,
     ) -> None:
+        if len(extra) != int(self._scaled):
+            raise CuTeDSLKernelVariantUnavailable("trimul KF K2 CUBIN received the wrong product scale arguments")
         library = self._kernel_library
         params = self._launcher.LaunchParams()
         params.a = tensor_flat(library, a)
@@ -156,6 +160,8 @@ class _DenseK2CubinExecutable(CuTeDSLKernelLibraryExecutable):
         params.ab_plane = ab_plane
         params.prod_pitch = n
         params.prod_plane = n * n
+        if self._scaled:
+            params.scale = tensor_flat(library, extra[0])
         params.stream = current_stream_handle(a)
         self._launcher.launch(self._config, params)
 
@@ -198,6 +204,12 @@ class TrimulKFK2Sm120CubinExecutable(_DenseK2CubinExecutable):
         make_config = getattr(launcher, "make_sm120_kernel_config", None)
         if make_config is None:
             raise CuTeDSLKernelVariantUnavailable("this trimul KF K2 CUBIN library predates SM120 tiles")
+        scaled = tile.ab_dtype == "e4m3"
+        extra: dict[str, Any] = {}
+        if scaled:
+            extra["ab_e4m3"] = True
+        if tile.group_m != 1:
+            extra["group_m"] = tile.group_m
         try:
             config = make_config(
                 target_sm,
@@ -213,9 +225,10 @@ class TrimulKFK2Sm120CubinExecutable(_DenseK2CubinExecutable):
                 tile.blocks_per_sm,
                 tile.epi_n,
                 tile.epi_stages,
+                **extra,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
                 f"No trimul KF K2 CUBIN for SM{target_sm}, outgoing={outgoing}, {tile}"
             ) from error
-        super().__init__(kernel_library, launcher, config)
+        super().__init__(kernel_library, launcher, config, scaled=scaled)

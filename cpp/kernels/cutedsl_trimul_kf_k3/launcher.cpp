@@ -131,15 +131,15 @@ void validate_image(KernelConfig const& config)
     if (sm120)
     {
       if (
-        spec.target_sm != 120 || spec.kernel_variant > 1 || spec.tile_m == 0 || spec.tile_m != metadata.x.box_dims[1]
-        || spec.tile_ctas == 0
+        spec.target_sm != 120 || spec.kernel_variant > 1 || (spec.e4m3 && spec.kernel_variant != 1) || spec.tile_m == 0
+        || spec.tile_m != metadata.x.box_dims[1] || spec.tile_ctas == 0
         || static_cast<std::uint64_t>(spec.tile_ctas) * metadata.w_out.box_dims[1] != static_cast<std::uint64_t>(spec.C)
         || spec.blocks_per_sm == 0 || cluster[0] != 1 || config.cubin.non_portable_cluster_size_allowed)
         throw std::invalid_argument("trimul KF K3 CUBIN has invalid SM120 launch geometry");
     }
     else if (
-      spec.kernel_variant > 3 || (spec.tile_ctas != 1 && spec.tile_ctas != 2) || spec.tile_m != 128 * spec.tile_ctas
-      || cluster[0] != spec.tile_ctas)
+      spec.e4m3 || spec.kernel_variant > 3 || (spec.tile_ctas != 1 && spec.tile_ctas != 2)
+      || spec.tile_m != 128 * spec.tile_ctas || cluster[0] != spec.tile_ctas)
       throw std::invalid_argument("trimul KF K3 CUBIN has invalid SM100 launch geometry");
     return;
   }
@@ -473,11 +473,12 @@ void launch_blackwell(
     if (params.seqlen.shape[0] < nb * n)
       throw std::invalid_argument("seqlen needs one length per (b, i) row");
   }
+  std::uint64_t const weight_bytes = (sm120 && spec.e4m3) ? 1 : kElementBytes;
   reject_output_alias(params.output, params.x.data, static_cast<std::uint64_t>(params.x.extent) * kElementBytes, "x");
   reject_output_alias(
     params.output, params.prod.data, static_cast<std::uint64_t>(params.prod.extent) * kElementBytes, "prod");
-  reject_output_alias(params.output, params.w_out.data, params.w_out.shape[0] * kElementBytes, "w_out");
-  reject_output_alias(params.output, params.w_gate_out.data, params.w_gate_out.shape[0] * kElementBytes, "w_gate_out");
+  reject_output_alias(params.output, params.w_out.data, params.w_out.shape[0] * weight_bytes, "w_out");
+  reject_output_alias(params.output, params.w_gate_out.data, params.w_gate_out.shape[0] * weight_bytes, "w_gate_out");
   reject_output_alias(params.output, params.vec_out.data, params.vec_out.shape[0] * sizeof(float), "vec_out");
   if (spec.residual)
     reject_output_alias(
@@ -485,11 +486,16 @@ void launch_blackwell(
 
   embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
+  CUtensorMapDataType const weight_dtype = (sm120 && spec.e4m3) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::BlackwellParams device_params{};
-  auto const encode
-    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  auto const encode = [&](
+                        CUtensorMap& descriptor,
+                        TmaDescriptorInfo const& info,
+                        CUtensorMapDataType dtype,
+                        TmaTensorSource const& source,
+                        char const* name)
   {
-    encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    encode_tma_descriptor(descriptor, info, dtype, source, name);
     /* Captured on SM120 for all five widths, including the extra S1 load: each non-executable atom is
      * the encoded map's low 64 bytes with byte 8 tagged (|= 0x02), just like SM100. Zero the unused half.
      */
@@ -504,13 +510,14 @@ void launch_blackwell(
       {static_cast<std::uint64_t>(C), 1, static_cast<std::uint64_t>(nn * C), 0},
     };
   };
-  encode(device_params.prod_tma, metadata.prod, channel_major_source(params.prod, nn, D, nb), "prod");
-  encode(device_params.x_tma, metadata.x, rows_source(params.x.data), "x");
+  encode(device_params.prod_tma, metadata.prod, expected_dtype, channel_major_source(params.prod, nn, D, nb), "prod");
+  encode(device_params.x_tma, metadata.x, expected_dtype, rows_source(params.x.data), "x");
   if (sm120 && spec.kernel_variant == 1)
-    encode(device_params.x_epi_tma, metadata.output, rows_source(params.x.data), "x_epi");
-  encode(device_params.w_out_tma, metadata.w_out, matrix_source(params.w_out.data, C, D), "w_out");
-  encode(device_params.w_gate_tma, metadata.w_gate, matrix_source(params.w_gate_out.data, C, C), "w_gate_out");
-  encode(device_params.output_tma, metadata.output, rows_source(params.output.data), "output");
+    encode(device_params.x_epi_tma, metadata.output, expected_dtype, rows_source(params.x.data), "x_epi");
+  encode(device_params.w_out_tma, metadata.w_out, weight_dtype, matrix_source(params.w_out.data, C, D), "w_out");
+  encode(
+    device_params.w_gate_tma, metadata.w_gate, weight_dtype, matrix_source(params.w_gate_out.data, C, C), "w_gate_out");
+  encode(device_params.output_tma, metadata.output, expected_dtype, rows_source(params.output.data), "output");
   device_params.coord = CoordTensorS2{{static_cast<std::int32_t>(nn), static_cast<std::int32_t>(nb)}};
   device_params.vec.data = static_cast<CUdeviceptr>(params.vec_out.data);
   if (spec.residual)
@@ -613,6 +620,7 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.tile_m,
     image.tile_ctas,
     image.blocks_per_sm,
+    image.e4m3,
   };
 }
 
@@ -623,7 +631,8 @@ embedded::CubinImage const& find_embedded_cubin(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool residual,
-  bool pitched)
+  bool pitched,
+  bool e4m3)
 {
   bool const is_bfloat16 = dtype == DType::kBFloat16;
   embedded::RegistryView const registry = embedded::registry();
@@ -632,13 +641,14 @@ embedded::CubinImage const& find_embedded_cubin(
     embedded::CubinImage const& image = registry.images[index];
     if (
       cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16 && image.C == C && image.D == D
-      && image.kernel_variant == kernel_variant && image.residual == residual && image.pitched == pitched)
+      && image.kernel_variant == kernel_variant && image.residual == residual && image.pitched == pitched
+      && image.e4m3 == e4m3)
       return image;
   }
   throw std::invalid_argument(
-    "No embedded trimul KF K3 CUBIN for SM" + std::to_string(target_sm) + ", C=" + std::to_string(C)
-    + ", D=" + std::to_string(D) + ", variant " + std::to_string(kernel_variant)
-    + ", residual=" + (residual ? "true" : "false") + ", pitched=" + (pitched ? "true" : "false"));
+    "No embedded trimul KF K3 CUBIN for SM" + std::to_string(target_sm) + ", C=" + std::to_string(C) + ", D="
+    + std::to_string(D) + ", variant " + std::to_string(kernel_variant) + ", residual=" + (residual ? "true" : "false")
+    + ", pitched=" + (pitched ? "true" : "false") + ", e4m3=" + (e4m3 ? "true" : "false"));
 }
 
 std::size_t preload_kernels(CUcontext context, std::int32_t device_sm)
@@ -665,9 +675,11 @@ KernelConfig make_kernel_config(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool residual,
-  bool pitched)
+  bool pitched,
+  bool e4m3)
 {
-  embedded::CubinImage const& image = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, residual, pitched);
+  embedded::CubinImage const& image
+    = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, residual, pitched, e4m3);
   return KernelConfig{make_kernel_spec(image), dtype, image.cubin, &image};
 }
 

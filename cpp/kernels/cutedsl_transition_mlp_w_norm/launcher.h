@@ -317,9 +317,12 @@ struct KernelConfig
 
 std::uint32_t dynamic_smem_bytes(KernelConfig const& config);
 
-/* Operands, all flat and contiguous: x and output are rows of width bf16 values. image is the bf16 weight image and
- * vec the fp32 biases, both as the op packs them. mask holds one bf16 per row and scales the update; a null view
- * keeps every row. A row whose mask is 0 comes out equal to x with the residual and 0 without it.
+/* Operands, all flat and contiguous: x and output are rows of width bf16 values. When KernelSpec::ab_e4m3 is
+ * false, image is the bf16 weight image and vec the fp32 biases [b1, b2], both as the op packs them. When
+ * KernelSpec::ab_e4m3 is true (SM120 dynamic-scale E4M3), image is the 1-byte E4M3 weight image (row-major W1'
+ * [H, C] followed by W2 [C, H]) and vec holds fp32 [b1, b2, s_w1, s_w2] (2 * (H + C) elements). mask holds one
+ * bf16 per row and scales the update; a null view keeps every row. A row whose mask is 0 comes out equal to x
+ * with the residual and 0 without it.
  *
  * A null n_valid view computes every row. Otherwise x is the pair maps of n_batch items, rows = n_batch * n * n, and
  * n_valid holds one int32 per item: only the rows (b, i, j) with i, j < n_valid[b] are read and written (the kernel

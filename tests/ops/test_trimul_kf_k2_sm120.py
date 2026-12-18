@@ -85,6 +85,16 @@ def test_sm120_k2_configs_and_selection() -> None:
                 seen.add(tile.kernel_variant)
             assert seen == {"K2_S0", "K2_S1"}
 
+    for outgoing in (True, False):
+        assert k2_config.select(120, 256, 256, outgoing, "e4m3") is not None
+        assert k2_config.select(120, 256, 256, outgoing, "e4m3")[1].ab_dtype == "e4m3"
+        assert k2_config.select(120, 256, 264, outgoing, "e4m3") is not None
+        assert k2_config.select(120, 256, 264, outgoing, "e4m3")[1].ab_dtype == "e4m3"
+        assert k2_config.select(120, 256, 504, outgoing, "e4m3") is not None
+        assert k2_config.select(120, 256, 504, outgoing, "e4m3")[1].ab_dtype == "e4m3"
+        assert k2_config.select(120, 256, 224, outgoing, "e4m3") is None
+        assert k2_config.select(120, 128, 256, outgoing, "e4m3") is None
+
 
 @pytest.mark.parametrize(("width", "anchor"), [(64, 384), (128, 256), (256, 256), (256, 384)])
 def test_sm120_k2_uses_the_narrower_tile_only_when_it_saves_padding(width: int, anchor: int) -> None:

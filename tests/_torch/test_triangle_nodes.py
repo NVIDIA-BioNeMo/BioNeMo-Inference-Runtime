@@ -452,10 +452,16 @@ def _e4m3_reference(
         planes = (proj * gate.sigmoid() * mask[..., None]).to(torch.float8_e4m3fn)
     else:
         fold = node._kf_folds.bf16
-        _, p_bias, _, g_bias = fold.vec.chunk(4)
+        p_sum, p_bias, g_sum, g_bias = fold.vec.chunk(4)
         rstd = torch.rsqrt(x.float().var(dim=-1, correction=0, keepdim=True) + node.eps)
-        proj = F.linear(x.float(), fold.proj.float()) * rstd + p_bias
-        gate = F.linear(x.float(), fold.gate.float()) * rstd + g_bias
+        proj = F.linear(x.float(), fold.proj.float())
+        gate = F.linear(x.float(), fold.gate.float())
+        if not fold.centred:
+            mean = x.float().mean(dim=-1, keepdim=True)
+            proj = proj - mean * p_sum
+            gate = gate - mean * g_sum
+        proj = proj * rstd + p_bias
+        gate = gate * rstd + g_bias
         planes = ((proj * gate.sigmoid() * mask[..., None]) / scale).to(torch.float8_e4m3fn)
     a, b = (planes.float() * scale).chunk(2, dim=-1)
     product = node._einsum_compute(a, b).bfloat16()
@@ -579,6 +585,39 @@ def test_sm90_trimul_e4m3_planes_feed_bf16_residual_k3(multiplication_type: Tria
     assert actual.dtype == torch.bfloat16
     assert torch.equal(actual, expected)
     assert torch.count_nonzero(actual[~mask]) == 0
+
+
+@pytest.mark.parametrize("residual", [False, True], ids=["update", "residual"])
+@pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
+@pytest.mark.parametrize(("tokens", "bias"), [(256, False), (384, True), (504, True), (512, True)])
+def test_sm120_trimul_fp8_matches_rounded_reference(
+    tokens: int, bias: bool, multiplication_type: TriangleMultiplicationNodeType, residual: bool
+) -> None:
+    """Check SM120 opt-in E4M3 TriMul on C=384, D=256 against the rounded E4M3 reference."""
+    if SM_VERSION != 120:
+        pytest.skip("SM120 TriMul precision selection")
+    torch.manual_seed(31)
+    node = _kf_trimul_node(
+        dim=384,
+        hidden_dim=256,
+        multiplication_type=multiplication_type,
+        bias_flags=dict.fromkeys(("p_in", "g_in", "p_out", "g_out"), bias),
+        enable_fp8=True,
+    )
+    k1, k2, k3 = node._kf_ops
+    if not (k1.runs_e4m3 and k2.runs_e4m3 and k3.runs_e4m3):
+        pytest.skip("this build lacks the SM120 E4M3 images")
+    assert _runs_e4m3(node, tokens)
+    assert not _runs_e4m3(node, 224)
+    assert _runs_e4m3(node, 264)
+    x, mask, metadata = _kf_inputs(tokens, 384)
+    with torch.inference_mode():
+        actual = node(x, mask, metadata, residual=residual)
+        expected = _e4m3_reference(node, x, mask, residual)
+    assert actual.shape == x.shape and actual.dtype == torch.bfloat16
+    assert _relative_l2(actual, expected) < (5e-2 if residual else 8e-2)
+    if residual:
+        assert torch.count_nonzero(actual[~mask]) == 0
 
 
 @pytest.mark.parametrize(

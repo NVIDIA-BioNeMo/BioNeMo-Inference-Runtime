@@ -272,6 +272,8 @@ static_assert(
  *   0x20c..218    4      l, row tiles, column tiles, k blocks
  *   0x21c/0x228  12      fast divmod by tiles per plane, then by row tiles
  *   0x234         4      total tiles
+ *   0x238        16      scale (cute_tensor_s1_d0_t, fp32 [D], E4M3 only)
+ *   0x248        12      fast divmod by D (E4M3 only)
  * No warp-MMA or static shared-layout token survives lowering. CUDA graph parameter captures
  * show each atom uses the low 64 bytes, with the same descriptor tags as the SM90 helper.
  */
@@ -282,27 +284,44 @@ struct SM120Params
   std::int32_t l, tiles_m, tiles_n, k_blocks;
   FastDivmod div_plane, div_m;
   std::int32_t total_tiles;
+  cute_tensor_s1_d0_t scale;
+  FastDivmod div_d;
 };
 
-inline std::array<void*, 13> sm120_kernel_params(SM120Params& p)
+constexpr std::size_t sm120_parameter_count(bool scaled = false)
 {
-  return {
-    &p.a_tma,
-    &p.coord,
-    &p.b_tma,
-    &p.coord,
-    &p.prod_tma,
-    &p.coord,
-    &p.l,
-    &p.tiles_m,
-    &p.tiles_n,
-    &p.k_blocks,
-    &p.div_plane,
-    &p.div_m,
-    &p.total_tiles};
+  return scaled ? 15U : 13U;
+}
+
+inline constexpr std::size_t kSM120MaxParameterCount = 15;
+
+inline std::size_t pack_sm120_kernel_params(SM120Params* p, bool scaled, void* kernel_params[kSM120MaxParameterCount])
+{
+  std::size_t count = 0;
+  kernel_params[count++] = &p->a_tma;
+  kernel_params[count++] = &p->coord;
+  kernel_params[count++] = &p->b_tma;
+  kernel_params[count++] = &p->coord;
+  kernel_params[count++] = &p->prod_tma;
+  kernel_params[count++] = &p->coord;
+  kernel_params[count++] = &p->l;
+  kernel_params[count++] = &p->tiles_m;
+  kernel_params[count++] = &p->tiles_n;
+  kernel_params[count++] = &p->k_blocks;
+  kernel_params[count++] = &p->div_plane;
+  kernel_params[count++] = &p->div_m;
+  kernel_params[count++] = &p->total_tiles;
+  if (scaled)
+  {
+    kernel_params[count++] = &p->scale;
+    kernel_params[count++] = &p->div_d;
+  }
+  return count;
 }
 
 static_assert(std::is_standard_layout_v<SM120Params> && sizeof(SM120Params::l) == 0x04);
+static_assert(sizeof(SM120Params::scale) == 0x10 && sizeof(SM120Params::div_d) == 0x0c);
+static_assert(sm120_parameter_count(false) == 13U && sm120_parameter_count(true) == kSM120MaxParameterCount);
 
 } // namespace bioir::cutedsl::trimul_kf_k2::abi
 
@@ -353,6 +372,7 @@ struct KernelSpec
   std::uint32_t epi_n;
   std::uint32_t epi_stages;
   bool ab_e4m3;
+  std::uint32_t group_m;
 };
 
 struct KernelConfig
@@ -428,7 +448,9 @@ KernelConfig make_sm120_kernel_config(
   std::uint32_t warp_n,
   std::uint32_t blocks_per_sm,
   std::uint32_t epi_n,
-  std::uint32_t epi_stages);
+  std::uint32_t epi_stages,
+  bool ab_e4m3 = false,
+  std::uint32_t group_m = 1);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

@@ -415,6 +415,7 @@ struct KernelSpec
   std::uint32_t tile_m;
   std::uint32_t tile_ctas;
   std::uint32_t blocks_per_sm;
+  bool e4m3;
 };
 
 struct KernelConfig
@@ -434,12 +435,16 @@ inline std::uint32_t dynamic_smem_bytes(KernelConfig const& config)
 
 /* K3 operands, all flat: prod is the bf16 channel-major product, dense [nb * D * n * n] or, for a
  * pitched image, nb * D matrices of n rows prod_pitch elements apart and prod_plane apart, the batch
- * items D * prod_plane apart; x and output are [rows * C] with rows = nb * n * n; w_out is the [C * D]
- * output-projection fold, w_gate_out the [C * C] gate fold (both centred and row-permuted for a resident
- * image) and vec_out the fp32 [4C] folded bias terms, which carry the LayerNorm shifts and any output
- * biases; stats K1's row statistics, read by an image whose spec has reads_stats; seqlen one int32 prefix
- * length per (b, i) output row, read with the fused residual alone. output must not alias x: a CTA
- * streams every column of its x rows again for each output column group.
+ * items D * prod_plane apart; x and output are [rows * C] with rows = nb * n * n. When KernelSpec::e4m3
+ * is false, w_out is the bf16 [C * D] output-projection fold, w_gate_out the bf16 [C * C] gate fold
+ * (both centred and row-permuted for a resident image), and vec_out the fp32 [4C] folded bias terms
+ * carrying LayerNorm shifts and any output biases. When KernelSpec::e4m3 is true (SM120 dynamic-scale
+ * E4M3), w_out and w_gate_out hold 1-byte E4M3 weights and fp32 vec_out [4C] is ordered as
+ * [output_scale, output_shift, gate_scale, gate_shift]. Raw views do not encode dtype, so callers must
+ * supply weights matching the selected image's KernelSpec::e4m3 flag. stats holds K1's row statistics,
+ * read by an image whose spec has reads_stats; seqlen holds one int32 prefix length per (b, i) output
+ * row, read with the fused residual alone. output must not alias x: a CTA streams every column of its x
+ * rows again for each output column group.
  */
 struct LaunchParams
 {
@@ -469,7 +474,8 @@ KernelConfig make_kernel_config(
   std::int32_t D,
   std::int32_t kernel_variant,
   bool residual,
-  bool pitched = false);
+  bool pitched = false,
+  bool e4m3 = false);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

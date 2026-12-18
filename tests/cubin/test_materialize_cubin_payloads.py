@@ -890,6 +890,99 @@ def test_sm120_trimul_registry_uses_its_native_abi(tmp_path: Path, family: str) 
     assert source.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == len(_SM120_TMA[family])
 
 
+def test_sm120_e4m3_registries_render_uint8_operand_maps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM120 E4M3 variants for K1, K2, and transition_mlp_w_norm encode uint8 TMA maps for their byte operands."""
+    base_meta = _metadata
+
+    def k1_e4m3(family: str, dtype: str, kernel_sm: int) -> dict:
+        md = base_meta(family, dtype, kernel_sm)
+        md["planes_e4m3"] = True
+        for name in ("w_proj", "w_gate", "a", "b"):
+            md["sm100_launch"]["tma_descriptors"][name]["data_type"] = "uint8"
+        return md
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", k1_e4m3)
+    idx_k1 = _write_case(tmp_path / "k1_src", "trimul_kf_k1", kernel_sm=120, launch_abi="trimul_kf_k1_sm120_v1")
+    src_k1 = (
+        materializer.materialize([("trimul_kf_k1", idx_k1)], tmp_path / "k1_bld").output_dir
+        / "trimul_kf_k1_registry.cpp"
+    ).read_text()
+    assert src_k1.count("CU_TENSOR_MAP_DATA_TYPE_UINT8") == 4
+    assert src_k1.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == 1
+
+    def k2_e4m3(family: str, dtype: str, kernel_sm: int) -> dict:
+        md = base_meta(family, dtype, kernel_sm)
+        md["ab_e4m3"] = True
+        md["group_m"] = 4
+        for name in ("a", "b"):
+            md["sm100_launch"]["tma_descriptors"][name]["data_type"] = "uint8"
+        return md
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", k2_e4m3)
+    idx_k2 = _write_case(tmp_path / "k2_src", "trimul_kf_k2", kernel_sm=120, launch_abi="trimul_kf_k2_sm120_v1")
+    src_k2 = (
+        materializer.materialize([("trimul_kf_k2", idx_k2)], tmp_path / "k2_bld").output_dir
+        / "trimul_kf_k2_registry.cpp"
+    ).read_text()
+    assert src_k2.count("CU_TENSOR_MAP_DATA_TYPE_UINT8") == 2
+    assert src_k2.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == 1
+    assert "    4U,\n" in src_k2
+
+    def trans_e4m3(family: str, dtype: str, kernel_sm: int) -> dict:
+        md = _normalized_transition_blackwell_metadata(False)
+        md["ab_e4m3"] = True
+        md["non_portable_cluster_size_allowed"] = False
+        md["sm100_launch"]["cluster_dims"] = [1, 1, 1]
+        md["sm100_launch"]["tma_descriptors"]["output"] = {
+            "rank": 2,
+            "data_type": "bfloat16",
+            "swizzle": "128b",
+            "l2_promotion": "128b",
+            "interleave": "none",
+            "oob_fill": "none",
+            "global_dim_order": [0, 1],
+            "element_strides": [1, 1],
+            "box_dims": [64, 64],
+        }
+        for name in ("w1", "w2"):
+            md["sm100_launch"]["tma_descriptors"][name] = {
+                **md["sm100_launch"]["tma_descriptors"][name],
+                "rank": 2,
+                "data_type": "uint8",
+                "global_dim_order": [0, 1],
+                "element_strides": [1, 1],
+                "box_dims": [128, 64],
+            }
+        return md
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", trans_e4m3)
+    idx_tr = _write_case(
+        tmp_path / "tr_src", "transition_mlp_w_norm", kernel_sm=120, launch_abi="transition_mlp_w_norm_sm120_v1"
+    )
+    src_tr = (
+        materializer.materialize([("transition_mlp_w_norm", idx_tr)], tmp_path / "tr_bld").output_dir
+        / "transition_mlp_w_norm_registry.cpp"
+    ).read_text()
+    assert src_tr.count("CU_TENSOR_MAP_DATA_TYPE_UINT8") == 2
+    assert src_tr.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == 2
+
+    def k3_e4m3(family: str, dtype: str, kernel_sm: int) -> dict:
+        md = base_meta(family, dtype, kernel_sm)
+        md["e4m3"] = True
+        for name in ("w_out", "w_gate"):
+            md["sm100_launch"]["tma_descriptors"][name]["data_type"] = "uint8"
+        return md
+
+    monkeypatch.setattr(sys.modules[__name__], "_metadata", k3_e4m3)
+    idx_k3 = _write_case(tmp_path / "k3_src", "trimul_kf_k3", kernel_sm=120, launch_abi="trimul_kf_k3_sm120_v1")
+    src_k3 = (
+        materializer.materialize([("trimul_kf_k3", idx_k3)], tmp_path / "k3_bld").output_dir
+        / "trimul_kf_k3_registry.cpp"
+    ).read_text()
+    assert src_k3.count("CU_TENSOR_MAP_DATA_TYPE_UINT8") == 2
+    assert src_k3.count("CU_TENSOR_MAP_DATA_TYPE_BFLOAT16") == 3
+
+
 @pytest.mark.parametrize(
     ("family", "abi"),
     [
@@ -1315,8 +1408,8 @@ def test_transition_mlp_w_norm_records_predating_the_activation_keep_their_meani
     result = materializer.materialize([(family, index)], tmp_path / "build")
     source = (result.output_dir / f"{family}_registry.cpp").read_text()
     assert (
-        "    true,\n    384,\n    768,\n    false,\n    256U,\n    128U,\n    1U,\n    0U,\n    false,\n"
-        "    false,\n    {},\n" in source
+        "    true,\n    384,\n    768,\n    false,\n    256U,\n    128U,\n    1U,\n    0U,\n    false,\n    false,\n    {},\n"
+        in source
     )
 
 

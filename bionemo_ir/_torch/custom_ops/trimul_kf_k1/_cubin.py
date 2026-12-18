@@ -134,10 +134,18 @@ class _TrimulKFK1BlackwellCubinExecutable(CuTeDSLKernelLibraryExecutable):
         kernel_variant: str,
         ab_layout: str = "dense",
         tile: Any = None,
+        ab_dtype: str = "bf16",
     ) -> None:
         try:
-            if target_sm == 120 and (ab_layout != "dense" or tile is not None):
-                raise ValueError("SM120 K1 writes dense planes and takes no tile override")
+            if target_sm == 120 and (
+                tile is not None
+                or ab_layout not in ("dense", "padded")
+                or (ab_layout == "padded" and not (ab_dtype == "e4m3" and kernel_variant == "K1_S1"))
+            ):
+                raise ValueError("SM120 K1 takes no tile override and supports padded planes only for K1_S1 E4M3")
+            if target_sm != 120 and ab_dtype != "bf16":
+                raise ValueError("SM100 K1 writes bf16 planes only")
+            planes = {"planes_e4m3": True} if ab_dtype == "e4m3" else {}
             config = launcher.make_kernel_config(
                 target_sm,
                 launcher.DType.BFLOAT16,
@@ -146,10 +154,11 @@ class _TrimulKFK1BlackwellCubinExecutable(CuTeDSLKernelLibraryExecutable):
                 self._variants.index(kernel_variant),
                 padded=ab_layout == "padded",
                 **({} if tile is None else {"tile": launcher.KernelTile(**tile._asdict())}),
+                **planes,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
-                f"No trimul KF K1 CUBIN for SM{target_sm}, C={C}, D={D}, {kernel_variant}, {ab_layout} a/b"
+                f"No trimul KF K1 CUBIN for SM{target_sm}, C={C}, D={D}, {kernel_variant}, {ab_layout} {ab_dtype} a/b"
                 f"{'' if tile is None else f', {tile}'}"
             ) from error
         self._kernel_library = kernel_library

@@ -47,7 +47,8 @@ void bind(nb::module_& parent)
     .def_ro("num_threads", &KernelSpec::num_threads)
     .def_ro("tile_m", &KernelSpec::tile_m)
     .def_ro("tile_ctas", &KernelSpec::tile_ctas)
-    .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm);
+    .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
+    .def_ro("e4m3", &KernelSpec::e4m3);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -85,7 +86,8 @@ void bind(nb::module_& parent)
     "D"_a,
     "kernel_variant"_a,
     "residual"_a,
-    "pitched"_a = false);
+    "pitched"_a = false,
+    "e4m3"_a = false);
   module.def(
     "launch",
     [](KernelConfig const& config, LaunchParams const& params)

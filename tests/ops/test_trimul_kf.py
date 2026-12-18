@@ -1024,11 +1024,12 @@ def test_shipped_shapes():
     assert k2_config.shipped_widths(120) == {32, 64, 128, 256}
     assert k1_config.shipped_shapes(80) == frozenset()
     assert {(C, D) for C, D in shapes if k1_config.select(90, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
+    assert {(C, D) for C, D in shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
 
 
-@pytest.mark.parametrize("sm", [100, 103, 107, 120])
+@pytest.mark.parametrize("sm", [100, 103, 107])
 def test_rfd4_trimul_keeps_bf16_outside_sm90(sm: int) -> None:
-    """Every non-Hopper RFD4 anchor uses BF16 planes in both directions."""
+    """Every non-SM90/SM120 RFD4 anchor uses BF16 planes in both directions."""
     assert set(k1_config.ab_dtypes(sm, 384, 256).values()) == {"bf16"}
     for outgoing in (True, False):
         for n in k2_config.anchors(sm, 256, outgoing):

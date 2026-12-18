@@ -150,7 +150,9 @@ class LocalLatentsTransformer(nn.Module):
                 ``forward(single, pair, padding_mask, emit_masks)``. Omit to use released heads.
             dtype: Numerical precision of the trunk and its readouts.
             attention_backend: BioIR pairwise-attention backend.
-            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions.
+            enable_fp8: Allow FP8 operands for supported SM90/SM120 TriMul contractions and supported
+                PairTransition layers (including when ``use_tri_mult`` is ``False``); PairTransition
+                retains BF16 when its E4M3 variant is unavailable.
             device: Optional device to place the loaded module on.
         """
         from bionemo_ir.models.rfproteina.convert import (

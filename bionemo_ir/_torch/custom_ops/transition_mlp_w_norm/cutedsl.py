@@ -115,18 +115,23 @@ class TransitionMlpWNormCuTe(CuteKernelCache):
         self._e4m3_probe_cache[cache_key] = True
         return True
 
-    def ships(self, width: int, hidden: int, activation: str, *, candidates: bool = False) -> bool:
+    def ships(
+        self, width: int, hidden: int, activation: str, *, candidates: bool = False, ab_dtype: str = "bf16"
+    ) -> bool:
         """Whether this build can run ``(width, hidden, activation)``, from source or from both of its packaged
-        BF16 CUBINs; with ``candidates``, a shape whose config entry is a candidate counts too. E4M3 CUBINs are
+        CUBINs; with ``candidates``, a shape whose config entry is a candidate counts too. E4M3 CUBINs are
         optional: when missing, :meth:`runs_e4m3` returns ``False`` and callers fall back to BF16."""
         if not _config.ships(self._sm_version, width, hidden, activation, candidates=candidates):
+            return False
+        ab_e4m3 = ab_dtype == "e4m3"
+        if ab_e4m3 and not self.offers_e4m3(width, hidden, activation):
             return False
         if not self.force_cubin() and _source_available():
             return True
         try:
             for persistent in (False, True):
-                key = self._key(width, hidden, activation, persistent)
-                self._load_cubin_executable(key, width, hidden, activation, persistent)
+                key = self._key(width, hidden, activation, persistent, ab_e4m3=ab_e4m3)
+                self._load_cubin_executable(key, width, hidden, activation, persistent, ab_e4m3=ab_e4m3)
         except (CuTeDSLKernelLibraryError, RuntimeError):
             return False
         return True

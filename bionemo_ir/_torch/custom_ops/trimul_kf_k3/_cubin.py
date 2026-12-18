@@ -124,14 +124,24 @@ class _TrimulKFK3DenseCubinExecutable(CuTeDSLKernelLibraryExecutable):
         D: int,
         kernel_variant: str,
         residual: bool,
+        e4m3: bool = False,
     ) -> None:
         try:
+            kwargs = {"e4m3": True} if e4m3 else {}
             config = launcher.make_kernel_config(
-                target_sm, launcher.DType.BFLOAT16, C, D, self._variants.index(kernel_variant), residual, False
+                target_sm,
+                launcher.DType.BFLOAT16,
+                C,
+                D,
+                self._variants.index(kernel_variant),
+                residual,
+                False,
+                **kwargs,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
-                f"No trimul KF K3 CUBIN for SM{target_sm}, C={C}, D={D}, {kernel_variant}, residual={residual}"
+                f"No trimul KF K3 CUBIN for SM{target_sm}, C={C}, D={D}, {kernel_variant}, "
+                f"residual={residual}, e4m3={e4m3}"
             ) from error
         self._kernel_library = kernel_library
         self._launcher = launcher

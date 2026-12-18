@@ -115,6 +115,9 @@ class TrimulKFOutputFold:
         w_gate: bf16 ``[C, C]`` gate projection scaled by the input LayerNorm weight.
         vec: fp32 ``[4C]``: for every output channel, the sum of its folded projection row, then
             ``W_out @ ln_out_bias + p_out_bias``, then the same two terms of the gate.
+        e4m3_w_out: optional per-row E4M3 quantized ``w_out`` ``[C, D]`` for SM120 dynamic-scale E4M3 K3.
+        e4m3_w_gate: optional per-row E4M3 quantized ``w_gate`` ``[C, C]`` for SM120 dynamic-scale E4M3 K3.
+        e4m3_vec: optional fp32 ``[4C]`` holding ``(s_wo, out_shift, s_wg, gate_shift)`` for SM120 E4M3 K3.
         centred: ``(w_out, w_gate)`` for the :data:`~._config.CENTRED_VARIANTS`: every row centred by
             :func:`centre_rows_bf16`, rows reordered within each 128-row tile by :func:`_centred_row_order`;
             ``None`` unless ``C`` is a multiple of 128.
@@ -123,6 +126,9 @@ class TrimulKFOutputFold:
     w_out: torch.Tensor
     w_gate: torch.Tensor
     vec: torch.Tensor
+    e4m3_w_out: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    e4m3_w_gate: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    e4m3_vec: torch.Tensor | None = field(default=None, repr=False, compare=False)
     C: int = field(init=False)
     D: int = field(init=False)
     device: torch.device = field(init=False)
@@ -139,6 +145,21 @@ class TrimulKFOutputFold:
             or any(t.device != self.w_out.device for t in (self.w_gate, self.vec))
         ):
             raise ValueError("TrimulKFOutputFold needs the contiguous bf16 folds and fp32 terms of fold_output_weights")
+        e4m3_fields = (self.e4m3_w_out, self.e4m3_w_gate, self.e4m3_vec)
+        if any(t is not None for t in e4m3_fields):
+            if (
+                any(t is None for t in e4m3_fields)
+                or self.e4m3_w_out.shape != (C, D)
+                or self.e4m3_w_gate.shape != (C, C)
+                or self.e4m3_vec.shape != (4 * C,)
+                or self.e4m3_w_out.dtype != torch.float8_e4m3fn
+                or self.e4m3_w_gate.dtype != torch.float8_e4m3fn
+                or self.e4m3_vec.dtype != torch.float32
+                or any(not t.is_contiguous() or t.device != self.w_out.device for t in e4m3_fields)
+            ):
+                raise ValueError(
+                    "TrimulKFOutputFold E4M3 weights must be contiguous matching tensors on w_out's device"
+                )
         object.__setattr__(self, "C", C)
         object.__setattr__(self, "D", D)
         object.__setattr__(self, "device", self.w_out.device)
@@ -148,13 +169,36 @@ class TrimulKFOutputFold:
             centred = tuple(centre_rows_bf16(w)[order].contiguous() for w in (self.w_out, self.w_gate))
         object.__setattr__(self, "centred", centred)
 
-    def weights(self, selection: TrimulKFK3Selection) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``(w_out, w_gate, vec)`` as ``selection``'s variant reads them."""
+    def weights(
+        self, selection: TrimulKFK3Selection, *, e4m3: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(w_out, w_gate, vec)`` as ``selection``'s variant reads them.
+
+        Args:
+            selection: K3 variant selection determining whether centred BF16 weights are required.
+            e4m3: Return the pre-quantized E4M3 weights and scale vector; requires a fold built with
+                ``fold_output_weights(..., quantize_e4m3=True)``.
+        """
+        if e4m3:
+            if self.e4m3_w_out is None or self.e4m3_w_gate is None or self.e4m3_vec is None:
+                raise ValueError("trimul KF K3 E4M3 execution needs fold_output_weights(..., quantize_e4m3=True)")
+            return self.e4m3_w_out, self.e4m3_w_gate, self.e4m3_vec
         if not selection.centred:
             return self.w_out, self.w_gate, self.vec
         if self.centred is None:
             raise ValueError(f"trimul KF K3 {selection.kernel_variant} needs C % {CENTRED_TILE} == 0, got C={self.C}")
         return (*self.centred, self.vec)
+
+
+def _quantize_e4m3_rows(w_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row dynamic E4M3 quantization of an fp32 ``[C, K]`` folded weight matrix."""
+    amax = w_fp32.abs().amax(dim=-1)
+    safe_amax = amax.clamp_min(1e-30)
+    nonzero = amax > 0.0
+    scale = torch.where(nonzero, safe_amax / 448.0, torch.zeros_like(amax)).contiguous()
+    inv_scale = torch.where(nonzero, 448.0 / safe_amax, torch.zeros_like(amax))
+    q = (w_fp32 * inv_scale[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+    return q, scale
 
 
 def fold_output_weights(
@@ -166,6 +210,8 @@ def fold_output_weights(
     g_out_weight: torch.Tensor,
     p_out_bias: torch.Tensor | None = None,
     g_out_bias: torch.Tensor | None = None,
+    *,
+    quantize_e4m3: bool = False,
 ) -> TrimulKFOutputFold:
     """Fold the output LayerNorm into the output projection and the input LayerNorm into the gate.
 
@@ -182,23 +228,30 @@ def fold_output_weights(
         g_out_weight: ``[C, C]`` gate weight.
         p_out_bias: Optional ``[C]`` output projection bias.
         g_out_bias: Optional ``[C]`` gate bias.
+        quantize_e4m3: Also pre-quantize folded weights per row into E4M3 for SM120 dynamic-scale E4M3 K3.
     """
 
     def fold(
         weight: torch.Tensor, gamma: torch.Tensor, beta: torch.Tensor | None, bias: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         weight = weight.float()
         gamma = gamma.float()
         beta = torch.zeros_like(gamma) if beta is None else beta.float()
-        folded = (weight * gamma).to(torch.bfloat16)
+        scaled = weight * gamma
+        folded = scaled.to(torch.bfloat16)
         shift = weight @ beta
         if bias is not None:
             shift = shift + bias.float()
-        return folded.contiguous(), folded.float().sum(-1), shift
+        return folded.contiguous(), folded.float().sum(-1), shift, scaled
 
-    w_out, out_sum, out_shift = fold(p_out_weight, norm_out_weight, norm_out_bias, p_out_bias)
-    w_gate, gate_sum, gate_shift = fold(g_out_weight, norm_in_weight, norm_in_bias, g_out_bias)
+    w_out, out_sum, out_shift, out_scaled = fold(p_out_weight, norm_out_weight, norm_out_bias, p_out_bias)
+    w_gate, gate_sum, gate_shift, gate_scaled = fold(g_out_weight, norm_in_weight, norm_in_bias, g_out_bias)
     vec = torch.cat((out_sum, out_shift, gate_sum, gate_shift)).contiguous()
+    if quantize_e4m3:
+        e4m3_w_out, s_wo = _quantize_e4m3_rows(out_scaled)
+        e4m3_w_gate, s_wg = _quantize_e4m3_rows(gate_scaled)
+        e4m3_vec = torch.cat((s_wo, out_shift, s_wg, gate_shift)).contiguous()
+        return TrimulKFOutputFold(w_out, w_gate, vec, e4m3_w_out, e4m3_w_gate, e4m3_vec)
     return TrimulKFOutputFold(w_out, w_gate, vec)
 
 
@@ -224,18 +277,46 @@ class TrimulKFK3Op:
     backend: TrimulKFK3CuTe
     C: int
     D: int
+    allow_e4m3: bool = False
     _selections: dict[int, TrimulKFK3Selection] = field(default_factory=dict, init=False, repr=False, compare=False)
     _pitched: dict[tuple[str, bool, bool], bool] = field(default_factory=dict, init=False, repr=False, compare=False)
+    _e4m3_ok: dict[tuple[str, bool, bool], bool] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     def select(self, n: int) -> TrimulKFK3Selection:
         """The anchor and variant a call over ``n`` tokens runs, including whether it reads K1's statistics."""
         selection = self._selections.get(n)
         if selection is None:
-            selection = self.backend.select(self.C, self.D, n)
+            selection = self.backend.select(self.C, self.D, n, allow_e4m3=self.allow_e4m3)
             if selection is None:
                 raise ValueError(f"trimul KF K3 ships no config for C={self.C}, D={self.D}")
             self._selections[n] = selection
         return selection
+
+    def supports_e4m3(self, n: int, residual: bool) -> bool:
+        """Whether a call over ``n`` tokens with ``residual`` runs the dynamic-scale E4M3 K3 image.
+
+        Args:
+            n: Token count used to select the K3 variant anchor.
+            residual: Whether the fused residual-add variant is queried.
+        """
+        if not self.allow_e4m3:
+            return False
+        selection = self.select(n)
+        if selection.w_dtype != "e4m3":
+            return False
+        variant = selection.kernel_variant
+        key = (variant, residual, self.backend.force_cubin())
+        supported = self._e4m3_ok.get(key)
+        if supported is None:
+            supported = self._e4m3_ok[key] = self.backend.supports_e4m3(self.C, self.D, variant, residual)
+        return supported
+
+    @property
+    def runs_e4m3(self) -> bool:
+        """Whether this op can execute dynamic-scale E4M3 K3 on this build."""
+        if not self.allow_e4m3 or not self.backend.offers_e4m3(self.C, self.D):
+            return False
+        return self.supports_e4m3(128, True) or self.supports_e4m3(128, False)
 
     def reads_pitch(self, n: int, residual: bool) -> bool:
         """Whether a call over ``n`` tokens takes K2's ``pitched`` product: its anchor's rule reads one at ``n``
@@ -371,7 +452,8 @@ class TrimulKFK3Op:
             )
         if fold.C != self.C or fold.D != self.D or fold.device != x.device:
             raise ValueError(f"trimul KF K3 needs the C={self.C}, D={self.D} fold on x's device")
-        weights = fold.weights(selection)
+        use_e4m3 = fold.e4m3_w_out is not None and self.supports_e4m3(x.shape[1], actual_seqlen is not None)
+        weights = fold.weights(selection, e4m3=use_e4m3)
         if any(t.data_ptr() % 16 for t in weights):
             raise ValueError("trimul KF K3 needs 16-byte-aligned folded weights and terms")
         if out is None:
@@ -399,16 +481,26 @@ class TrimulKFK3Op:
                     raise ValueError(f"trimul KF K3 output must not alias {name}")
             if _overlaps_product(start, end, prod):
                 raise ValueError("trimul KF K3 output must not alias prod")
+        if use_e4m3:
+            return self.backend.run(prod, x, *weights, stats, actual_seqlen, float(eps), selection, out, w_dtype="e4m3")
         return self.backend.run(prod, x, *weights, stats, actual_seqlen, float(eps), selection, out)
 
 
 def get_trimul_kf_k3_op(
-    dtype: torch.dtype | None, dim: int, hidden_dim: int, residual: bool = True
+    dtype: torch.dtype | None, dim: int, hidden_dim: int, residual: bool = True, *, allow_e4m3: bool = False
 ) -> TrimulKFK3Op | None:
     """Return K3 when this build ships it for ``(dim, hidden_dim)`` and the residual setting, else ``None``.
 
     SM90, SM100, SM103, SM107 and SM120 run it from source or the packaged CUBINs: under ``CUTEDSL_FORCE_CUBIN=1``,
     or in a build without kernel sources, it returns ``None`` unless every image the configs name ships.
+
+    Args:
+        dtype: Model operand dtype (must be ``torch.bfloat16``).
+        dim: Pair channel width ``C``.
+        hidden_dim: TriMul hidden width ``D``.
+        residual: Whether the fused residual-add variant is requested.
+        allow_e4m3: Permit dynamic-scale E4M3 K3 weights where supported (SM120 ``C=384, D=256``); falls back
+            to BF16 when the E4M3 image is unavailable.
     """
     if dtype != _SUPPORTED_DTYPE or not torch.cuda.is_available():
         return None
@@ -419,4 +511,4 @@ def get_trimul_kf_k3_op(
         backend = _trimul_kf_k3_instances.setdefault(sm_version, TrimulKFK3CuTe(sm_version))
     if not backend.ships(dim, hidden_dim, residual):
         return None
-    return TrimulKFK3Op(backend, dim, hidden_dim)
+    return TrimulKFK3Op(backend, dim, hidden_dim, allow_e4m3=allow_e4m3)

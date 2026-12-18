@@ -226,7 +226,9 @@ class PairUpdateBlock(nn.Module):
 
     A :class:`PrecomputedPairMasks` bundle supplies the outgoing and incoming
     trimul row lengths so every pair-update layer avoids repeating mask
-    reductions.
+    reductions. Passing ``enable_fp8=True`` forwards FP8 opt-in to both TriMul
+    and ``PairTransition`` (even when ``use_tri_mult=False``); ``PairTransition``
+    stays on BF16 when its E4M3 variant is unavailable.
     """
 
     def __init__(

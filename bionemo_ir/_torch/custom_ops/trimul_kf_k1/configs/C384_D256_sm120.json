@@ -1,6 +1,6 @@
 {
   "kernel_abi": "sm120",
   "configs": {
-    "S=128": {"kernel_variant": "K1_S1"}
+    "S=128": {"kernel_variant": "K1_S1", "ab_dtype": "e4m3"}
   }
 }

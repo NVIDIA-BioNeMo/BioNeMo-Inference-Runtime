@@ -212,19 +212,23 @@ class TransitionMlpWNormPack:
         if self.ab_dtype not in _config.AB_DTYPES:
             raise ValueError(f"TransitionMlpWNormPack has no {self.ab_dtype!r} ab_dtype")
         width, hidden, activation = self.width, self.hidden, self.activation
+        expected_image_dtype = (
+            torch.float8_e4m3fn if self.ab_dtype == "e4m3" and self.kernel_abi == "sm120" else _SUPPORTED_DTYPE
+        )
         if (
-            self.image.dtype != _SUPPORTED_DTYPE
+            self.image.dtype != expected_image_dtype
             or self.image.shape
             != (_config.image_elements(width, hidden, activation, kernel_abi=self.kernel_abi, ab_dtype=self.ab_dtype),)
             or not self.image.is_contiguous()
             or self.vec.dtype != torch.float32
-            or self.vec.shape != (_config.vec_elements(width, hidden, activation, ab_dtype=self.ab_dtype),)
+            or self.vec.shape
+            != (_config.vec_elements(width, hidden, activation, kernel_abi=self.kernel_abi, ab_dtype=self.ab_dtype),)
             or not self.vec.is_contiguous()
             or self.vec.device != self.image.device
             or any(t.data_ptr() % _ALIGNMENT_BYTES for t in (self.image, self.vec))
         ):
             raise ValueError(
-                "TransitionMlpWNormPack needs the 16-byte aligned contiguous bf16 image and fp32 vector of pack_weights"
+                "TransitionMlpWNormPack needs the 16-byte aligned contiguous weight image and fp32 vector of pack_weights"
             )
         object.__setattr__(self, "device", self.image.device)
 
@@ -306,10 +310,29 @@ def pack_weights(
     bias2 = torch.zeros(width, dtype=torch.float32, device=device) if b2 is None else b2.float()
     folded_bias = (bias1 + w1d @ beta).float()
     if ab_dtype == "e4m3":
+        if kernel_abi == "sm120":
+            if activation != "relu" or width != 384 or hidden != 768:
+                raise ValueError(
+                    f"SM120 E4M3 transition pack supports C=384, H=768, activation='relu', kernel_abi='sm120'; "
+                    f"got C={width}, H={hidden}, {activation!r}, {kernel_abi!r}"
+                )
+            # Per-row E4M3 weight quantization: exact-ratio scales s = max(|row|) / 448.0 with zero-row guard.
+            e4m3_max = 448.0
+            w1_eff = w1d * norm_weight.double()
+            s_w1 = w1_eff.abs().amax(dim=-1) / e4m3_max
+            s_w1_safe = torch.where(s_w1 > 0, s_w1, torch.ones_like(s_w1))
+            w1_q = (w1_eff / s_w1_safe.unsqueeze(-1)).clamp(-e4m3_max, e4m3_max).to(torch.float8_e4m3fn)
+            w2d = w2.double()
+            s_w2 = w2d.abs().amax(dim=-1) / e4m3_max
+            s_w2_safe = torch.where(s_w2 > 0, s_w2, torch.ones_like(s_w2))
+            w2_q = (w2d / s_w2_safe.unsqueeze(-1)).clamp(-e4m3_max, e4m3_max).to(torch.float8_e4m3fn)
+            image = torch.cat([w1_q.reshape(-1), w2_q.reshape(-1)]).contiguous()
+            vec = torch.cat([folded_bias, bias2, s_w1.float(), s_w2.float()]).contiguous()
+            return TransitionMlpWNormPack(image, vec, width, hidden, activation, kernel_abi, ab_dtype="e4m3")
         if kernel_abi != "sm90" or activation != "relu" or width % 128 != 0 or width <= A_REGS_WIDTH.get(activation, 0):
             raise ValueError(
-                f"E4M3 fused transition pack requires SM90 ReLU with width % 128 == 0 and width > 128, "
-                f"got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}"
+                f"E4M3 fused transition pack requires SM90 ReLU (width % 128 == 0, width > 128) or SM120 ReLU (384, 768), "
+                f"got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}, hidden={hidden}"
             )
         exact = w1d * norm_weight.double()
         folded_bias_d = bias1 + w1d @ beta
@@ -459,6 +482,11 @@ class TransitionMlpWNormOp:
     def runs_e4m3(self) -> bool:
         """Whether this op allows E4M3 and both E4M3 images are available in the active execution mode."""
         return self.allow_e4m3 and self.backend.runs_e4m3(self.width, self.hidden, self.activation)
+
+    @property
+    def ab_dtype(self) -> str:
+        """Active GEMM operand precision for this op (``"e4m3"`` when :attr:`runs_e4m3`, else ``"bf16"``)."""
+        return "e4m3" if self.runs_e4m3 else "bf16"
 
     def accepts(self, z: torch.Tensor, mask: torch.Tensor | None, *, n_valid: torch.Tensor | None = None) -> bool:
         """Whether a call on ``z``, ``mask`` and ``n_valid`` can run.
@@ -635,7 +663,7 @@ def get_transition_mlp_w_norm_op(
     A shape ships in bf16 where its SM's config entry declares it (see :mod:`._config`), from source in a private
     checkout and as a packaged CUBIN otherwise. ``candidates`` also returns the op for a shape whose entry is a
     candidate: built, but not yet shown to beat the path it would replace. Set ``allow_e4m3=True`` to let callers
-    opt into E4M3 operands where the SM's config entry ships them.
+    opt into E4M3 operands where the SM's config entry ships them, falling back to BF16 if the E4M3 CUBIN is absent.
     """
     if dtype != _SUPPORTED_DTYPE or activation not in _config.W1_BLOCKS or not torch.cuda.is_available():
         return None

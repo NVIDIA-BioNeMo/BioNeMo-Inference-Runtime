@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "976f2430509042779cc10cd4aa36ccc5f76a8f25793c490292f7de5101d37acc",
+  "compile_fingerprint": "d5323019ec1b7dde9c2a23703090ff0c8298a64de66d7820ce21247e1ff6ef07",
   "family": "transition_mlp_w_norm",
   "format": "bioir-cubin-pack-v2",
   "packs": {
@@ -20,15 +20,15 @@
       "size": 97748
     },
     "sm_90a": {
-      "sha256": "4e46636cacdcf927bf7fbbea9642c8b9a1b10e75bd2e0c9d45c112889b24a4a2",
-      "size": 140280
+      "sha256": "6ae4be29ffef95fe5bcee2c5560e5b70bb66f9d95f7870a620f85c33aaeeaedf",
+      "size": 170584
     }
   },
   "registry_version": 2,
   "shards": {
     "0": {
-      "sha256": "d038d1a4e586dcc5967d4a0fdfe0f48054cacd42ea43bcfa8e8adc096deaeb57",
-      "size": 24265
+      "sha256": "00c71a729e48c484ea0240df46b32793cac5c8a9f5baa39b9e9105d4cdc46640",
+      "size": 24708
     },
     "1": {
       "sha256": "765988f501b94cd6098410008f9ff7b87b784cdce615a9dea1e8be076b25166f",
@@ -55,8 +55,8 @@
       "size": 12150
     },
     "7": {
-      "sha256": "b346946fe1eca5961610dcbe48902760923dc9e8f8db6f66b2ede63c2a4ae33b",
-      "size": 24358
+      "sha256": "36f2666675948bdd189d3a48d81e588a9571d7bef417cce7c9fe85fb826829f4",
+      "size": 24836
     },
     "8": {
       "sha256": "25e57ede9038674b53038bdb3b159a34f30cf7ab490f7a5b2246c0e2303aaee1",
@@ -75,16 +75,16 @@
       "size": 21118
     },
     "c": {
-      "sha256": "ebfd5c9a0f82e5b8ea3e6bd6b44b2c26e8115b2842df41477deb17bbfceed24a",
-      "size": 19216
+      "sha256": "63c9c186e7f8a2781134f30ae982abc2eb7830228c3623bab9a532f311f1c083",
+      "size": 19693
     },
     "d": {
       "sha256": "538ae1c4af70afe7403964f916d099687a013da7ac9272654870c9cbfb187a58",
       "size": 25864
     },
     "e": {
-      "sha256": "7d531d06e2f85be546cae7a0b7d31b0f33d3a44869b1c909b2e38a5f0b0292bb",
-      "size": 26532
+      "sha256": "49584f093601b5252460d814f7f3e4a74ecb90e8bae0ce3e81eded551f3eb064",
+      "size": 26978
     },
     "f": {
       "sha256": "465b07e7078ad8e4995eaf7ff747b668ff2de730f0d8aa1352bda4e594633554",

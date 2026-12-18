@@ -808,6 +808,22 @@
       "variant_id": "06e639d8c9cedaffe07e"
     },
     {
+      "executable": "c78db878dab47888e2b1e7ea7425f644a648231007e7d330d40ae60fe59bb926",
+      "runtime_metadata": {
+        "ab_e4m3": true,
+        "ctas_per_sm": 1,
+        "hidden": 768,
+        "is_persistent": true,
+        "is_silu_gate": false,
+        "layouts": 256,
+        "num_threads": 256,
+        "sm100_launch": null,
+        "tile_m": 128,
+        "width": 384
+      },
+      "variant_id": "085080bb23ebbecbdbd3"
+    },
+    {
       "executable": "80e102b2714b0f75826e8bc237470826b82dd7ca7f37985ebf344bd2cac6d184",
       "runtime_metadata": {
         "ctas_per_sm": 1,

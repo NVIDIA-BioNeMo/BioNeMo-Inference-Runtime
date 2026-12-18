@@ -82,6 +82,17 @@
       "target_arch": "sm_103a",
       "target_sm": 103
     },
+    "c78db878dab47888e2b1e7ea7425f644a648231007e7d330d40ae60fe59bb926": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "bdf2e6dd9ce5796bd610c7075e519ae128315e60ba16a2c9ef2b691f1cc88dc2",
+      "image_size": 67536,
+      "kernel_sm": 90,
+      "kernel_symbol": "400db1b65b5ae4abbe134452c2bae722d31a62dc1116296bc79aa895190eabfc",
+      "launch_abi": "transition_mlp_w_norm_sm90_v3",
+      "target_arch": "sm_90a",
+      "target_sm": 90
+    },
     "ca36a4e7f411814c153969126fa8491c39d3250bf297cb85fbb5492e70089a0e": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 227328,

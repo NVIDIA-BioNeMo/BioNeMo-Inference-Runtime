@@ -119,18 +119,6 @@
       "non_portable_cluster_size_allowed": true,
       "target_arch": "sm_107a",
       "target_sm": 107
-    },
-    "ee8e025b55d83a6c4fa9125b4d909bece5141f18c87ec900a826ac2b30169928": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 225280,
-      "image_sha256": "6fa01965e32cda772cb44cc05e0814951849655ed90d101e2846abfbcbfdbd8a",
-      "image_size": 69408,
-      "kernel_sm": 90,
-      "kernel_symbol": "461a237511c38df5f99f43149c581970d79d5093f71b20fc4ade99c90c40f3f6",
-      "launch_abi": "trimul_kf_k1_sm90_v4",
-      "sm90_launch": "257ebd43806a7e61f9df14cc803611756c9e0c6e1292f243db1631a73b3d4653",
-      "target_arch": "sm_90a",
-      "target_sm": 90
     }
   },
   "kernel_symbols": {

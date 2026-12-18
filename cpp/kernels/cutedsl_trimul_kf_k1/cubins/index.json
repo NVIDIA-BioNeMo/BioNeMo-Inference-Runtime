@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "345731a8915a599d64a6c4427be42644e4868b5965eafc81c4c43c564d8c4a21",
+  "compile_fingerprint": "89b7df83c011e26de5ae19cdf6cdbb41f6baead65e8662ee08fd58eea99108d0",
   "family": "trimul_kf_k1",
   "format": "bioir-cubin-pack-v2",
   "packs": {
@@ -20,26 +20,26 @@
       "size": 29164
     },
     "sm_90a": {
-      "sha256": "066aa386601c431c013ff35ad4042366d68d0ac1244af1f2d1d7bf8dcaf2c76a",
-      "size": 101524
+      "sha256": "40e7eea126cdd9835f5e36104f8ce487101ebee1b31b155a8663287664c78283",
+      "size": 130800
     }
   },
   "registry_version": 2,
   "shards": {
     "0": {
-      "sha256": "603e2756e25b6e021a52fc3826bae2f68946ebe094102edee92d617ed5a0b2ad",
-      "size": 32750
+      "sha256": "a7118be682503d8125dc646a27a7ecf5f742cd01a0f8c7ae8e15a64de8a43c30",
+      "size": 33907
     },
     "1": {
-      "sha256": "4c550d13bbb617f0e135d634bba9afabaa7b0b29ce00d4106b345abc1915350f",
+      "sha256": "933d51bd8c875323465949d649fd18bb9e45a631b0e57f26acde2351f53c6a63",
       "size": 32717
     },
     "2": {
-      "sha256": "719517f119c3d0e555221f48f0e1b4bb51c472cdbbb646cc2a4fbdceada8cdeb",
-      "size": 19784
+      "sha256": "a51402d15eed584db50193dce67cfcf94e693631bcd674592294152a77d73f78",
+      "size": 19227
     },
     "3": {
-      "sha256": "c2bd874d7f16df4e102917053b9f0314bfc780330e10d30385fdca2d1bd3c355",
+      "sha256": "1289b435470c8a4d984f6d102283fad49c3e50e15c30621660b82d37cfa8c310",
       "size": 15765
     },
     "4": {
@@ -47,44 +47,44 @@
       "size": 14620
     },
     "5": {
-      "sha256": "0f4684f331b753f711d6985a07a3c98480cd2db3e7f1aa836e9dbe979c620bcd",
-      "size": 18359
+      "sha256": "869d19fc11aa57fd86ba0cb011df973aa014c0908ddddd8e7a02e53ee6de65e7",
+      "size": 21405
     },
     "6": {
-      "sha256": "b3f06c416258946238cfc6b7371ec4f6f6ab3bc33c3a30a9a2ee37288b9993e9",
+      "sha256": "21cf5913728ee8d3dc8a5442846f3a80174ad17e30e71ebd8bc0fd313e337697",
       "size": 28378
     },
     "7": {
-      "sha256": "a3b5f7481b11d0a9763ada26f20d85d8f0e6d2a66697763cbe06f6241914feba",
+      "sha256": "c15c691e5e51740397dca6e6c1aa432c52afb5719e39b552ae50301e634f0e14",
       "size": 12217
     },
     "8": {
-      "sha256": "83f535fc341e54833fb7ca485ff86ffb726b43ac1d307fd7c6d73eae1209cfee",
-      "size": 29135
+      "sha256": "2a1199a8ac196dc40d31fc10d96be1ab174b51688713f18f1c8b188eccc3b1d6",
+      "size": 29692
     },
     "9": {
-      "sha256": "facc0e7897e5b89c5cde428d3658b65b0a1baf46eca1ad94d323d3a0aadd8158",
-      "size": 39342
+      "sha256": "d2baec29824323d723607cb97e7ef4815af6b8bd85fd2fc78b974f87b8a64c99",
+      "size": 40458
     },
     "a": {
       "sha256": "ae3d127f25d90b8b0b29c034a4bc7badcb5e7a2d0b57aeb70e1bffabb254b3be",
       "size": 21421
     },
     "b": {
-      "sha256": "e778206a06f75b134cf1876a65811f52f855d5484a53382a6f0b6ef693879c8f",
-      "size": 28849
+      "sha256": "88e7b7ba049c3051b924e321664fda0d29c82871ae01dee7180b3ed364872fd4",
+      "size": 29970
     },
     "c": {
-      "sha256": "c0c380c1be95e4e4a9c4cf665182d25d22cb7947c88c75917ab24a0e0c657131",
-      "size": 19495
+      "sha256": "b7ed789c00709cf197a676ac7033d5139ebbb559e0af45f4c7ccd96861ffdaf9",
+      "size": 20052
     },
     "d": {
-      "sha256": "455b164f1564c1200d754f8a2eaba8d9d8bab29b5e61fe1594c9f7a61a464a23",
-      "size": 32480
+      "sha256": "64958255eab2581adc9cdc46fe4ac6eca9186adc6d4b9ba2d81851f5a0095c31",
+      "size": 34884
     },
     "e": {
-      "sha256": "3064532bce3db4ccd34f6092f615bd7e9844822c875850986d421d5dd0dd5288",
-      "size": 24844
+      "sha256": "3dd1585fda3124e0a81743bb134d9813adc4a685418fd5db6558c354bf9afd77",
+      "size": 24287
     },
     "f": {
       "sha256": "f29b05b4d745cc8cf24567200dfff70ce27d0a9bdaede9def6a1dbdb952f43be",

@@ -48,7 +48,8 @@ void bind(nb::module_& parent)
     .def_ro("tile_m", &KernelSpec::tile_m)
     .def_ro("ctas_per_sm", &KernelSpec::ctas_per_sm)
     .def_ro("layouts", &KernelSpec::layouts)
-    .def_ro("is_persistent", &KernelSpec::is_persistent);
+    .def_ro("is_persistent", &KernelSpec::is_persistent)
+    .def_ro("ab_e4m3", &KernelSpec::ab_e4m3);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -98,6 +99,7 @@ void bind(nb::module_& parent)
     "hidden"_a,
     "activation"_a,
     "persistent"_a = false,
+    "ab_e4m3"_a = false,
     "The shape's image that takes every launch layout, or its persistent one: the full tile at split 1 only.");
   module.def(
     "launch",

@@ -147,6 +147,10 @@ class _CountingOp:
         self.op = op
         self.calls = 0
 
+    @property
+    def runs_e4m3(self) -> bool:
+        return self.op.runs_e4m3
+
     def accepts(self, *args, **kwargs) -> bool:
         return self.op.accepts(*args, **kwargs)
 
@@ -169,16 +173,21 @@ class _ReferencePack:
     weights: tuple[torch.Tensor | None, ...]
     activation: str
     device: torch.device
+    ab_dtype: str = "bf16"
 
 
-def _reference_pack_weights(*weights: torch.Tensor | None, activation: str = "relu") -> _ReferencePack:
+def _reference_pack_weights(
+    *weights: torch.Tensor | None, activation: str = "relu", ab_dtype: str = "bf16"
+) -> _ReferencePack:
     copies = tuple(None if w is None else w.detach().float().clone() for w in weights)
-    return _ReferencePack(copies, activation, weights[2].device)
+    return _ReferencePack(copies, activation, weights[2].device, ab_dtype=ab_dtype)
 
 
 class _ReferenceOp:
     """The op's contract in PyTorch: any contiguous bf16 ``[..., width]`` as flat rows, and a contiguous bf16 mask
     shaped like its rows, or none; ``out`` may be ``z`` itself."""
+
+    runs_e4m3: bool = False
 
     def __init__(self, width: int, hidden: int, activation: str) -> None:
         self.width, self.hidden, self.activation = width, hidden, activation
@@ -217,7 +226,10 @@ class _ReferenceOp:
     launch = __call__
 
 
-def _reference_get_op(dtype: torch.dtype, width: int, hidden: int, activation: str = "relu") -> _ReferenceOp | None:
+def _reference_get_op(
+    dtype: torch.dtype, width: int, hidden: int, activation: str = "relu", *, allow_e4m3: bool = False
+) -> _ReferenceOp | None:
+    del allow_e4m3
     return _ReferenceOp(width, hidden, activation) if dtype == torch.bfloat16 else None
 
 
@@ -625,3 +637,98 @@ def test_fused_layer_replays_under_cuda_graph_capture(site) -> None:
             graph.replay()
             torch.testing.assert_close(output, expected, atol=ATOL, rtol=RTOL)
     assert (output.data_ptr() == x.data_ptr()) == inplace
+
+
+def test_pair_transition_enable_fp8_runs_e4m3() -> None:
+    """PairTransition(enable_fp8=True) folds and launches E4M3 on SM90 C=384, H=768."""
+    skip_if_not_sm90()
+    site = _SITES[4]  # pair C=384, H=768
+    layer = _loaded(site, seed=21, enable_fp8=True)
+    assert layer.enable_fp8 is True
+    op = layer._w_norm_op
+    assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
+    if op.backend.force_cubin() and not op.runs_e4m3:
+        pytest.skip("SM90 E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
+    assert op.runs_e4m3, "SM90 build must run E4M3 for C=384, H=768"
+    z, mask = _inputs(site, "rows", seed=22)
+    z[0, 0, 0].zero_()
+    z[0, 0, 1].fill_(2.5)
+    with torch.inference_mode():
+        assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
+        out_fp8 = layer(z, mask, residual=True)
+        ref = _unfused(layer, z, mask, True)
+        rel_l2 = (out_fp8.float() - ref.float()).norm() / ref.float().norm()
+        assert rel_l2 < 0.05
+        _assert_masked_rows(out_fp8, z, mask, True)
+
+
+def test_pair_transition_enable_fp8_captures_after_weight_edit() -> None:
+    """Capturing the first FP8 forward after a weight edit refolds on device and matches eager bit-for-bit."""
+    skip_if_not_sm90()
+    site = _SITES[4]  # pair C=384, H=768
+    layer = _loaded(site, seed=21, enable_fp8=True)
+    op = layer._w_norm_op
+    assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
+    if op.backend.force_cubin() and not op.runs_e4m3:
+        pytest.skip("SM90 E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
+    assert op.runs_e4m3, "SM90 build must run E4M3 for C=384, H=768"
+    z, mask = _inputs(site, "rows", seed=22)
+    x = z.clone()
+    with torch.inference_mode():
+        before = layer(x, mask, residual=True)
+        layer.linear_1.weight.add_(0.002)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = layer(x, mask, residual=True)
+        x.copy_(z)
+        graph.replay()
+        replayed = captured.clone()
+        eager = layer(z, mask, residual=True)
+        assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
+        torch.testing.assert_close(replayed, eager, atol=0.0, rtol=0.0)
+        assert not torch.equal(replayed, before)
+
+
+def test_pair_transition_enable_fp8_falls_back_when_cubin_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When forced CUBIN mode lacks E4M3 images, the probe caches False and PairTransition falls back to BF16."""
+    skip_if_not_sm90()
+    from bionemo_ir._torch.custom_ops.transition_mlp_w_norm.cutedsl import TransitionMlpWNormCuTe
+    from bionemo_ir._torch.utils.kernel import CuTeDSLKernelVariantUnavailable
+
+    site = _SITES[4]  # pair C=384, H=768
+    layer = _loaded(site, seed=21, enable_fp8=True)
+    op = layer._w_norm_op
+    assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
+    z, mask = _inputs(site, "rows", seed=22)
+    z[0, 0, 0].zero_()
+    z[0, 0, 1].fill_(2.5)
+
+    fresh_backend = TransitionMlpWNormCuTe(90)
+    probes = 0
+
+    orig_load = op.backend._load_cubin_executable
+
+    def missing_e4m3(*args: object, **kwargs: object) -> object:
+        nonlocal probes
+        if kwargs.get("ab_e4m3"):
+            probes += 1
+            raise CuTeDSLKernelVariantUnavailable("missing E4M3 CUBIN")
+        return orig_load(*args, **kwargs)
+
+    with monkeypatch.context() as mp, torch.inference_mode():
+        mp.setenv("CUTEDSL_FORCE_CUBIN", "1")
+        mp.setattr(fresh_backend, "_load_cubin_executable", missing_e4m3)
+        assert fresh_backend.runs_e4m3(384, 768, "relu") is False
+        assert fresh_backend.runs_e4m3(384, 768, "relu") is False
+        assert probes == 1
+
+        if "cubin" not in _MODES:
+            return
+        require_cubin_family("transition_mlp_w_norm")
+        mp.setattr(op.backend, "_e4m3_probe_cache", {})
+        mp.setattr(op.backend, "_load_cubin_executable", missing_e4m3)
+        out_fallback = layer(z, mask, residual=True)
+        assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "bf16"
+        torch.testing.assert_close(out_fallback, _unfused(layer, z, mask, True), atol=ATOL, rtol=RTOL)

@@ -1220,8 +1220,96 @@ def test_run_makes_the_operands_device_current_before_compiling(monkeypatch, z_d
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
     monkeypatch.setattr(w_norm_cutedsl, "launch_compiled_kernel", lambda *args: events.append("launch"))
     backend = TransitionMlpWNormCuTe(90)
-    monkeypatch.setattr(backend, "_layout", lambda *args: (2, 1, True))
-    monkeypatch.setattr(backend, "_executable", lambda *args: events.append("compile") or "source executable")
+    monkeypatch.setattr(backend, "_layout", lambda *args, **kwargs: (2, 1, True))
+    monkeypatch.setattr(backend, "_executable", lambda *args, **kwargs: events.append("compile") or "source executable")
     z = SimpleNamespace(get_device=lambda: z_device, device=torch.device("cuda", z_device))
     backend.run(z, None, None, None, None, 1, 0, 0, EPS, True, None, C, H, "relu")
     assert events == expected
+
+
+def _e4m3_reference(
+    z: torch.Tensor,
+    mask: torch.Tensor | None,
+    gamma: torch.Tensor,
+    beta: torch.Tensor,
+    w1: torch.Tensor,
+    b1: torch.Tensor,
+    w2: torch.Tensor,
+    b2: torch.Tensor,
+    *,
+    residual: bool = True,
+) -> torch.Tensor:
+    """fp32 reference matching SM90 E4M3 GEMM 1 and GEMM 2 quantization (with ReLU hidden-channel scaling)."""
+    zf = z.float()
+    mu = zf.mean(dim=-1, keepdim=True)
+    d = zf - mu
+    rstd = torch.rsqrt((d * d).mean(dim=-1, keepdim=True) + EPS)
+    amax_z = d.abs().amax(dim=-1, keepdim=True)
+    sz = amax_z / 448.0
+    inv_sz = torch.where(amax_z > 0, 448.0 / amax_z.clamp(min=1e-30), torch.zeros_like(amax_z))
+    zq = (d * inv_sz).to(torch.float8_e4m3fn).float()
+
+    exact = w1.double() * gamma.double()
+    folded_bias = b1.double() + w1.double() @ beta.double()
+    h_bound = exact.norm(dim=-1) * (z.shape[-1] ** 0.5) + folded_bias.clamp(min=0.0)
+    scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.ones_like(h_bound))
+    inv_scale_h = torch.where(h_bound > 0, 400.0 / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
+    amax_w1 = exact.abs().amax(dim=-1, keepdim=True)
+    sw1 = ((amax_w1.squeeze(-1) / 448.0) * inv_scale_h).float()
+    inv_sw1 = torch.where(amax_w1 > 0, 448.0 / amax_w1.clamp(min=1e-30), torch.zeros_like(amax_w1))
+    w1q = (exact * inv_sw1).to(torch.float8_e4m3fn).float()
+    b1_scaled = (folded_bias * inv_scale_h).float()
+
+    hidden_q = torch.relu((rstd * sz) * (zq @ w1q.T) * sw1 + b1_scaled).to(torch.float8_e4m3fn).float()
+
+    w2_eff = w2.double() * scale_h.unsqueeze(0)
+    amax_w2 = w2_eff.abs().amax()
+    w2_active = amax_w2 > 448.0 * 1e-12
+    sw2 = torch.where(w2_active, amax_w2 / 448.0, torch.ones_like(amax_w2)).float()
+    inv_sw2 = torch.where(w2_active, 448.0 / amax_w2.clamp(min=1e-30), torch.zeros_like(amax_w2))
+    w2q = (w2_eff * inv_sw2).to(torch.float8_e4m3fn).float()
+    update = (hidden_q @ w2q.T) * sw2 + b2.float()
+    if mask is not None:
+        update = mask.reshape(*zf.shape[:-1], 1).float() * update
+    return zf + update if residual else update
+
+
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("layout", [(2, 1), (1, 2), (1, 4)], ids=["persistent", "w1s2", "w1s4"])
+def test_sm90_e4m3_op_matches_reference_and_handles_edge_rows(residual: bool, layout: tuple[int, int]) -> None:
+    """SM90 E4M3 PairTransition matches the E4M3 reference across layouts, residual modes, zero/constant/tiny rows,
+    and masked rows."""
+    skip_if_not_sm90()
+    op = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, C, H, "relu", allow_e4m3=True)
+    assert op is not None and op.offers_e4m3
+    if not op.runs_e4m3:
+        pytest.skip("SM90 E4M3 transition_mlp_w_norm images are not available in this build")
+    params = _params(seed=51)
+    pack = w_norm.pack_weights(*params, activation="relu", kernel_abi="sm90", ab_dtype="e4m3")
+    g = torch.Generator(device="cuda").manual_seed(52)
+    z = torch.randn(512, C, device="cuda", generator=g).to(torch.bfloat16)
+    z[0].zero_()
+    z[1].fill_(3.5)
+    z[2].fill_(-2.0)
+    z[4] = torch.where(
+        torch.arange(C, device="cuda") % 2 == 0,
+        torch.full((C,), 2.0**-122, device="cuda", dtype=torch.bfloat16),
+        torch.full((C,), -(2.0**-122), device="cuda", dtype=torch.bfloat16),
+    )
+    mask = (torch.rand(512, device="cuda", generator=g) > 0.25).to(torch.bfloat16)
+    mask[0] = 1.0
+    mask[1] = 1.0
+    mask[3] = 0.0
+    mask[4] = 1.0
+    out = op(z, mask, pack, EPS, residual=residual, layout=layout)
+    assert torch.isfinite(out[4]).all()
+    ref_e4 = _e4m3_reference(z, mask, *params, residual=residual)
+    rel_l2 = (out.float() - ref_e4).norm() / ref_e4.norm()
+    assert rel_l2 < 5e-3
+    masked = mask == 0
+    expected_masked = z[masked] if residual else torch.zeros_like(z[masked])
+    assert torch.equal(out[masked], expected_masked)
+    bf16_op = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, C, H, "relu", allow_e4m3=False)
+    assert bf16_op is not None and not bf16_op.offers_e4m3 and not bf16_op.runs_e4m3
+    with pytest.raises(ValueError, match="pack"):
+        bf16_op(z, mask, pack, EPS, residual=residual)

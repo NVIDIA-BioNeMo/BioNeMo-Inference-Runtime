@@ -304,6 +304,7 @@ struct KernelSpec
   std::uint32_t ctas_per_sm;
   std::uint32_t layouts;
   bool is_persistent;
+  bool ab_e4m3;
 };
 
 struct KernelConfig
@@ -359,7 +360,8 @@ KernelConfig make_kernel_config(
   std::int32_t width,
   std::int32_t hidden,
   Activation activation,
-  bool persistent = false);
+  bool persistent = false,
+  bool ab_e4m3 = false);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

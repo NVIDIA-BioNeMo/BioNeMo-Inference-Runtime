@@ -206,6 +206,9 @@ class _Sm90Spec:
 
     byte_field: str = ""
     byte_operands: tuple[str, ...] = ()
+    # Optional second (field, operands) pair for kernels whose weight and output byte-types vary independently.
+    extra_byte_field: str = ""
+    extra_byte_operands: tuple[str, ...] = ()
 
     @property
     def declared_operands(self) -> tuple[str, ...]:
@@ -561,8 +564,10 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             # The persistent image of a shape (the full tile at split 1 only) beside the one taking every layout;
             # every image published before the field is the latter's predecessor.
             _Field("is_persistent", _BOOL, "bool is_persistent;", default=False),
+            # SM90 ReLU image with E4M3 GEMM 1 operands (bf16 GEMM 2); legacy images default to bf16.
+            _Field("ab_e4m3", _BOOL, "bool ab_e4m3;", default=False),
         ),
-        runtime_key=("is_bfloat16", "width", "hidden", "is_silu_gate", "is_persistent"),
+        runtime_key=("is_bfloat16", "width", "hidden", "is_silu_gate", "is_persistent", "ab_e4m3"),
         # The C384 ReLU image on SM100 runs GEMM2 in FP16, so it reads W2 as FP16.
         # SM120 uses rank-2 row-major TMA descriptors for x, w1, w2, and output.
         sm100=_Sm100Spec(
@@ -695,6 +700,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
             _Field("planes_e4m3", _BOOL, "bool planes_e4m3;", default=False),
             _Field("transposed", _BOOL, "bool transposed;", default=False),
+            # SM90 K1_2 image with E4M3 GEMM operands (w_in uint8, dynamic per-row E4M3 x); legacy images default false.
+            _Field("gemm_e4m3", _BOOL, "bool gemm_e4m3;", default=False),
         ),
         runtime_key=(
             "is_bfloat16",
@@ -712,6 +719,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             "epi_groups",
             "planes_e4m3",
             "transposed",
+            "gemm_e4m3",
         ),
         # A padded image also loads x one row chunk at a time through its x_chunk map.
         sm90=_Sm90Spec(
@@ -721,6 +729,8 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             optional=(("x_chunk", 3),),
             byte_field="planes_e4m3",
             byte_operands=("a", "b"),
+            extra_byte_field="gemm_e4m3",
+            extra_byte_operands=("w_proj", "w_gate"),
         ),
         # x loads dense rows (rank 3) or, padded, row chunks (rank 4). K1_B0 stores both plane sets through one
         # planes map; K1_B1 stores a and b apart, rank 3 dense and rank 4 padded.
@@ -1152,7 +1162,13 @@ def _validate_tma_descriptor(
 
 
 def _validate_sm90_launch(
-    spec: _Sm90Spec, value: object, where: str, dtype: str, kernel_sm: int, byte: bool = False
+    spec: _Sm90Spec,
+    value: object,
+    where: str,
+    dtype: str,
+    kernel_sm: int,
+    byte: bool = False,
+    extra_byte: bool = False,
 ) -> None:
     if kernel_sm != 90:
         if value is not None:
@@ -1179,9 +1195,8 @@ def _validate_sm90_launch(
     ranks = spec.ranks or (spec.rank,) * len(spec.operands)
     for name, rank in (*zip(spec.operands, ranks, strict=True), *spec.optional):
         if name in descriptors:
-            _validate_tma_descriptor(
-                descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, byte and name in spec.byte_operands
-            )
+            is_byte = (byte and name in spec.byte_operands) or (extra_byte and name in spec.extra_byte_operands)
+            _validate_tma_descriptor(descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, is_byte)
 
 
 def _validate_sm100_launch(
@@ -1357,6 +1372,7 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
             variant.dtype,
             variant.kernel_sm,
             bool(spec.sm90.byte_field and metadata.get(spec.sm90.byte_field, False)),
+            bool(spec.sm90.extra_byte_field and metadata.get(spec.sm90.extra_byte_field, False)),
         )
     if spec.sm100 is not None:
         _validate_sm100_launch(

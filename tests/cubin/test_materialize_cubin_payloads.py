@@ -1023,10 +1023,11 @@ def test_transition_mlp_w_norm_sm90_registry_has_no_tma_metadata(
     assert (
         "  std::int32_t width;\n  std::int32_t hidden;\n  bool is_silu_gate;\n  std::uint32_t num_threads;\n"
         "  std::uint32_t tile_m;\n  std::uint32_t ctas_per_sm;\n  std::uint32_t layouts;\n  bool is_persistent;\n"
+        "  bool ab_e4m3;\n"
     ) in header
     assert '"transition_mlp_w_norm_sm90"' in source
     assert (
-        "    true,\n    384,\n    768,\n    true,\n    256U,\n    128U,\n    2U,\n    256U,\n    true,\n    {},\n"
+        "    true,\n    384,\n    768,\n    true,\n    256U,\n    128U,\n    2U,\n    256U,\n    true,\n    false,\n    {},\n"
         in source
     )
 
@@ -1314,19 +1315,18 @@ def test_transition_mlp_w_norm_records_predating_the_activation_keep_their_meani
     result = materializer.materialize([(family, index)], tmp_path / "build")
     source = (result.output_dir / f"{family}_registry.cpp").read_text()
     assert (
-        "    true,\n    384,\n    768,\n    false,\n    256U,\n    128U,\n    1U,\n    0U,\n    false,\n    {},\n"
-        in source
+        "    true,\n    384,\n    768,\n    false,\n    256U,\n    128U,\n    1U,\n    0U,\n    false,\n"
+        "    false,\n    {},\n" in source
     )
 
 
 def test_transition_mlp_w_norm_activation_is_a_distinct_runtime_key(tmp_path: Path) -> None:
-    """ReLU and SwiGLU images of one shape coexist, and so do a shape's persistent image and the one taking every
-    layout; two images of one activation and one kind collide."""
+    """ReLU and SwiGLU images of one shape coexist, and so do persistent and E4M3 images; two identical keys collide."""
     family = "transition_mlp_w_norm"
     index = _write_case(tmp_path / "source", family, kernel_sm=90)
 
     def add_variant(
-        is_silu_gate: bool, seed: bytes, is_persistent: bool = False
+        is_silu_gate: bool, seed: bytes, is_persistent: bool = False, ab_e4m3: bool = False
     ) -> Callable[[dict[str, object]], None]:
         def add(value: dict[str, object]) -> None:
             variants = value["variants"]
@@ -1334,6 +1334,8 @@ def test_transition_mlp_w_norm_activation_is_a_distinct_runtime_key(tmp_path: Pa
             twin = json.loads(json.dumps(variants[0]))
             twin["runtime_metadata"]["is_silu_gate"] = is_silu_gate
             twin["runtime_metadata"]["is_persistent"] = is_persistent
+            if ab_e4m3:
+                twin["runtime_metadata"]["ab_e4m3"] = True
             twin["variant_id"] = hashlib.sha256(seed).hexdigest()[:20]
             variants.append(twin)
             variants.sort(key=lambda variant: variant["variant_id"])
@@ -1342,9 +1344,10 @@ def test_transition_mlp_w_norm_activation_is_a_distinct_runtime_key(tmp_path: Pa
 
     _mutate_records(index, add_variant(True, b"silu-gate"))
     _mutate_records(index, add_variant(False, b"relu-persistent", is_persistent=True))
+    _mutate_records(index, add_variant(False, b"relu-e4m3", ab_e4m3=True))
     result = materializer.materialize([(family, index)], tmp_path / "build")
     source = (result.output_dir / f"{family}_registry.cpp").read_text()
-    assert source.count('"transition_mlp_w_norm_sm90"') == 3
+    assert source.count('"transition_mlp_w_norm_sm90"') == 4
 
     _mutate_records(index, add_variant(False, b"second-relu"))
     with pytest.raises(materializer.MaterializationError, match="runtime key"):

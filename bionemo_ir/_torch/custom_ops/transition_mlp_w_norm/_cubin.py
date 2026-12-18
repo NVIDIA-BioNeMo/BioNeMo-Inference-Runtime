@@ -60,6 +60,7 @@ class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
         hidden: int,
         activation: str,
         persistent: bool = False,
+        ab_e4m3: bool = False,
     ) -> None:
         activations = getattr(launcher, "Activation", None)
         if target_sm == 120:
@@ -76,6 +77,8 @@ class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
             raise CuTeDSLKernelVariantUnavailable(
                 f"this fused transition CUBIN library predates launch ABI {expected_abi}"
             )
+        # Only pass ab_e4m3 when True so BF16 lookups keep working against libraries compiled before the axis existed.
+        operands = {"ab_e4m3": True} if ab_e4m3 else {}
         try:
             config = launcher.make_kernel_config(
                 target_sm,
@@ -84,11 +87,12 @@ class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
                 hidden,
                 activations.SILU_GATE if activation == "silu_gate" else activations.RELU,
                 persistent,
+                **operands,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
                 f"No fused transition CUBIN for SM{target_sm}, width={width}, hidden={hidden}, activation={activation}, "
-                f"persistent={persistent}"
+                f"persistent={persistent}, ab_e4m3={ab_e4m3}"
             ) from error
         self._kernel_library = kernel_library
         self._launcher = launcher

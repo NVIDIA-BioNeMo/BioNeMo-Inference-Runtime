@@ -53,10 +53,13 @@ class TrimulKFK1CubinExecutable(CuTeDSLKernelLibraryExecutable):
         kernel_variant: str,
         ab_layout: str = "dense",
         ab_dtype: str = "bf16",
+        gemm_e4m3: bool = False,
     ) -> None:
         planes = {"planes_e4m3": True} if ab_dtype == "e4m3" else {}
         if ab_layout == "transposed":
             planes["transposed"] = True
+        if gemm_e4m3:
+            planes["gemm_e4m3"] = True
         try:
             config = launcher.make_kernel_config(
                 target_sm,

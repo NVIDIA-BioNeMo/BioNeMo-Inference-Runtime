@@ -154,6 +154,8 @@ void validate_image(KernelConfig const& config)
     throw std::invalid_argument(
       "embedded CUBIN does not support configured device SM" + std::to_string(config.spec.target_sm));
   KernelSpec const& spec = config.spec;
+  if (spec.ab_e4m3 && (!sm90 || spec.activation != Activation::kReLU || spec.width % 128 != 0))
+    throw std::invalid_argument("fused transition E4M3 CUBIN is supported only for SM90 ReLU with width % 128 == 0");
   if (
     spec.width <= 0 || spec.hidden <= 0 || spec.num_threads < kWarpgroupThreads || spec.num_threads > 1024
     || spec.num_threads % (sm120 ? 32U : kWarpgroupThreads) != 0 || spec.tile_m == 0 || spec.tile_m % num_wg(spec) != 0
@@ -207,14 +209,24 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
   bool const has_mask = params.mask.data != 0;
   if (has_mask)
     validate_flat(params.mask, rows, kBf16Bytes, device, "mask");
-  std::int64_t const image_matrices
-    = config.cubin.kernel_sm == 100 && spec.activation == Activation::kReLU ? 3 : blocks + 1;
-  std::int64_t const image_elements
-    = checked_mul(checked_mul(image_matrices, width, "fused transition image"), hidden, "fused transition image");
+  std::int64_t image_elements = 0;
+  if (spec.ab_e4m3)
+  {
+    /* E4M3 W1 and W2 each hold 1 byte per element (width * hidden bf16-viewed elements total). */
+    image_elements = checked_mul(width, hidden, "fused transition image");
+  }
+  else
+  {
+    std::int64_t const image_matrices
+      = config.cubin.kernel_sm == 100 && spec.activation == Activation::kReLU ? 3 : blocks + 1;
+    image_elements
+      = checked_mul(checked_mul(image_matrices, width, "fused transition image"), hidden, "fused transition image");
+  }
   validate_flat(params.image, image_elements, 16, device, "image");
   validate_tensor(params.vec, "vec", 16);
   check_device(params.vec.device, device, "vec");
-  if (params.vec.shape[0] != blocks * hidden + width)
+  std::int64_t const expected_vec = spec.ab_e4m3 ? 2 * hidden + width + 2 : blocks * hidden + width;
+  if (params.vec.shape[0] != expected_vec)
     throw std::invalid_argument("vec must hold one fp32 bias per W1 row and per output channel");
 
   /* Each row is read before the thread that writes it stores it, so output may be x itself. A partial overlap would
@@ -494,12 +506,19 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.ctas_per_sm,
     image.layouts,
     image.is_persistent,
+    image.ab_e4m3,
   };
 }
 
 /* Images of an earlier launch ABI stay in the registry of a corpus built before it; they never match. */
 embedded::CubinImage const& find_embedded_cubin(
-  std::int32_t target_sm, DType dtype, std::int32_t width, std::int32_t hidden, Activation activation, bool persistent)
+  std::int32_t target_sm,
+  DType dtype,
+  std::int32_t width,
+  std::int32_t hidden,
+  Activation activation,
+  bool persistent,
+  bool ab_e4m3)
 {
   bool const is_bfloat16 = dtype == DType::kBFloat16;
   bool const is_silu_gate = activation == Activation::kSiLUGate;
@@ -516,13 +535,13 @@ embedded::CubinImage const& find_embedded_cubin(
                                 : sm100_launch_abi(width, activation))
         == 0
       && image.is_bfloat16 == is_bfloat16 && image.width == width && image.hidden == hidden
-      && image.is_silu_gate == is_silu_gate && image.is_persistent == persistent)
+      && image.is_silu_gate == is_silu_gate && image.is_persistent == persistent && image.ab_e4m3 == ab_e4m3)
       return image;
   }
   throw std::invalid_argument(
     "No embedded fused transition CUBIN for SM" + std::to_string(target_sm) + ", width=" + std::to_string(width)
     + ", hidden=" + std::to_string(hidden) + ", activation=" + (is_silu_gate ? "silu_gate" : "relu")
-    + (persistent ? ", persistent" : ""));
+    + (persistent ? ", persistent" : "") + (ab_e4m3 ? ", e4m3" : ""));
 }
 
 std::size_t preload_kernels(CUcontext context, std::int32_t device_sm)
@@ -557,9 +576,16 @@ bool supports_layout(KernelSpec const& spec, std::int32_t split, std::int32_t ti
 }
 
 KernelConfig make_kernel_config(
-  std::int32_t target_sm, DType dtype, std::int32_t width, std::int32_t hidden, Activation activation, bool persistent)
+  std::int32_t target_sm,
+  DType dtype,
+  std::int32_t width,
+  std::int32_t hidden,
+  Activation activation,
+  bool persistent,
+  bool ab_e4m3)
 {
-  embedded::CubinImage const& image = find_embedded_cubin(target_sm, dtype, width, hidden, activation, persistent);
+  embedded::CubinImage const& image
+    = find_embedded_cubin(target_sm, dtype, width, hidden, activation, persistent, ab_e4m3);
   return KernelConfig{make_kernel_spec(image), dtype, image.cubin, &image};
 }
 

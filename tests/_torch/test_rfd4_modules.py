@@ -211,8 +211,12 @@ def test_enable_fp8_propagates_without_changing_module_dtypes() -> None:
 
 def test_standalone_trunk_respects_enable_fp8_and_explicit_override() -> None:
     config = _small_config(enable_fp8=True)
-    assert LocalLatentsTransformer(config).pair_update_layers[0].tri_mult_out.enable_fp8
-    assert not LocalLatentsTransformer(config, enable_fp8=False).pair_update_layers[0].tri_mult_out.enable_fp8
+    layer_fp8 = LocalLatentsTransformer(config).pair_update_layers[0]
+    layer_bf16 = LocalLatentsTransformer(config, enable_fp8=False).pair_update_layers[0]
+    assert layer_fp8.tri_mult_out.enable_fp8
+    assert layer_fp8.transition_out.enable_fp8
+    assert not layer_bf16.tri_mult_out.enable_fp8
+    assert not layer_bf16.transition_out.enable_fp8
     assert config.enable_fp8
 
 
@@ -233,6 +237,9 @@ def test_rfproteina_enable_fp8_reaches_both_trimul_directions(enable_fp8: bool) 
             k1, k2, _ = node._kf_ops
             assert k1.allow_e4m3 is enable_fp8
             assert (node._kf_e4m3_fold is not None) == (enable_fp8 and k1.runs_e4m3 and k2.runs_e4m3)
+    assert update.transition_out.enable_fp8 is enable_fp8
+    if update.transition_out._w_norm_op is not None:
+        assert update.transition_out._w_norm_op.allow_e4m3 is enable_fp8
 
 
 @pytest.mark.parametrize("loader", ["from_checkpoints", "from_bundle"])

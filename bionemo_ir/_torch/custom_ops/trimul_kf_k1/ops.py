@@ -63,17 +63,22 @@ class TrimulKFInputFold:
     """The input LayerNorm folded into K1's projection weights; see :func:`fold_input_weights`.
 
     Attributes:
-        proj: bf16 ``[2D, C]`` projection rows scaled by the LayerNorm weight, read by ``K1_0`` and the
-            SM100 variants.
-        gate: bf16 ``[2D, C]`` gate rows scaled the same way, read by ``K1_0`` and the SM100 variants.
-        interleaved: bf16 ``[4D, C]``: ``proj`` and ``gate`` in alternating 8-row blocks, read by
-            the ping-pong variants.
-        vec: fp32 ``[8D]``: for every output row, the sum of its folded projection row, then
-            ``W_p @ ln_bias + p_bias``, then the same two terms of the gate.
+        proj: ``[2D, C]`` projection rows scaled by the LayerNorm weight (bf16 normally, or ``float8_e4m3fn``
+            when ``gemm_e4m3`` is set), read by ``K1_0`` and the SM100 variants.
+        gate: ``[2D, C]`` gate rows scaled the same way (bf16 normally, or ``float8_e4m3fn`` when
+            ``gemm_e4m3`` is set), read by ``K1_0`` and the SM100 variants.
+        interleaved: ``[4D, C]`` (bf16 normally, or ``float8_e4m3fn`` when ``gemm_e4m3`` is set): ``proj``
+            and ``gate`` in alternating 8-row blocks, read by the ping-pong variants.
+        vec: fp32 ``[8D]``: for every output row, ``[proj_term, proj_shift, gate_term, gate_shift]`` where
+            ``*_shift`` is ``W @ ln_bias + bias`` and ``*_term`` is the folded row sum for bf16 weights, or
+            the per-channel fp32 E4M3 dequantization scale ``w_scale`` when ``gemm_e4m3`` is set.
         centred: Whether every folded row is centred (sums to about zero), as a K1 that drops the
-            LayerNorm mean term needs; any K1 reads a centred fold correctly.
+            LayerNorm mean term needs; any K1 reads a centred fold correctly. Always ``False`` when
+            ``gemm_e4m3`` is set because E4M3 ``K1_2`` centres activations in-kernel.
         ab_scale: fp32 ``[2D]`` power-of-two scale every projection row was divided by (:func:`e4m3_ab_scales`),
             for a K1 writing E4M3 planes, or ``None`` for bf16 planes.
+        gemm_e4m3: Whether ``proj``, ``gate``, and ``interleaved`` store per-channel ``float8_e4m3fn`` weights
+            for SM90 E4M3 WGMMA ``K1_2``, with per-channel scales in the row-sum slots of ``vec``.
         prod_scale: fp32 ``[D]`` product of the ``a`` and ``b`` scales of every channel, which K2 multiplies
             back into the product of E4M3 planes; ``None`` without ``ab_scale``.
     """
@@ -84,6 +89,7 @@ class TrimulKFInputFold:
     vec: torch.Tensor
     centred: bool = False
     ab_scale: torch.Tensor | None = None
+    gemm_e4m3: bool = False
     C: int = field(init=False)
     D: int = field(init=False)
     device: torch.device = field(init=False)
@@ -93,16 +99,21 @@ class TrimulKFInputFold:
         rows, C = self.proj.shape
         D = rows // 2
         weights = (self.proj, self.gate, self.interleaved)
+        expected_dtype = torch.float8_e4m3fn if self.gemm_e4m3 else _SUPPORTED_DTYPE
         if (
             rows != 2 * D
             or self.gate.shape != (rows, C)
             or self.interleaved.shape != (2 * rows, C)
             or self.vec.shape != (8 * D,)
             or self.vec.dtype != torch.float32
-            or any(w.dtype != _SUPPORTED_DTYPE for w in weights)
+            or any(w.dtype != expected_dtype for w in weights)
             or any(not t.is_contiguous() or t.device != self.proj.device for t in (*weights, self.vec))
         ):
-            raise ValueError("TrimulKFInputFold needs the contiguous bf16 folds and fp32 terms of fold_input_weights")
+            raise ValueError(
+                "TrimulKFInputFold needs the contiguous folded weights and fp32 terms of fold_input_weights"
+            )
+        if self.gemm_e4m3 and self.ab_scale is None:
+            raise ValueError("TrimulKFInputFold gemm_e4m3 requires ab_scale for E4M3 planes")
         if self.ab_scale is not None and (
             self.ab_scale.shape != (rows,)
             or self.ab_scale.dtype != torch.float32
@@ -197,6 +208,7 @@ def fold_input_weights(
     g_in_bias: torch.Tensor | None = None,
     centred: bool = False,
     ab_scale: torch.Tensor | None = None,
+    gemm_e4m3: bool = False,
 ) -> TrimulKFInputFold:
     """Fold the input LayerNorm, and any projection biases, into K1's weights.
 
@@ -213,10 +225,17 @@ def fold_input_weights(
         g_in_weight: ``[2D, C]`` gate weight, rows matching ``p_in_weight``.
         p_in_bias: Optional ``[2D]`` projection bias.
         g_in_bias: Optional ``[2D]`` gate bias.
-        centred: Centre every folded row (:func:`_centred_rows_bf16`).
+        centred: Centre every folded row (:func:`_centred_rows_bf16`). Ignored when ``gemm_e4m3`` is ``True``,
+            which returns an uncentred fold (``centred=False``) because E4M3 ``K1_2`` centres activations
+            in-kernel.
         ab_scale: Optional fp32 ``[2D]`` powers of two (:func:`e4m3_ab_scales`) to divide every projection row
             and bias by before folding, so K1 writes ``a / s`` as E4M3 planes and K2 scales the product back.
+        gemm_e4m3: Quantize the folded rows per channel to ``float8_e4m3fn`` for SM90 E4M3 WGMMA ``K1_2`` and
+            store their fp32 per-channel scales in the row-sum slots of ``vec`` (takes precedence over
+            ``centred=True``). Requires ``ab_scale``.
     """
+    if gemm_e4m3 and ab_scale is None:
+        raise ValueError("fold_input_weights gemm_e4m3 requires ab_scale")
     gamma = norm_in_weight.float()
     beta = torch.zeros_like(gamma) if norm_in_bias is None else norm_in_bias.float()
     rows, C = p_in_weight.shape
@@ -226,8 +245,25 @@ def fold_input_weights(
             raise ValueError(f"fold_input_weights needs an ab_scale [{rows}], got {tuple(ab_scale.shape)}")
         p_in_weight = p_in_weight.float() / ab_scale[:, None]
         p_in_bias = None if p_in_bias is None else p_in_bias.float() / ab_scale
-    # one pass over the projection and gate rows together: centring costs the same for twice the rows
     scaled = torch.cat((p_in_weight.float(), g_in_weight.float())) * gamma
+    if gemm_e4m3:
+        # E4M3 K1_2 subtracts row mean before quantizing x to E4M3, so weights need no centring.
+        amax = scaled.abs().amax(dim=-1)
+        min_scale = torch.finfo(torch.float32).tiny
+        w_scale = torch.where(amax > 0, (amax / E4M3_MAX).clamp(min=min_scale), torch.ones_like(amax))
+        quantized = (scaled / w_scale[:, None]).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+        proj = quantized[:rows].contiguous()
+        gate = quantized[rows:].contiguous()
+        proj_shift = p_in_weight.float() @ beta
+        if p_in_bias is not None:
+            proj_shift = proj_shift + p_in_bias.float()
+        gate_shift = g_in_weight.float() @ beta
+        if g_in_bias is not None:
+            gate_shift = gate_shift + g_in_bias.float()
+        pairs = torch.stack((proj.view(-1, 8, C), gate.view(-1, 8, C)), dim=1).reshape(2 * rows, C).contiguous()
+        vec = torch.cat((w_scale[:rows], proj_shift, w_scale[rows:], gate_shift)).contiguous()
+        return TrimulKFInputFold(proj, gate, pairs, vec, False, ab_scale, gemm_e4m3=True)
+
     if centred:
         # An E4M3 fold follows its BF16 fold on every layer, so start sharing the graph on the first pair.
         threshold = 2 if ab_scale is not None else _CENTRE_CAPTURE_THRESHOLD
@@ -280,8 +316,12 @@ class TrimulKFK1Op:
                 selection = selection._replace(ab_layout="dense")
             if selection.ab_dtype == "e4m3":
                 layout = selection.planes(n, "e4m3", transpose_ab).ab_layout
-                if not self.allow_e4m3 or not self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3"):
-                    selection = selection._replace(ab_dtype="bf16")
+                if self.allow_e4m3 and self.backend.supports(
+                    self.C, self.D, variant, layout, tile, "e4m3", gemm_e4m3=True
+                ):
+                    selection = selection._replace(gemm_e4m3=True)
+                elif not self.allow_e4m3 or not self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3"):
+                    selection = selection._replace(ab_dtype="bf16", gemm_e4m3=False)
             self._selections[key] = selection
         return selection
 
@@ -295,6 +335,11 @@ class TrimulKFK1Op:
     def offers_e4m3(self) -> bool:
         """Whether this op allows E4M3 planes and an anchor names them."""
         return self.allow_e4m3 and self.backend.offers_e4m3(self.C, self.D)
+
+    @property
+    def runs_gemm_e4m3(self) -> bool:
+        """Whether this op allows E4M3 and all three SM90 E4M3 GEMM layouts are available before graph capture."""
+        return self.allow_e4m3 and self.backend.runs_gemm_e4m3(self.C, self.D)
 
     @property
     def runs_e4m3(self) -> bool:
@@ -348,9 +393,9 @@ class TrimulKFK1Op:
         Args:
             x: bf16 ``[B, N, N, C]`` pair representation, ``N`` a multiple of 8.
             actual_seqlen: int32 prefix lengths, one per ``(b, i)`` row of ``x``.
-            fold: The input weights folded by :func:`fold_input_weights`, centred when :attr:`centred`. A fold
-                with an ``ab_scale`` makes K1 write E4M3 planes, which only a selection whose ``ab_dtype`` is
-                ``e4m3`` can.
+            fold: The input weights folded by :func:`fold_input_weights`; non-GEMM launches require a centred
+                fold when :attr:`centred` is set, while ``gemm_e4m3`` folds are uncentred. A fold with an
+                ``ab_scale`` makes K1 write E4M3 planes, which only a selection whose ``ab_dtype`` is ``e4m3`` can.
             eps: The input LayerNorm's epsilon.
             transpose_ab: For incoming SM90 E4M3, store i contiguously while preserving the logical
                 (i, j) indices of the returned views and the original order of K3's statistics.
@@ -367,7 +412,21 @@ class TrimulKFK1Op:
             )
         n = x.shape[1]
         selection = self.select(n, transpose_ab=transpose_ab)
-        launch = selection.planes(n, fold.ab_dtype, transpose_ab)
+        launch = selection.planes(n, fold.ab_dtype, transpose_ab, gemm_e4m3=fold.gemm_e4m3)
+        if launch.gemm_e4m3 and not self.backend.supports(
+            self.C,
+            self.D,
+            launch.kernel_variant,
+            launch.ab_layout,
+            launch.tile,
+            launch.ab_dtype,
+            gemm_e4m3=launch.gemm_e4m3,
+        ):
+            raise ValueError(
+                f"trimul KF K1 backend (SM{self.backend.sm_version}, force_cubin={self.backend.force_cubin()}) "
+                f"has no image for {launch.kernel_variant} {launch.ab_layout} {launch.ab_dtype} "
+                f"(gemm_e4m3={launch.gemm_e4m3})"
+            )
         planes = self._run_selected(x, actual_seqlen, fold, eps, launch)
         if transpose_ab:
             return TrimulKFK1Output(planes.a.mT, planes.b.mT, planes.stats)
@@ -384,7 +443,11 @@ class TrimulKFK1Op:
         """Launch on accepted inputs, keeping the planes in K2's physical order."""
         if fold.C != self.C or fold.D != self.D or fold.device != x.device:
             raise ValueError(f"trimul KF K1 needs the C={self.C}, D={self.D} fold on x's device")
-        if launch.centred and not fold.centred:
+        if fold.gemm_e4m3 != launch.gemm_e4m3:
+            raise ValueError(
+                f"trimul KF K1 fold gemm_e4m3={fold.gemm_e4m3} does not match launch gemm_e4m3={launch.gemm_e4m3}"
+            )
+        if launch.centred and not launch.gemm_e4m3 and not fold.centred:
             raise ValueError(f"trimul KF K1 {launch.kernel_variant} needs fold_input_weights(..., centred=True)")
         w_in, w_gate_in = (fold.interleaved, None) if launch.interleaved else (fold.proj, fold.gate)
         if any(t.data_ptr() % 16 for t in (w_in, w_gate_in, fold.vec) if t is not None):

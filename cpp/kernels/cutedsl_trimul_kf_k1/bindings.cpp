@@ -76,7 +76,8 @@ void bind(nb::module_& parent)
     .def_ro("tile", &KernelSpec::tile)
     .def_ro("blocks_per_sm", &KernelSpec::blocks_per_sm)
     .def_ro("planes_e4m3", &KernelSpec::planes_e4m3)
-    .def_ro("transposed", &KernelSpec::transposed);
+    .def_ro("transposed", &KernelSpec::transposed)
+    .def_ro("gemm_e4m3", &KernelSpec::gemm_e4m3);
 
   nb::class_<KernelConfig>(module, "KernelConfig")
     .def_ro("spec", &KernelConfig::spec)
@@ -115,7 +116,8 @@ void bind(nb::module_& parent)
     "padded"_a = false,
     "tile"_a = KernelTile{},
     "planes_e4m3"_a = false,
-    "transposed"_a = false);
+    "transposed"_a = false,
+    "gemm_e4m3"_a = false);
   module.def(
     "launch",
     [](KernelConfig const& config, LaunchParams const& params)

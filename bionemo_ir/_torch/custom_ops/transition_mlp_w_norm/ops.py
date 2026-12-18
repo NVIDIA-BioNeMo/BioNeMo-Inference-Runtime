@@ -139,22 +139,60 @@ def _weight_image(w1_rows: torch.Tensor, w2: torch.Tensor, activation: str) -> t
     return torch.cat([_kmajor_slabs(w1_chunks), _kmajor_slabs(w2_chunks)], dim=1).reshape(-1).contiguous()
 
 
+def _kmajor_slabs_e4m3(m: torch.Tensor) -> torch.Tensor:
+    """``m`` ``[..., R, K]`` (uint8 view of E4M3FN) in WGMMA's K-major shared-memory layout (128-byte slabs when
+    ``K % 128 == 0``, else 64-byte slab for ``K == 64``), flattened over its last two dimensions."""
+    *lead, rows, cols = m.shape
+    width = 128 if cols % 128 == 0 else cols
+    units = width // 16
+    device = m.device
+    slab = torch.arange(cols // width, device=device).view(-1, 1, 1, 1)
+    n = torch.arange(rows, device=device).view(1, -1, 1, 1)
+    pos = torch.arange(units, device=device).view(1, 1, -1, 1)
+    e = torch.arange(16, device=device).view(1, 1, 1, -1)
+    col = slab * width + 16 * (pos ^ ((n * width >> 7) & (units - 1))) + e
+    return m[..., n.expand_as(col), col].reshape(*lead, rows * cols)
+
+
+def _weight_image_e4m3(w1_e4m3_u8: torch.Tensor, w2_e4m3_u8: torch.Tensor, activation: str) -> torch.Tensor:
+    """bf16 view ``[C * H]``: byte-packed E4M3 W1' and E4M3 W2 in the order and K-major shared-memory layout the SM90
+    E4M3 kernel consumes them. Within each 16-column hidden block, W2's columns are permuted to match GEMM 1's lane
+    register layout packed into GEMM 2's ``m64nNk32`` RS-WGMMA A fragments."""
+    width, hidden = w2_e4m3_u8.shape
+    hidden_chunk, w2_slots = IMAGE_LAYOUT[activation][width]
+    chunks = hidden // hidden_chunk
+    p1 = w2_slots // 2
+    p2 = w2_slots // 2
+    w1_chunks = w1_e4m3_u8.view(chunks, hidden_chunk, p1, width // p1).transpose(1, 2)
+    channels = _permuted_channel(torch.arange(width, device=w2_e4m3_u8.device))
+    col_perm = torch.arange(16, device=w2_e4m3_u8.device).view(2, 4, 2).transpose(0, 1).reshape(-1)
+    w2_perm = w2_e4m3_u8[channels].view(width, hidden // 16, 16)[:, :, col_perm].reshape(width, hidden)
+    w2_chunks = w2_perm.view(width, chunks, p2, hidden_chunk // p2).permute(1, 2, 0, 3)
+    w1_bytes = _kmajor_slabs_e4m3(w1_chunks)
+    w2_bytes = _kmajor_slabs_e4m3(w2_chunks)
+    return torch.cat([w1_bytes, w2_bytes], dim=1).reshape(-1).contiguous().view(_SUPPORTED_DTYPE)
+
+
 @dataclass(frozen=True)
 class TransitionMlpWNormPack:
     """A transition's weights as the fused kernel reads them; see :func:`pack_weights`.
 
     Attributes:
         image: bf16 packed W1 and W2. SM90 holds ``(blocks + 1) * width * hidden`` elements in its shared-memory
-            order, with permuted W2 rows. Blackwell holds three ``width * hidden`` matrices: ReLU stores its folded
-            W1 and a rounding correction as ``[hidden, 2 * width]``, then row-major W2; SwiGLU stores its value and
-            gate rows as ``[2 * hidden, width]``, then W2. The correction accumulates into the same FP32 GEMM1 tile.
+            order, with permuted W2 rows (or ``width * hidden`` bf16-viewed elements when ``ab_dtype == "e4m3"``,
+            packing both E4M3 W1 and E4M3 W2). Blackwell holds three ``width * hidden`` matrices:
+            ReLU stores its folded W1 and a rounding correction as ``[hidden, 2 * width]``, then row-major W2;
+            SwiGLU stores its value and gate rows as ``[2 * hidden, width]``, then W2. The correction accumulates
+            into the same FP32 GEMM1 tile.
         vec: fp32 ``[blocks * hidden + width]``: ``b1 + W1 beta`` (SwiGLU: the value half, then the gate half
-            halved), then ``b2``.
+            halved), then ``b2``. With ``ab_dtype == "e4m3"``, ``[2 * hidden + width + 2]`` interleaving
+            ``(b1'[2k], b1'[2k+1], s_w1[2k], s_w1[2k+1])`` followed by ``b2`` and ``(s_w2, 1 / s_w2)``.
         width: Feature width ``C``.
         hidden: Hidden width ``H``.
         activation: ``"relu"`` or ``"silu_gate"``.
         kernel_abi: The kernel whose image layout ``image`` holds: ``"sm90"`` (above), or ``"sm100"``, where W1' and
             W2 are row-major and W2's rows keep their order.
+        ab_dtype: GEMM operand type (``"bf16"`` or ``"e4m3"``).
     """
 
     image: torch.Tensor
@@ -163,6 +201,7 @@ class TransitionMlpWNormPack:
     hidden: int
     activation: str = "relu"
     kernel_abi: str = "sm90"
+    ab_dtype: str = "bf16"
     device: torch.device = field(init=False)
 
     def __post_init__(self) -> None:
@@ -170,13 +209,16 @@ class TransitionMlpWNormPack:
             raise ValueError(f"TransitionMlpWNormPack has no {self.activation!r} activation")
         if self.kernel_abi not in _config.KERNEL_ABIS.values():
             raise ValueError(f"TransitionMlpWNormPack has no {self.kernel_abi!r} kernel layout")
+        if self.ab_dtype not in _config.AB_DTYPES:
+            raise ValueError(f"TransitionMlpWNormPack has no {self.ab_dtype!r} ab_dtype")
         width, hidden, activation = self.width, self.hidden, self.activation
         if (
             self.image.dtype != _SUPPORTED_DTYPE
-            or self.image.shape != (_config.image_elements(width, hidden, activation, kernel_abi=self.kernel_abi),)
+            or self.image.shape
+            != (_config.image_elements(width, hidden, activation, kernel_abi=self.kernel_abi, ab_dtype=self.ab_dtype),)
             or not self.image.is_contiguous()
             or self.vec.dtype != torch.float32
-            or self.vec.shape != (_config.vec_elements(width, hidden, activation),)
+            or self.vec.shape != (_config.vec_elements(width, hidden, activation, ab_dtype=self.ab_dtype),)
             or not self.vec.is_contiguous()
             or self.vec.device != self.image.device
             or any(t.data_ptr() % _ALIGNMENT_BYTES for t in (self.image, self.vec))
@@ -205,6 +247,7 @@ def pack_weights(
     *,
     activation: str = "relu",
     kernel_abi: str | None = None,
+    ab_dtype: str = "bf16",
 ) -> TransitionMlpWNormPack:
     """Fold the LayerNorm into the first linear and lay both linears out for the fused kernel.
 
@@ -231,6 +274,9 @@ def pack_weights(
             and on ``C``.
         kernel_abi: The kernel to lay the weights out for (``"sm90"`` or ``"sm100"``); by default that of the
             weights' CUDA device, and SM90's off one.
+        ab_dtype: Operand dtype for the packed weight image, ``"bf16"`` or ``"e4m3"``. ``"e4m3"`` requires SM90,
+            ``activation="relu"``, ``width % 128 == 0``, and ``width > 128``; unsupported combinations raise
+            ``ValueError``.
     """
     width, hidden = w2.shape
     if kernel_abi is None:
@@ -251,12 +297,48 @@ def pack_weights(
             f"the fused transition packs W1 [H, C] and W2 [C, H] with C in {sorted(widths.get(activation, ()))} "
             f"and H = 2 C or 4 C ({activation}, {kernel_abi}), not W1 {tuple(w1.shape)} and W2 {tuple(w2.shape)}"
         )
+    if ab_dtype not in _config.AB_DTYPES:
+        raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {_config.AB_DTYPES}")
     device = w1.device
     w1d = w1.double()
     beta = torch.zeros(width, dtype=torch.float64, device=device) if norm_bias is None else norm_bias.double()
     bias1 = torch.zeros(w1.shape[0], dtype=torch.float64, device=device) if b1 is None else b1.double()
     bias2 = torch.zeros(width, dtype=torch.float32, device=device) if b2 is None else b2.float()
     folded_bias = (bias1 + w1d @ beta).float()
+    if ab_dtype == "e4m3":
+        if kernel_abi != "sm90" or activation != "relu" or width % 128 != 0 or width <= A_REGS_WIDTH.get(activation, 0):
+            raise ValueError(
+                f"E4M3 fused transition pack requires SM90 ReLU with width % 128 == 0 and width > 128, "
+                f"got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}"
+            )
+        exact = w1d * norm_weight.double()
+        folded_bias_d = bias1 + w1d @ beta
+        # Positive-homogeneous ReLU equalization: every LayerNorm row has ||LN(z)||_2 <= sqrt(C), so
+        # ReLU(exact[k] @ LN(z) + b1'[k]) <= sqrt(C) * ||exact[k]||_2 + max(b1'[k], 0). Scaling hidden
+        # channel k by inv_scale_h = 400 / h_bound keeps every hidden activation in [0, 400] (< 448)
+        # without dynamic reductions across chunks, while folding scale_h into W2's columns preserves the output.
+        h_bound = exact.norm(dim=-1) * (width**0.5) + folded_bias_d.clamp(min=0.0)
+        scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.ones_like(h_bound))
+        inv_scale_h = torch.where(h_bound > 0, 400.0 / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
+        amax_1 = exact.abs().amax(dim=-1)
+        s_w1 = (amax_1 / 448.0) * inv_scale_h
+        inv_s_w1_raw = torch.where(amax_1 > 0, 448.0 / amax_1.clamp(min=1e-30), torch.zeros_like(amax_1))
+        w1_q = (exact * inv_s_w1_raw.unsqueeze(-1)).to(torch.float8_e4m3fn)
+        b1_scaled = (folded_bias_d * inv_scale_h).float()
+        w2_eff = w2.double() * scale_h.unsqueeze(0)
+        amax_2 = w2_eff.abs().amax()
+        w2_active = amax_2 > 448.0 * 1e-12
+        s_w2 = torch.where(w2_active, amax_2 / 448.0, torch.ones_like(amax_2))
+        inv_s_w2_raw = torch.where(w2_active, 448.0 / amax_2.clamp(min=1e-30), torch.zeros_like(amax_2))
+        inv_s_w2 = torch.where(w2_active, 448.0 / amax_2.clamp(min=1e-30), torch.ones_like(amax_2))
+        w2_q = (w2_eff * inv_s_w2_raw).to(torch.float8_e4m3fn)
+        image = _weight_image_e4m3(w1_q.view(torch.uint8), w2_q.view(torch.uint8), activation)
+        # Interleave (b1'[2k], b1'[2k+1], s_w1[2k], s_w1[2k+1]) so activate() reads bias + scale in one v4f load,
+        # followed by b2 [C] and scalar (s_w2, 1/s_w2).
+        vec_w1 = torch.cat([b1_scaled.view(-1, 2), s_w1.float().view(-1, 2)], dim=-1).reshape(-1)
+        sw2_pair = torch.stack([s_w2.float(), inv_s_w2.float()])
+        vec = torch.cat([vec_w1, bias2, sw2_pair]).contiguous()
+        return TransitionMlpWNormPack(image, vec, width, hidden, activation, kernel_abi, ab_dtype="e4m3")
     folded = centre_rows_bf16(w1d * norm_weight.double())
     if activation == "silu_gate":
         folded = torch.cat([folded[:hidden], folded[hidden:] * 0.5])
@@ -360,12 +442,23 @@ class TransitionMlpWNormOp:
     width: int
     hidden: int
     activation: str = "relu"
+    allow_e4m3: bool = False
     # The pack fields a call checks: this op's shape, activation and kernel layout.
     _pack_identity: tuple[int, int, str, str] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         kernel_abi = _config.KERNEL_ABIS[self.backend.sm_version]
         object.__setattr__(self, "_pack_identity", (self.width, self.hidden, self.activation, kernel_abi))
+
+    @property
+    def offers_e4m3(self) -> bool:
+        """Whether this op allows E4M3 operands and the SM's config entry names them."""
+        return self.allow_e4m3 and self.backend.offers_e4m3(self.width, self.hidden, self.activation)
+
+    @property
+    def runs_e4m3(self) -> bool:
+        """Whether this op allows E4M3 and both E4M3 images are available in the active execution mode."""
+        return self.allow_e4m3 and self.backend.runs_e4m3(self.width, self.hidden, self.activation)
 
     def accepts(self, z: torch.Tensor, mask: torch.Tensor | None, *, n_valid: torch.Tensor | None = None) -> bool:
         """Whether a call on ``z``, ``mask`` and ``n_valid`` can run.
@@ -462,6 +555,7 @@ class TransitionMlpWNormOp:
     ) -> torch.Tensor:
         """:meth:`__call__` for operands that :meth:`accepts` has passed, which it does not check again: a layer that
         checks them before its own work saves the second check on every call. It still checks ``pack`` and ``out``."""
+        ab_e4m3 = pack.ab_dtype == "e4m3"
         if (pack.width, pack.hidden, pack.activation, pack.kernel_abi) != self._pack_identity or (
             pack.image.get_device() != z.get_device()
         ):
@@ -469,6 +563,11 @@ class TransitionMlpWNormOp:
             raise ValueError(
                 f"the fused transition needs the width={width}, hidden={hidden}, "
                 f"activation={activation!r}, kernel_abi={kernel_abi!r} pack on z's device"
+            )
+        if ab_e4m3 and not self.runs_e4m3:
+            raise ValueError(
+                "the fused transition got an E4M3 pack, but this op does not run E4M3 "
+                f"(allow_e4m3={self.allow_e4m3}, or its E4M3 images are unavailable)"
             )
         if out is None:
             out = torch.empty_like(z)
@@ -504,13 +603,14 @@ class TransitionMlpWNormOp:
             self.hidden,
             self.activation,
             layout,
+            ab_e4m3=ab_e4m3,
         )
         return out
 
     def layouts(self) -> tuple[tuple[int, int], ...]:
         """Every ``(tile_wgs, split)`` launch layout the kernel takes: ``tile_wgs`` of its warpgroups per row tile and
         ``split`` CTAs per tile."""
-        _, num_wg, allowed = self.backend.geometry(self.width, self.hidden, self.activation)
+        _, num_wg, allowed = self.backend.geometry(self.width, self.hidden, self.activation, ab_e4m3=self.runs_e4m3)
         return tuple(
             (tile_wgs, split)
             for tile_wgs in (1, 2, 4)
@@ -521,14 +621,21 @@ class TransitionMlpWNormOp:
 
 
 def get_transition_mlp_w_norm_op(
-    dtype: torch.dtype | None, width: int, hidden: int, activation: str = "relu", *, candidates: bool = False
+    dtype: torch.dtype | None,
+    width: int,
+    hidden: int,
+    activation: str = "relu",
+    *,
+    candidates: bool = False,
+    allow_e4m3: bool = False,
 ) -> TransitionMlpWNormOp | None:
     """Return the fused transition when this build ships it for ``(width, hidden, activation)`` on this GPU, else
     ``None``.
 
     A shape ships in bf16 where its SM's config entry declares it (see :mod:`._config`), from source in a private
     checkout and as a packaged CUBIN otherwise. ``candidates`` also returns the op for a shape whose entry is a
-    candidate: built, but not yet shown to beat the path it would replace.
+    candidate: built, but not yet shown to beat the path it would replace. Set ``allow_e4m3=True`` to let callers
+    opt into E4M3 operands where the SM's config entry ships them.
     """
     if dtype != _SUPPORTED_DTYPE or activation not in _config.W1_BLOCKS or not torch.cuda.is_available():
         return None
@@ -541,4 +648,4 @@ def get_transition_mlp_w_norm_op(
         backend = _transition_mlp_w_norm_instances.setdefault(sm_version, TransitionMlpWNormCuTe(sm_version))
     if not backend.ships(width, hidden, activation, candidates=candidates):
         return None
-    return TransitionMlpWNormOp(backend, width, hidden, activation)
+    return TransitionMlpWNormOp(backend, width, hidden, activation, allow_e4m3=allow_e4m3)

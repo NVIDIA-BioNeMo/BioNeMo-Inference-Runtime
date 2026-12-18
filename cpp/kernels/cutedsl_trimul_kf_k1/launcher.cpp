@@ -132,9 +132,11 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("Hopper E4M3 planes require trimul KF K1_2 with C=384 and D=256");
     if (spec.transposed && !(spec.padded && spec.planes_e4m3))
       throw std::invalid_argument("transposed trimul KF K1 requires E4M3 planes and a row-chunk map");
+    if (spec.gemm_e4m3 && !spec.planes_e4m3)
+      throw std::invalid_argument("Hopper E4M3 GEMM requires E4M3 planes on trimul KF K1_2");
     return;
   }
-  if (spec.planes_e4m3 || spec.transposed)
+  if (spec.planes_e4m3 || spec.transposed || spec.gemm_e4m3)
     throw std::invalid_argument("E4M3 trimul KF K1 requires Hopper");
   if (config.cubin.kernel_sm == 100 && abi != nullptr && std::strcmp(abi, kSM100LaunchAbi) == 0)
   {
@@ -278,6 +280,7 @@ void launch_k1(
   embedded::SM90LaunchInfo const& metadata = config.embedded_image->sm90;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
   CUtensorMapDataType const plane_dtype = spec.planes_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
+  CUtensorMapDataType const weight_dtype = spec.gemm_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::SM90Params device_params{};
   /* The stores cover the first n * P positions of each plane: the n rows, pad columns included (K2
    * never reads them); the pad rows stay unwritten.
@@ -287,7 +290,7 @@ void launch_k1(
   TmaTensorSource const a_source = channel_major_source(params.a, ab_positions, plane, D, nb);
   TmaTensorSource const b_source = channel_major_source(params.b, ab_positions, plane, D, nb);
   encode_tma_descriptor(device_params.x_tma, metadata.x, expected_dtype, x_source, "x");
-  encode_tma_descriptor(device_params.w_proj_tma, metadata.w_proj, expected_dtype, w_proj_source, "w_in");
+  encode_tma_descriptor(device_params.w_proj_tma, metadata.w_proj, weight_dtype, w_proj_source, "w_in");
   encode_tma_descriptor(device_params.a_tma, metadata.a, plane_dtype, a_source, "a");
   encode_tma_descriptor(device_params.b_tma, metadata.b, plane_dtype, b_source, "b");
   finalize_sm90_tma_atom(device_params.x_tma, sm90_tma_operation_tag(x_source));
@@ -592,6 +595,7 @@ KernelSpec make_kernel_spec(embedded::CubinImage const& image)
     image.blocks_per_sm,
     image.planes_e4m3,
     image.transposed,
+    image.gemm_e4m3,
   };
 }
 
@@ -604,7 +608,8 @@ embedded::CubinImage const& find_embedded_cubin(
   bool padded,
   KernelTile const& tile,
   bool planes_e4m3,
-  bool transposed)
+  bool transposed,
+  bool gemm_e4m3)
 {
   bool const is_bfloat16 = dtype == DType::kBFloat16;
   embedded::RegistryView const registry = embedded::registry();
@@ -614,8 +619,8 @@ embedded::CubinImage const& find_embedded_cubin(
     if (
       cubin_supports_sm(image.cubin, target_sm) && image.is_bfloat16 == is_bfloat16 && image.C == C && image.D == D
       && image.kernel_variant == kernel_variant && image.padded == padded && image_tile(image) == tile
-      && image.planes_e4m3 == planes_e4m3
-      && image.transposed == transposed
+      && image.planes_e4m3 == planes_e4m3 && image.transposed == transposed
+      && image.gemm_e4m3 == gemm_e4m3
       // an image with a split predates the unit shares and reads total as work items, not units
       && image.split == 0)
       return image;
@@ -624,7 +629,7 @@ embedded::CubinImage const& find_embedded_cubin(
     "No embedded trimul KF K1 CUBIN for SM" + std::to_string(target_sm) + ", C=" + std::to_string(C)
     + ", D=" + std::to_string(D) + ", variant " + std::to_string(kernel_variant) + (padded ? ", padded a/b" : "")
     + (tile.ctas != 0 ? ", bnc=" + std::to_string(tile.bnc) + ", ctas=" + std::to_string(tile.ctas) : "")
-    + (planes_e4m3 ? ", E4M3 planes" : "") + (transposed ? ", transposed" : ""));
+    + (planes_e4m3 ? ", E4M3 planes" : "") + (transposed ? ", transposed" : "") + (gemm_e4m3 ? ", E4M3 GEMM" : ""));
 }
 
 std::size_t preload_kernels(CUcontext context, std::int32_t device_sm)
@@ -665,10 +670,11 @@ KernelConfig make_kernel_config(
   bool padded,
   KernelTile const& tile,
   bool planes_e4m3,
-  bool transposed)
+  bool transposed,
+  bool gemm_e4m3)
 {
   embedded::CubinImage const& image
-    = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, padded, tile, planes_e4m3, transposed);
+    = find_embedded_cubin(target_sm, dtype, C, D, kernel_variant, padded, tile, planes_e4m3, transposed, gemm_e4m3);
   KernelConfig config{make_kernel_spec(image), dtype, image.cubin, &image};
   /* Reject an image of an older launch ABI here rather than at launch, so callers fall back. */
   validate_image(config);

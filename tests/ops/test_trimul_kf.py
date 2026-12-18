@@ -1247,10 +1247,28 @@ def test_e4m3_selections_follow_force_cubin(monkeypatch: pytest.MonkeyPatch) -> 
     for _ in range(2):
         assert op1.select(304).ab_dtype == "bf16"
         assert op2.e4m3_tile(304) is None
-    assert len(probes) == 2
+    assert len(probes) == 3
     monkeypatch.delenv("CUTEDSL_FORCE_CUBIN")
     assert op1.select(304).ab_dtype == "e4m3"
     assert op2.e4m3_tile(304) is not None
+
+
+def test_sm90_k1_e4m3_rejects_unsupported_shapes_and_keeps_tiny_fold_finite() -> None:
+    """SM90 E4M3 K1 rejects shapes outside (384, 256), and gemm_e4m3 weight folding stays finite for subnormal rows."""
+    backend = k1_cutedsl.TrimulKFK1CuTe(90)
+    assert not backend.supports(384, 128, "K1_2", "dense", ab_dtype="e4m3")
+    assert not backend.supports(384, 128, "K1_2", "dense", ab_dtype="e4m3", gemm_e4m3=True)
+    gamma = torch.ones(32)
+    p_w = torch.zeros(16, 32)
+    g_w = torch.zeros(16, 32)
+    g_w[0, 0] = 2.0**-146
+    ab_scale = torch.ones(16)
+    fold = k1.fold_input_weights(gamma, None, p_w, g_w, centred=True, ab_scale=ab_scale, gemm_e4m3=True)
+    assert not fold.centred
+    assert torch.isfinite(fold.proj.float()).all()
+    assert torch.isfinite(fold.gate.float()).all()
+    assert torch.isfinite(fold.vec).all()
+    assert (fold.proj.float() == 0).all()
 
 
 def test_sm120_unforced_stripped_build_requires_actual_images(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -433,14 +433,30 @@ def _kf_shape(dim: int, hidden_dim: int, tokens: int, bias: bool, name: str) -> 
 def _e4m3_reference(
     node: TriangleMultiplicationNode, x: torch.Tensor, mask: torch.Tensor, residual: bool
 ) -> torch.Tensor:
-    """Use the unscaled, centred BF16 weights and round only the gated planes to E4M3 before contraction."""
-    fold = node._kf_folds.bf16
-    _, p_bias, _, g_bias = fold.vec.chunk(4)
-    rstd = torch.rsqrt(x.float().var(dim=-1, correction=0, keepdim=True) + node.eps)
-    proj = F.linear(x.float(), fold.proj.float()) * rstd + p_bias
-    gate = F.linear(x.float(), fold.gate.float()) * rstd + g_bias
-    scale = node._kf_e4m3_fold.ab_scale
-    planes = ((proj * gate.sigmoid() * mask[..., None]) / scale).to(torch.float8_e4m3fn)
+    """Match K1's E4M3 path (E4M3 GEMM when ``gemm_e4m3`` is set, else BF16 GEMM) with E4M3-rounded planes."""
+    e4m3_fold = node._kf_e4m3_fold
+    scale = e4m3_fold.ab_scale
+    if e4m3_fold.gemm_e4m3:
+        xf = x.float()
+        mu = xf.mean(dim=-1, keepdim=True)
+        d = xf - mu
+        rstd = torch.rsqrt((d * d).mean(dim=-1, keepdim=True) + node.eps)
+        amax = d.abs().amax(dim=-1, keepdim=True)
+        amax_eff = amax.clamp(min=1e-30)
+        inv_sx = torch.where(amax > 0, 448.0 / amax_eff, torch.zeros_like(amax))
+        xq = (d * inv_sx).to(torch.float8_e4m3fn).float()
+        eff_rstd = rstd * (amax_eff / 448.0)
+        p_scale, p_bias, g_scale, g_bias = e4m3_fold.vec.chunk(4)
+        proj = F.linear(xq, e4m3_fold.proj.float()) * eff_rstd * p_scale + p_bias
+        gate = F.linear(xq, e4m3_fold.gate.float()) * eff_rstd * g_scale + g_bias
+        planes = (proj * gate.sigmoid() * mask[..., None]).to(torch.float8_e4m3fn)
+    else:
+        fold = node._kf_folds.bf16
+        _, p_bias, _, g_bias = fold.vec.chunk(4)
+        rstd = torch.rsqrt(x.float().var(dim=-1, correction=0, keepdim=True) + node.eps)
+        proj = F.linear(x.float(), fold.proj.float()) * rstd + p_bias
+        gate = F.linear(x.float(), fold.gate.float()) * rstd + g_bias
+        planes = ((proj * gate.sigmoid() * mask[..., None]) / scale).to(torch.float8_e4m3fn)
     a, b = (planes.float() * scale).chunk(2, dim=-1)
     product = node._einsum_compute(a, b).bfloat16()
     output = node._output_gate(node.norm_in(x), node.norm_out(product))

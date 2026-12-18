@@ -146,10 +146,17 @@ class TrimulKFK1CuTe(CuteKernelCache):
         """Whether an anchor of ``(C, D)``'s configs names E4M3 planes."""
         return "e4m3" in (ab_dtypes(self._sm_version, C, D) or {}).values()
 
+    def runs_gemm_e4m3(self, C: int, D: int) -> bool:
+        """Whether all three SM90 E4M3 GEMM + E4M3 plane layouts are available before graph capture."""
+        return self.offers_e4m3(C, D) and all(
+            self.supports(C, D, "K1_2", layout, ab_dtype="e4m3", gemm_e4m3=True) for layout in E4M3_LAYOUTS
+        )
+
     def runs_e4m3(self, C: int, D: int) -> bool:
         """Load all three SM90 layouts when folding weights, before graph capture."""
-        return self.offers_e4m3(C, D) and all(
-            self.supports(C, D, "K1_2", layout, ab_dtype="e4m3") for layout in E4M3_LAYOUTS
+        return self.runs_gemm_e4m3(C, D) or (
+            self.offers_e4m3(C, D)
+            and all(self.supports(C, D, "K1_2", layout, ab_dtype="e4m3") for layout in E4M3_LAYOUTS)
         )
 
     def _has_cubins(self) -> bool:
@@ -199,13 +206,16 @@ class TrimulKFK1CuTe(CuteKernelCache):
         ab_layout: str = "dense",
         tile: TrimulKFK1Tile | None = None,
         ab_dtype: str = "bf16",
+        gemm_e4m3: bool = False,
     ) -> tuple:
         key = (self._sm_version, C, D, kernel_variant)
         if ab_layout != "dense":
             key = (*key, ab_layout)
         if tile is not None:
             key = (*key, *tile)
-        return key if ab_dtype == "bf16" else (*key, ab_dtype)
+        if ab_dtype != "bf16":
+            key = (*key, ab_dtype)
+        return (*key, "gemm_e4m3") if gemm_e4m3 else key
 
     def supports(
         self,
@@ -215,10 +225,15 @@ class TrimulKFK1CuTe(CuteKernelCache):
         ab_layout: str,
         tile: TrimulKFK1Tile | None = None,
         ab_dtype: str = "bf16",
+        gemm_e4m3: bool = False,
     ) -> bool:
         """Whether this build writes ``ab_layout`` ``ab_dtype`` planes with ``kernel_variant`` (and, for ``K1_B0``,
         ``tile``)."""
         if ab_dtype == "e4m3" and kernel_variant not in E4M3_VARIANTS:
+            return False
+        if ab_dtype == "e4m3" and self.kernel_abi == "sm90" and (C, D) != (384, 256):
+            return False
+        if gemm_e4m3 and (self.kernel_abi != "sm90" or kernel_variant != "K1_2" or ab_dtype != "e4m3"):
             return False
         if self.kernel_abi == "sm120":
             return (
@@ -227,7 +242,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
                 and kernel_variant in (anchors(self._sm_version, C, D) or {}).values()
                 and self.ships(C, D)
             )
-        if ab_layout == "dense" and ab_dtype == "bf16":
+        if ab_layout == "dense" and ab_dtype == "bf16" and not gemm_e4m3:
             return True
         if kernel_variant not in PADDED_VARIANTS:
             return False
@@ -240,9 +255,11 @@ class TrimulKFK1CuTe(CuteKernelCache):
                 return True
         if not self._has_cubins():
             return False
-        key = self._key(C, D, kernel_variant, ab_layout, tile, ab_dtype)
+        key = self._key(C, D, kernel_variant, ab_layout, tile, ab_dtype, gemm_e4m3=gemm_e4m3)
         try:
-            self._load_cubin_executable(key, C, D, kernel_variant, ab_layout=ab_layout, tile=tile, ab_dtype=ab_dtype)
+            self._load_cubin_executable(
+                key, C, D, kernel_variant, ab_layout=ab_layout, tile=tile, ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3
+            )
         except (CuTeDSLKernelLibraryError, RuntimeError):
             return False
         return True
@@ -257,6 +274,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
         ab_layout: str = "dense",
         tile: TrimulKFK1Tile | None = None,
         ab_dtype: str = "bf16",
+        gemm_e4m3: bool = False,
     ) -> Any:
         cached = self._compiled_cache.get(key)
         if isinstance(cached, CuTeDSLKernelLibraryExecutable):
@@ -270,7 +288,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
 
             def make(library: Any, launcher: Any) -> Any:
                 return TrimulKFK1CubinExecutable(
-                    library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, ab_dtype
+                    library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, ab_dtype, gemm_e4m3=gemm_e4m3
                 )
         else:
             adapter = TrimulKFK1Sm120CubinExecutable if self.kernel_abi == "sm120" else TrimulKFK1Sm100CubinExecutable
@@ -278,7 +296,11 @@ class TrimulKFK1CuTe(CuteKernelCache):
             def make(library: Any, launcher: Any) -> Any:
                 return adapter(library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, tile)
 
-        tile_text = ("" if tile is None else f", {tile}") + ("" if ab_dtype == "bf16" else f", {ab_dtype} planes")
+        tile_text = (
+            ("" if tile is None else f", {tile}")
+            + ("" if ab_dtype == "bf16" else f", {ab_dtype} planes")
+            + (", e4m3 gemm" if gemm_e4m3 else "")
+        )
         try:
             executable = populate_compiled_cache_from_library(TrimulKFK1CuTe._compiled_cache, key, "trimul_kf_k1", make)
         except CuTeDSLKernelLibraryError as library_error:
@@ -302,19 +324,22 @@ class TrimulKFK1CuTe(CuteKernelCache):
         ab_layout: str = "dense",
         tile: TrimulKFK1Tile | None = None,
         ab_dtype: str = "bf16",
+        gemm_e4m3: bool = False,
     ) -> Any:
-        key = self._key(C, D, kernel_variant, ab_layout, tile, ab_dtype)
+        key = self._key(C, D, kernel_variant, ab_layout, tile, ab_dtype, gemm_e4m3=gemm_e4m3)
         executable = TrimulKFK1CuTe._compiled_cache.get(key)
         if isinstance(executable, CuTeDSLKernelLibraryExecutable):
             return executable
         if self.force_cubin():
             return self._load_cubin_executable(
-                key, C, D, kernel_variant, ab_layout=ab_layout, tile=tile, ab_dtype=ab_dtype
+                key, C, D, kernel_variant, ab_layout=ab_layout, tile=tile, ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3
             )
         try:
             source = load_source_module(__package__)
         except ImportError as source_error:
-            return self._load_cubin_executable(key, C, D, kernel_variant, source_error, ab_layout, tile, ab_dtype)
+            return self._load_cubin_executable(
+                key, C, D, kernel_variant, source_error, ab_layout, tile, ab_dtype, gemm_e4m3=gemm_e4m3
+            )
         # A source wrapper is compiled on the operand's device, with that device's SM count baked into its grid.
         device = torch.cuda.current_device()
         source_key = (*key, "source", device)
@@ -328,10 +353,13 @@ class TrimulKFK1CuTe(CuteKernelCache):
         executable = self.load_from_cache(disk_key)
         if executable is None:
             logger.info(
-                f"CuTeDSL trimul KF K1: compiling {kernel_variant} ({ab_layout} {ab_dtype} a/b) for "
+                f"CuTeDSL trimul KF K1: compiling {kernel_variant} ({ab_layout} {ab_dtype} a/b"
+                f"{', e4m3 gemm' if gemm_e4m3 else ''}) for "
                 f"SM{self._sm_version}, C={C}, D={D}{'' if tile is None else f', {tile}'}"
             )
             planes = {} if ab_dtype == "bf16" else {"ab_dtype": ab_dtype}
+            if gemm_e4m3:
+                planes["gemm_e4m3"] = True
             executable = source.compile_trimul_kf_k1_source(
                 self.compile, kernel_variant, C, D, num_sms, ab_layout, tile, **planes
             )
@@ -365,7 +393,13 @@ class TrimulKFK1CuTe(CuteKernelCache):
         on_device = x.get_device() == torch.cuda.current_device()
         with contextlib.nullcontext() if on_device else torch.cuda.device(x.device):
             executable = self._get_or_compile(
-                C, D, selection.kernel_variant, selection.ab_layout, selection.tile, selection.ab_dtype
+                C,
+                D,
+                selection.kernel_variant,
+                selection.ab_layout,
+                selection.tile,
+                selection.ab_dtype,
+                gemm_e4m3=selection.gemm_e4m3,
             )
             if not self.chunks_batches:
                 # Blackwell tiles each batch independently. Only K1_B0 addresses both plane sets from one buffer.

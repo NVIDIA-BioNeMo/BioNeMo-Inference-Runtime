@@ -170,6 +170,7 @@ class TrimulKFK1Selection(NamedTuple):
     ab_layout: str = "dense"
     tile: TrimulKFK1Tile | None = None
     ab_dtype: str = "bf16"
+    gemm_e4m3: bool = False
 
     @property
     def interleaved(self) -> bool:
@@ -190,17 +191,21 @@ class TrimulKFK1Selection(NamedTuple):
         """Row pitch of the ``a``/``b`` planes this selection writes for ``n`` tokens."""
         return ab_pitch(n, self.ab_layout)
 
-    def planes(self, n: int, ab_dtype: str, transpose_ab: bool = False) -> TrimulKFK1Selection:
+    def planes(self, n: int, ab_dtype: str, transpose_ab: bool = False, gemm_e4m3: bool = False) -> TrimulKFK1Selection:
         """Resolve a checked selection to the physical planes for this fold and direction."""
         if ab_dtype == "e4m3" and self.ab_dtype != "e4m3":
             raise ValueError(f"trimul KF K1 writes no E4M3 planes for N={n}; fold without an ab_scale")
+        if gemm_e4m3 and (self.kernel_variant != "K1_2" or ab_dtype != "e4m3"):
+            raise ValueError("only SM90 K1_2 E4M3 planes support E4M3 GEMM")
         if transpose_ab:
             if self.kernel_variant != "K1_2" or ab_dtype != "e4m3":
                 raise ValueError("only SM90 E4M3 planes can be stored transposed")
-            return self._replace(ab_layout="transposed")
+            return self._replace(ab_layout="transposed", ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3)
         if ab_dtype == "e4m3" and self.ab_pitch(n) % E4M3_PITCH_ALIGN:
-            return self._replace(ab_layout="padded")
-        return self if self.ab_dtype == ab_dtype else self._replace(ab_dtype=ab_dtype)
+            return self._replace(ab_layout="padded", ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3)
+        if self.ab_dtype == ab_dtype and self.gemm_e4m3 == gemm_e4m3:
+            return self
+        return self._replace(ab_dtype=ab_dtype, gemm_e4m3=gemm_e4m3)
 
 
 def parse_tile(entry: dict[str, Any], source: str) -> TrimulKFK1Tile:

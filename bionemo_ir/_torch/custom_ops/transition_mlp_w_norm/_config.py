@@ -48,6 +48,9 @@ W1_BLOCKS = {"relu": 1, "silu_gate": 2}
 #: The hidden activations: ReLU, and SwiGLU ``silu(gate) * value`` with W1's first ``hidden`` rows making ``value`` and
 #: the next ``hidden`` rows ``gate``.
 ACTIVATIONS = tuple(W1_BLOCKS)
+#: GEMM operand types an entry may ship: ``"bf16"`` everywhere, and ``"e4m3"`` for SM90 ReLU shapes that quantize
+#: both GEMM 1 and GEMM 2 operands to E4M3FN.
+AB_DTYPES = ("bf16", "e4m3")
 #: Blackwell ReLU widths whose GEMM2 runs in fp16 (the SM100 kernel's ``F16_WIDTHS``): the pack holds W2 in fp16.
 F16_WIDTHS = (384,)
 # SM103 and SM107 run the SM100 kernel ABI from images compiled for them. SM103's configs copy SM100's (B200-measured)
@@ -55,8 +58,8 @@ F16_WIDTHS = (384,)
 KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
 _FILE_RE = re.compile(r"^C(?P<width>\d+)_H(?P<hidden>\d+)_sm(?P<sm>\d+)\.json$")
 _KEY_RE = re.compile(r"^act=(?P<activation>relu|silu_gate)$")
-# An entry's keys: whether it is a candidate, and its launch layouts for small calls.
-_ENTRY_KEYS = frozenset({"candidate", "layouts"})
+# An entry's keys: whether it is a candidate, its launch layouts for small calls, and optional E4M3 operands.
+_ENTRY_KEYS = frozenset({"candidate", "layouts", "ab_dtype"})
 _LAYOUT_KEYS = frozenset({"waves", "tile_wgs", "split"})
 # The warpgroups a row tile may take, and the most CTAs a cluster may: the portable cluster size.
 _TILE_WGS = (1, 2, 4)
@@ -88,14 +91,28 @@ def f16_gemm2(width: int, activation: str, kernel_abi: str) -> bool:
     return kernel_abi == "sm100" and activation == "relu" and width in F16_WIDTHS
 
 
-def image_elements(width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90") -> int:
-    """BF16 elements of the ABI-specific image, including the Blackwell ReLU correction."""
+def image_elements(
+    width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90", ab_dtype: str = "bf16"
+) -> int:
+    """BF16 elements of the ABI-specific image, including the Blackwell ReLU correction or SM90 E4M3 W1."""
+    if ab_dtype == "e4m3":
+        if kernel_abi != "sm90" or activation != "relu" or width % 128 != 0:
+            raise ValueError(f"E4M3 fused transition image requires SM90 ReLU with width % 128 == 0, got {kernel_abi}")
+        # Both W1 and W2 hold 1 byte per element (width * hidden bytes each = width * hidden bf16 elements total).
+        return width * hidden
+    if ab_dtype != "bf16":
+        raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
     copies = 2 if kernel_abi == "sm100" and activation == "relu" else 1
     return (copies * W1_BLOCKS[activation] + 1) * width * hidden
 
 
-def vec_elements(width: int, hidden: int, activation: str) -> int:
-    """fp32 elements of the packed bias vector: one per W1 row, then one per output channel."""
+def vec_elements(width: int, hidden: int, activation: str, *, ab_dtype: str = "bf16") -> int:
+    """fp32 elements of the packed bias vector: one per W1 row (plus its E4M3 row scale when ``ab_dtype == 'e4m3'``),
+    then one per output channel (plus scalar W2 scale ``(s_w2, 1/s_w2)`` when ``ab_dtype == 'e4m3'``)."""
+    if ab_dtype == "e4m3":
+        return 2 * hidden + width + 2
+    if ab_dtype != "bf16":
+        raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
     return W1_BLOCKS[activation] * hidden + width
 
 
@@ -157,6 +174,16 @@ def parse_layouts(entry: Mapping[str, Any], where: str) -> tuple[tuple[float, in
     return tuple(parsed)
 
 
+def parse_ab_dtype(entry: Mapping[str, Any], where: str, *, kernel_abi: str = "sm90", activation: str = "relu") -> str:
+    """An entry's GEMM operand dtype (``"bf16"`` by default, or ``"e4m3"`` on SM90 ReLU); raise if malformed."""
+    ab_dtype = entry.get("ab_dtype", "bf16")
+    if ab_dtype not in AB_DTYPES:
+        raise ValueError(f"{where}: ab_dtype must be one of {AB_DTYPES}, got {ab_dtype!r}")
+    if ab_dtype == "e4m3" and (kernel_abi != "sm90" or activation != "relu"):
+        raise ValueError(f"{where}: ab_dtype='e4m3' is supported only for SM90 ReLU entries")
+    return ab_dtype
+
+
 def validate_config(
     kernel_abi: str, kernel_variant: str | None, configs: Mapping[str, Any], name: str
 ) -> tuple[str, dict[str, bool]]:
@@ -175,10 +202,12 @@ def validate_config(
         if not isinstance(entry, Mapping) or not set(entry) <= _ENTRY_KEYS or entry.get("candidate", True) is not True:
             raise ValueError(
                 f"{name}: the fused transition's {key!r} entry takes no tile parameters: it holds at most "
-                '"candidate": true and "layouts"'
+                '"candidate": true, "layouts", and "ab_dtype"'
             )
+        activation = parse_config_key(key)
         parse_layouts(entry, f"{name} {key}")
-        entries[parse_config_key(key)] = "candidate" in entry
+        parse_ab_dtype(entry, f"{name} {key}", kernel_abi=kernel_abi, activation=activation)
+        entries[activation] = "candidate" in entry
     return kernel_abi, dict(sorted(entries.items()))
 
 
@@ -210,6 +239,18 @@ def layouts(sm: int, width: int, hidden: int, activation: str = "relu") -> tuple
     bundle = _bundle(sm, width, hidden)
     entry = None if bundle is None else bundle.configs.get(config_key(activation))
     return () if entry is None else parse_layouts(entry, config_file_name(sm, width, hidden))
+
+
+def ab_dtype(sm: int, width: int, hidden: int, activation: str = "relu") -> str:
+    """The GEMM operand dtype (``"bf16"`` or ``"e4m3"``) named by ``sm``'s config entry for
+    ``(width, hidden, activation)``; ``"bf16"`` without an entry."""
+    bundle = _bundle(sm, width, hidden)
+    entry = None if bundle is None else bundle.configs.get(config_key(activation))
+    if entry is None:
+        return "bf16"
+    return parse_ab_dtype(
+        entry, config_file_name(sm, width, hidden), kernel_abi=bundle.kernel_abi, activation=activation
+    )
 
 
 def ships(sm: int, width: int, hidden: int, activation: str = "relu", *, candidates: bool = False) -> bool:

@@ -284,6 +284,7 @@ class PairUpdateBlock(nn.Module):
             eps=eps,
             dtype=dtype,
             auto_chunk_policy=CHUNK_REGISTRY.get(PAIR_TRANSITION),
+            enable_fp8=enable_fp8,
         )
         self.pair_injection = PairInjection(
             pair_dim=pair_dim,

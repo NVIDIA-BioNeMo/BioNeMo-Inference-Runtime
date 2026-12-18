@@ -141,6 +141,7 @@ class _LayerNormFusedPath:
             return None if weight is None else weight.to(device)
 
         try:
+            ab_dtype = "e4m3" if self._w_norm_op.runs_e4m3 else "bf16"
             return pack_weights(
                 on(norm.weight),
                 on(norm.bias),
@@ -149,6 +150,7 @@ class _LayerNormFusedPath:
                 on(linear_2.weight),
                 on(linear_2.bias),
                 activation=self._w_norm_activation,
+                ab_dtype=ab_dtype,
             )
         except ValueError:
             # A W2 the kernel cannot hold (beyond fp16's range where GEMM2 runs in fp16), or one it cannot check
@@ -210,7 +212,8 @@ class _LayerNormFusedPath:
         parts = self._w_norm_parts()
         pack = self._w_norm_pack
         state = self._w_norm_weight_state(parts)
-        if pack is None or pack.device != x.device or state != self._w_norm_state:
+        expected_ab_dtype = "e4m3" if op.runs_e4m3 else "bf16"
+        if pack is None or pack.device != x.device or pack.ab_dtype != expected_ab_dtype or state != self._w_norm_state:
             pack = self._fold_w_norm_weights(x.device)
             if pack is None:
                 return None
@@ -588,11 +591,13 @@ class _ReluTransition(_LayerNormFusedPath, nn.Module):
         *,
         dtype: torch.dtype | None,
         skip_create_weights: bool,
+        enable_fp8: bool = False,
     ) -> None:
         super().__init__()
         self.dtype = dtype
         self.n = n
         self._width = width
+        self.enable_fp8 = enable_fp8
 
         self.layer_norm = layer_norm
         self.linear_1 = Linear(width, n * width, bias=True, dtype=dtype, skip_create_weights=skip_create_weights)
@@ -604,7 +609,10 @@ class _ReluTransition(_LayerNormFusedPath, nn.Module):
             for has_residual in (False, True)
         }
         self._init_w_norm(
-            get_transition_mlp_w_norm_op(op_dtype, width=width, hidden=n * width, activation="relu"), "relu"
+            get_transition_mlp_w_norm_op(
+                op_dtype, width=width, hidden=n * width, activation="relu", allow_e4m3=enable_fp8
+            ),
+            "relu",
         )
 
     def _w_norm_parts(self) -> tuple[nn.LayerNorm, Linear, Linear]:
@@ -633,11 +641,23 @@ class PairTransition(_ReluTransition):
         dtype: torch.dtype = None,
         skip_create_weights: bool = False,
         auto_chunk_policy: ChunkPolicy | None = None,
+        enable_fp8: bool = False,
     ):
         """ReLU pair transition ``linear_2(relu(linear_1(LayerNorm(z))))`` over ``[*, N, N, c_z]``.
 
         It runs as one ``transition_mlp_w_norm`` kernel where it ships for ``(c_z, n * c_z)``; see
         :class:`_LayerNormFusedPath`.
+
+        Args:
+            c_z: Pair channel width.
+            n: Hidden expansion ratio (hidden width is ``n * c_z``).
+            eps: LayerNorm epsilon.
+            dtype: Weight dtype; ``None`` uses PyTorch's default.
+            skip_create_weights: Defer weight allocation until weights are loaded.
+            auto_chunk_policy: Optional chunking policy for the unfused fallback path.
+            enable_fp8: Opt-in FP8 E4M3 operand path (changes numerics). Affects only SM90
+                ``(c_z=384, n * c_z=768)`` when the config specifies E4M3 and E4M3 images are
+                available; otherwise stays on BF16.
         """
         super().__init__(
             c_z,
@@ -645,6 +665,7 @@ class PairTransition(_ReluTransition):
             FusedLayerNorm(c_z, eps=eps, dtype=dtype),
             dtype=dtype,
             skip_create_weights=skip_create_weights,
+            enable_fp8=enable_fp8,
         )
         self.c_z = c_z
         self.auto_chunk_policy = auto_chunk_policy

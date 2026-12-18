@@ -2,6 +2,7 @@
   "kernel_abi": "sm90",
   "configs": {
     "act=relu": {
+      "ab_dtype": "e4m3",
       "layouts": [
         {"waves": 0.1, "tile_wgs": 1, "split": 4},
         {"waves": 0.137, "tile_wgs": 1, "split": 3},

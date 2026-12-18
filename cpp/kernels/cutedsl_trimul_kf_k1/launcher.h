@@ -352,6 +352,7 @@ struct KernelSpec
   std::uint32_t blocks_per_sm;
   bool planes_e4m3;
   bool transposed;
+  bool gemm_e4m3;
 };
 
 struct KernelConfig
@@ -407,7 +408,8 @@ KernelConfig make_kernel_config(
   bool padded,
   KernelTile const& tile = {},
   bool planes_e4m3 = false,
-  bool transposed = false);
+  bool transposed = false,
+  bool gemm_e4m3 = false);
 
 void launch(KernelConfig const& config, LaunchParams const& params);
 

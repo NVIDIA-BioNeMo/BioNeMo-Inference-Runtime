@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "accb66b423af56c6b1a64be023ef6ac12f722eba4ec3e6e92a1a9010d790c7a2",
+  "compile_fingerprint": "0d85b770ef94e5c8c1e1b9643b8e710549acb57ced9d6eb5d0d5e5db7bf342c0",
   "family": "outer_product_mean",
   "format": "bioir-cubin-pack-v2",
   "packs": {
@@ -12,8 +12,8 @@
       "size": 126352
     },
     "sm_107a": {
-      "sha256": "e95e84a355a493335410f971e19cfb99db46844742e5b54f7078118510bba655",
-      "size": 728208
+      "sha256": "c10ddf6ae58a847581f65db7195b40473c78e03af0abee7c42facb07796c9973",
+      "size": 728508
     },
     "sm_120a": {
       "sha256": "07eb8ed30edafe5872f64f4c735ffe65c7fd63718686330033e602afabf340b1",
@@ -39,67 +39,67 @@
   "registry_version": 2,
   "shards": {
     "0": {
-      "sha256": "c0cb53650ef63e649daba8d98b03995df1b9debe1051b18023af3c8c1156533d",
-      "size": 119229
+      "sha256": "6acbb40e8e47e94a83fa0adccb01327d95dc947d23579168fb3b3e883be487eb",
+      "size": 118180
     },
     "1": {
-      "sha256": "f976ca45473b4f3e41600fd7364e5e8f45f7927d2f742004594ca9f8431f992d",
-      "size": 137272
+      "sha256": "6658507810edf2cf17faade8970f7f6c3560b465fd18c2f5580d73f6cc6f50ca",
+      "size": 136746
     },
     "2": {
-      "sha256": "f55fc225f64a7e59b26a87a767b57ec2f324b83772af009009d99567c8a98d05",
-      "size": 94506
+      "sha256": "2b4341e9c8756355014e7fd8ed5ef3852db753a8d28996067c1788357fc183dc",
+      "size": 96078
     },
     "3": {
-      "sha256": "e3b68ad911d1e728f61593de6d3973dcfe5dd27e3e6bf50f8001ef28c8ce0ad3",
-      "size": 151175
+      "sha256": "78f7fec154c101b4ca0ebe5a4a23b038ad58f35dc229c7bb5b7eb838a9662ed3",
+      "size": 150651
     },
     "4": {
-      "sha256": "fabd502b1e228aa0c4ba24c5cbfc12ad583914a79a8c1d38dcf48593c29ca0bd",
+      "sha256": "e5eb3561628e56e48b9e2382fb33a24536e8225861f8132276e3140a49e22c42",
       "size": 115140
     },
     "5": {
-      "sha256": "4cc269c5702a393c7718c7246e445ea6bc7b1e4ada6ad90fbb4e288d2bb12194",
-      "size": 140788
+      "sha256": "4a0fb7ef2384b3c9ce6c6de2020d33309d99b38a67f665463c3cb30a549ac8e3",
+      "size": 140264
     },
     "6": {
-      "sha256": "6568778597ee566d944c9be22b91e0c36cd131f7ca9f9f97e546b03416b0813e",
-      "size": 124931
+      "sha256": "8e86db71e4bc07138aa3afeb30e674e0acb331fed78268ba77c3508599d6b3e2",
+      "size": 124407
     },
     "7": {
-      "sha256": "8992e3b52fd478e334edc64827b589fbee18490633e289025dd3802434683abb",
-      "size": 157208
+      "sha256": "40ea3390179bdab717d399db494067d8a64fd35727ef7689e99c9e572a9c9cc9",
+      "size": 158781
     },
     "8": {
-      "sha256": "38d6b7031710fd86d5dd4eee616ade2c5cff4ffec81b0384a46cef7ab15a7343",
-      "size": 141483
+      "sha256": "700e03536284278c7a47bcb184b6929c2b599541ca46756ef59db226ff753021",
+      "size": 142532
     },
     "9": {
-      "sha256": "65a815203db1c9e0db9b1c9c8f701e418d56b95d6b73b895dfc779b5ed590389",
-      "size": 119789
+      "sha256": "84275a4563efa557b6d2a5cdf312a4aa757303686b6a912b6e7cb947719a8708",
+      "size": 119790
     },
     "a": {
-      "sha256": "cfce099a60cdfa3cc5c441c7bad31b216cffefad6ba0faf38cf965ede0e4d1b0",
-      "size": 100380
+      "sha256": "6eab9f6b67c25697e7253de255731f8270bdfeee4c225f8c9f3f883a7d79b4a4",
+      "size": 99855
     },
     "b": {
-      "sha256": "9b06f00115722ae86c29ef2fd7d09125c8abb7b7e81afe25bc761afa5dd3747b",
-      "size": 100851
+      "sha256": "70e44319b6383938855634daa28106c202e3ff1c286299e2712daf50cec6b2cf",
+      "size": 102425
     },
     "c": {
-      "sha256": "b11d1c4fb19c38d2e8de902cfca9971c89ef0f790936d5be0a3988e6ffb63cd0",
-      "size": 140697
+      "sha256": "05b5accf8d2e4794aa037ff0c7127e5c6ba7da831b823dc40eac9a705150c8bc",
+      "size": 141221
     },
     "d": {
-      "sha256": "f5e01f80cd19d68c25d1fe2ad5d77c2fe71df0ac7c6dc1a6d5d971311c077820",
-      "size": 120702
+      "sha256": "b9b651c6a89507569fbc4838579c86497cdac962e964954a171a22a694339417",
+      "size": 120178
     },
     "e": {
-      "sha256": "4601078eec0b44ac6ea0323b447035f38624591d7f69d07af31fed70d0d33ef3",
-      "size": 101620
+      "sha256": "29e820149d54cf15ace669190755c1663ef7958e31b3d2352c2b706b292c6e1c",
+      "size": 102144
     },
     "f": {
-      "sha256": "f49e918cdfba35982e8f68b5207ba5ed390278edf00cb476c91b6eb167811b02",
+      "sha256": "8114dd03b611cb8b1b51960d4ae4bd89d6bcaba285c27206c83554d4ba2d3e06",
       "size": 137973
     }
   },

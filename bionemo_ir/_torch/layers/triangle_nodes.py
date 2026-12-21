@@ -656,7 +656,7 @@ class TriangleMultiplicationNode(nn.Module):
         tile = k2.e4m3_tile(n) if fold is not None else None
         transpose = tile is not None and k2.transpose_e4m3
         selection = k1.select(n, transpose_ab=transpose)
-        if fold is None or tile is None or selection.ab_dtype != "e4m3" or (fold.gemm_e4m3 and not selection.gemm_e4m3):
+        if fold is None or tile is None or selection.ab_dtype != "e4m3" or fold.gemm_e4m3 != selection.gemm_e4m3:
             fold, tile, transpose = folds.bf16, k2.select(n), False
         # The node checked x and the lengths once. K1 produces exactly the physical planes K2 reads.
         launch = selection.planes(n, fold.ab_dtype, transpose, gemm_e4m3=fold.gemm_e4m3)

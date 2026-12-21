@@ -274,6 +274,10 @@ class _CountingKernel:
         self.op = op
         self.calls = 0
 
+    @property
+    def runs_e4m3(self) -> bool:
+        return self.op.runs_e4m3
+
     def accepts(self, *args):
         return self.op.accepts(*args)
 

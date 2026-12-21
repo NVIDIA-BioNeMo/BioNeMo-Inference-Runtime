@@ -33,6 +33,7 @@ from bionemo_ir.dsl_kernels.cute_cache import FORCE_CUBIN_ENV, CuteKernelCache
 from bionemo_ir.logger import logger
 
 from ._config import (
+    AB_LAYOUTS,
     CENTRED_VARIANTS,
     E4M3_LAYOUTS,
     E4M3_VARIANTS,
@@ -147,13 +148,31 @@ class TrimulKFK1CuTe(CuteKernelCache):
         return "e4m3" in (ab_dtypes(self._sm_version, C, D) or {}).values()
 
     def runs_gemm_e4m3(self, C: int, D: int) -> bool:
-        """Whether all three SM90 E4M3 GEMM + E4M3 plane layouts are available before graph capture."""
-        return self.offers_e4m3(C, D) and all(
-            self.supports(C, D, "K1_2", layout, ab_dtype="e4m3", gemm_e4m3=True) for layout in E4M3_LAYOUTS
-        )
+        """Whether this build runs E4M3 GEMM + E4M3 planes at anchors of ``(C, D)`` naming them, before graph capture."""
+        if self.kernel_abi == "sm90":
+            return self.offers_e4m3(C, D) and all(
+                self.supports(C, D, "K1_2", layout, ab_dtype="e4m3", gemm_e4m3=True) for layout in E4M3_LAYOUTS
+            )
+        if self.kernel_abi != "sm100" or C < 128 or C % 128:
+            return False
+        dtypes = ab_dtypes(self._sm_version, C, D) or {}
+        if "e4m3" not in dtypes.values():
+            return False
+        variants = anchors(self._sm_version, C, D) or {}
+        anchor_tiles = tiles(self._sm_version, C, D) or {}
+        runs = False
+        for bucket, ab_dtype in dtypes.items():
+            if ab_dtype == "e4m3":
+                tile = anchor_tiles[bucket]
+                layouts = [
+                    self.supports(C, D, variants[bucket], layout, tile, "e4m3", gemm_e4m3=True) for layout in AB_LAYOUTS
+                ]
+                runs = all(layouts) or runs
+        return runs
 
     def runs_e4m3(self, C: int, D: int) -> bool:
-        """Load every configured E4M3 image when folding weights, before graph capture."""
+        """Whether this build writes E4M3 planes at an anchor of ``(C, D)`` naming them. Loads every E4M3
+        image those anchors name, so that later calls load none; call it outside graph capture."""
         if not self.offers_e4m3(C, D):
             return False
         if self.kernel_abi == "sm120":
@@ -165,9 +184,19 @@ class TrimulKFK1CuTe(CuteKernelCache):
                 for v in variants
                 for layout in (("dense", "padded") if v == "K1_S1" else ("dense",))
             )
-        return self.runs_gemm_e4m3(C, D) or all(
-            self.supports(C, D, "K1_2", layout, ab_dtype="e4m3") for layout in E4M3_LAYOUTS
-        )
+        if self.runs_gemm_e4m3(C, D):
+            return True
+        dtypes = ab_dtypes(self._sm_version, C, D) or {}
+        variants = anchors(self._sm_version, C, D) or {}
+        anchor_tiles = tiles(self._sm_version, C, D) or {}
+        req_layouts = E4M3_LAYOUTS if self.kernel_abi == "sm90" else AB_LAYOUTS
+        runs = False
+        for bucket, ab_dtype in dtypes.items():
+            if ab_dtype == "e4m3":
+                tile = anchor_tiles[bucket]
+                layouts = [self.supports(C, D, variants[bucket], layout, tile, "e4m3") for layout in req_layouts]
+                runs = all(layouts) or runs
+        return runs
 
     def _has_cubins(self) -> bool:
         """Whether the packaged library can carry this SM's kernels at all."""
@@ -243,8 +272,17 @@ class TrimulKFK1CuTe(CuteKernelCache):
             return False
         if ab_dtype == "e4m3" and self.kernel_abi == "sm90" and (C, D) != (384, 256):
             return False
-        if gemm_e4m3 and (self.kernel_abi != "sm90" or kernel_variant != "K1_2" or ab_dtype != "e4m3"):
-            return False
+        if gemm_e4m3:
+            sm90_gemm = self.kernel_abi == "sm90" and kernel_variant == "K1_2" and ab_dtype == "e4m3"
+            sm100_gemm = (
+                self.kernel_abi == "sm100"
+                and kernel_variant == "K1_B0"
+                and ab_dtype == "e4m3"
+                and C >= 128
+                and C % 128 == 0
+            )
+            if not (sm90_gemm or sm100_gemm):
+                return False
         if self.kernel_abi == "sm120":
             if tile is not None or ab_layout not in ("dense", "padded"):
                 return False
@@ -323,7 +361,9 @@ class TrimulKFK1CuTe(CuteKernelCache):
             adapter = TrimulKFK1Sm120CubinExecutable if self.kernel_abi == "sm120" else TrimulKFK1Sm100CubinExecutable
 
             def make(library: Any, launcher: Any) -> Any:
-                return adapter(library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, tile, ab_dtype)
+                return adapter(
+                    library, launcher, self._sm_version, C, D, kernel_variant, ab_layout, tile, ab_dtype, gemm_e4m3
+                )
 
         tile_text = (
             ("" if tile is None else f", {tile}")
@@ -386,7 +426,7 @@ class TrimulKFK1CuTe(CuteKernelCache):
                 f"{', e4m3 gemm' if gemm_e4m3 else ''}) for "
                 f"SM{self._sm_version}, C={C}, D={D}{'' if tile is None else f', {tile}'}"
             )
-            planes = {} if ab_dtype == "bf16" else {"ab_dtype": ab_dtype}
+            planes: dict[str, Any] = {} if ab_dtype == "bf16" else {"ab_dtype": ab_dtype}
             if gemm_e4m3:
                 planes["gemm_e4m3"] = True
             executable = source.compile_trimul_kf_k1_source(

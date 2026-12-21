@@ -193,11 +193,13 @@ struct SM100Params
   std::int32_t km;
   std::int32_t jm;
   SM100TiledMma tiled_mma_n;
+  /* K2_B1 with E4M3 planes takes the fp32 product scale last. */
+  cute_tensor_s1_d0_t scale;
 };
 
-constexpr std::size_t sm100_parameter_count(std::int32_t kernel_variant)
+constexpr std::size_t sm100_parameter_count(std::int32_t kernel_variant, bool scaled = false)
 {
-  return kernel_variant == 0 ? 11U : kernel_variant == 1 ? 13U : 22U;
+  return (kernel_variant == 0 ? 11U : kernel_variant == 1 ? 13U : 22U) + (scaled ? 1U : 0U);
 }
 
 inline constexpr std::size_t kSM100MaxParameterCount = 22;
@@ -205,8 +207,8 @@ inline constexpr std::size_t kSM100MaxParameterCount = 22;
 /* params and kernel_params must stay alive until the launch call returns. Every (n, n, l) operand and
  * the transposed product share one coordinate extent.
  */
-inline std::size_t
-pack_sm100_kernel_params(SM100Params* params, std::int32_t kernel_variant, void* kernel_params[kSM100MaxParameterCount])
+inline std::size_t pack_sm100_kernel_params(
+  SM100Params* params, std::int32_t kernel_variant, void* kernel_params[kSM100MaxParameterCount], bool scaled = false)
 {
   std::size_t count = 0;
   kernel_params[count++] = &params->tiled_mma;
@@ -231,6 +233,8 @@ pack_sm100_kernel_params(SM100Params* params, std::int32_t kernel_variant, void*
     kernel_params[count++] = &params->l;
     kernel_params[count++] = &params->grid_x;
     kernel_params[count++] = &params->grid_x;
+    if (scaled)
+      kernel_params[count++] = &params->scale;
   }
   else
   {
@@ -260,8 +264,9 @@ static_assert(
   offsetof(FastDivmod, multiplier) == 4 && offsetof(FastDivmod, shift_right_1) == 8
   && offsetof(FastDivmod, shift_right_2) == 9);
 static_assert(sizeof(CoordTensorS3) == 0x0c);
+static_assert(sizeof(SM100Params::scale) == 0x10, "unexpected trimul KF K2 SM100 scale width");
 static_assert(
-  sm100_parameter_count(0) == 11U && sm100_parameter_count(1) == 13U
+  sm100_parameter_count(0) == 11U && sm100_parameter_count(1) == 13U && sm100_parameter_count(1, true) == 14U
   && sm100_parameter_count(2) == kSM100MaxParameterCount);
 
 /* trimul_kf_k2_sm120_v1, identical for both tiles and both directions. CuTeDSL 4.8 ELF KPARAM_INFO:

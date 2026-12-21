@@ -88,7 +88,9 @@ def _k1(problem: dict, layout: str | None = None) -> k1.TrimulKFK1Output:
     if layout is None:
         return op1(x, problem["seqlen"], fold_in, _EPS)
     # Direct backend calls bypass the op's choice of plane dtype from the fold.
-    selection = op1.select(x.shape[1])._replace(ab_layout=layout, ab_dtype=fold_in.ab_dtype)
+    selection = op1.select(x.shape[1])._replace(
+        ab_layout=layout, ab_dtype=fold_in.ab_dtype, gemm_e4m3=fold_in.gemm_e4m3
+    )
     w_in, w_gate_in = (fold_in.interleaved, None) if selection.interleaved else (fold_in.proj, fold_in.gate)
     return op1.backend.run(x, problem["seqlen"], w_in, w_gate_in, fold_in.vec, _EPS, selection)
 
@@ -447,7 +449,9 @@ def test_k1_2_on_its_centred_fold_tracks_the_reference_as_closely_as_a_mean_term
     weights = [problem[name] for name in names]
     a, b, _ = op1(x, seqlen, k1.fold_input_weights(*weights, centred=True), _EPS)
     plain = k1.fold_input_weights(*weights)
-    mean_term = selection._replace(kernel_variant="K1_0", ab_layout="dense", ab_dtype=plain.ab_dtype)
+    mean_term = selection._replace(
+        kernel_variant="K1_0", ab_layout="dense", ab_dtype=plain.ab_dtype, gemm_e4m3=plain.gemm_e4m3
+    )
     ma, mb, _ = op1.backend.run(x, seqlen, plain.proj, plain.gate, plain.vec, _EPS, mean_term)
     ra, rb = _k1_reference(problem)
     masked = ~(torch.arange(N, device="cuda") < seqlen.reshape(B, 1, N, 1)).expand(B, D, N, N)

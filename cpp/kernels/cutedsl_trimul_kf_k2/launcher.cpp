@@ -137,7 +137,7 @@ void validate_image(KernelConfig const& config)
       || (spec.blocks_per_sm != 1 && spec.blocks_per_sm != 2) || spec.group_m == 0 || spec.num_threads > 1024
       || spec.num_threads != 32 * (spec.warp_m * spec.warp_n + static_cast<std::uint32_t>(spec.kernel_variant))
       || spec.cluster_m != 1 || spec.cluster_n != 1 || spec.dynamic || spec.clc || spec.tail_w != 0
-      || spec.defer_kmin != 0 || spec.split_epi)
+      || spec.defer_kmin != 0 || spec.split_epi || spec.ab_e4m3)
       throw std::invalid_argument("trimul KF K2 CUBIN has an invalid SM120 tile");
     if (
       metadata.block_dims[0] != spec.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1
@@ -164,6 +164,8 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("trimul KF K2 CUBIN records a cluster its tile does not launch");
     if (spec.kernel_variant == 2 && (sm100.b_tail.rank == 0 || sm100.prod_t.rank == 0))
       throw std::invalid_argument("trimul KF K2_B2 CUBIN is missing its tail TMA metadata");
+    if (spec.ab_e4m3 && spec.kernel_variant != 1)
+      throw std::invalid_argument("Blackwell E4M3 operands require trimul KF K2_B1");
     return;
   }
   if (config.cubin.kernel_sm != 90 || abi == nullptr || std::strcmp(abi, kSM90LaunchAbi) != 0)
@@ -440,7 +442,7 @@ abi::FastDivmod make_fast_divmod(std::uint64_t divisor_u64)
 }
 
 /* SM100 and SM120 take the same operand views: two pitched planes and a dense product. */
-std::int64_t validate_dense_product(LaunchParams const& params, CUcontext context, std::int64_t element_bytes = 2)
+std::int64_t validate_dense_product(LaunchParams const& params, CUcontext context, std::int64_t ab_bytes = 2)
 {
   std::int32_t const device = cuda_device_for_context(context);
   std::int64_t const n = params.n;
@@ -453,7 +455,7 @@ std::int64_t validate_dense_product(LaunchParams const& params, CUcontext contex
     throw std::invalid_argument("trimul KF K2 needs positive n and l");
   if (n % kProdAlign != 0)
     throw std::invalid_argument("trimul KF K2 needs n a multiple of " + std::to_string(kProdAlign));
-  validate_strides(n, pitch, plane, "a/b", element_bytes);
+  validate_strides(n, pitch, plane, "a/b", ab_bytes);
   std::int64_t const nn = checked_mul(n, n, "trimul KF K2 product plane");
   if (params.prod_pitch != 0 && params.prod_pitch != n)
     throw std::invalid_argument("trimul KF K2 writes a dense product: its row pitch must be n");
@@ -478,8 +480,9 @@ void launch_sm100(
   CUcontext context,
   std::uint32_t smem_bytes)
 {
+  std::int32_t const device = cuda_device_for_context(context);
   KernelSpec const& spec = config.spec;
-  std::int64_t const nn = validate_dense_product(params, context);
+  std::int64_t const nn = validate_dense_product(params, context, spec.ab_e4m3 ? 1 : 2);
   std::int64_t const n = params.n;
   std::int64_t const l = params.l;
   std::int64_t const pitch = params.ab_pitch;
@@ -487,11 +490,18 @@ void launch_sm100(
 
   embedded::SM100LaunchInfo const& metadata = config.embedded_image->sm100;
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
+  CUtensorMapDataType const ab_dtype = spec.ab_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::SM100Params device_params{};
-  auto const encode
-    = [&](CUtensorMap& descriptor, TmaDescriptorInfo const& info, TmaTensorSource const& source, char const* name)
+  if (spec.ab_e4m3)
+    device_params.scale = product_scale(params, device);
+  auto const encode = [&](
+                        CUtensorMap& descriptor,
+                        TmaDescriptorInfo const& info,
+                        TmaTensorSource const& source,
+                        char const* name,
+                        CUtensorMapDataType dtype = tma_data_type(true))
   {
-    encode_tma_descriptor(descriptor, info, expected_dtype, source, name);
+    encode_tma_descriptor(descriptor, info, dtype, source, name);
     finalize_sm100_tma_atom(descriptor);
   };
   /* Outgoing reads a and b K-major (mode 1 contiguous), incoming M-major (mode 0); the product is row-major, its
@@ -499,8 +509,8 @@ void launch_sm100(
    */
   TmaTensorSource const a_source = matrices_source(params.a, n, l, pitch, plane, !spec.outgoing);
   TmaTensorSource const b_source = matrices_source(params.b, n, l, pitch, plane, !spec.outgoing);
-  encode(device_params.a_tma, metadata.a, a_source, "a");
-  encode(device_params.b_tma, metadata.b, b_source, "b");
+  encode(device_params.a_tma, metadata.a, a_source, "a", ab_dtype);
+  encode(device_params.b_tma, metadata.b, b_source, "b", ab_dtype);
   encode(device_params.prod_tma, metadata.prod, matrices_source(params.prod, n, l, n, nn, false), "prod");
   std::int32_t const n32 = static_cast<std::int32_t>(n);
   device_params.coord = CoordTensorS3{{n32, n32, static_cast<std::int32_t>(l)}};
@@ -564,8 +574,9 @@ void launch_sm100(
   }
 
   void* kernel_params[abi::kSM100MaxParameterCount]{};
-  std::size_t const parameter_count = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, kernel_params);
-  if (parameter_count != abi::sm100_parameter_count(spec.kernel_variant))
+  std::size_t const parameter_count
+    = abi::pack_sm100_kernel_params(&device_params, spec.kernel_variant, kernel_params, spec.ab_e4m3);
+  if (parameter_count != abi::sm100_parameter_count(spec.kernel_variant, spec.ab_e4m3))
     throw std::logic_error("trimul KF K2 SM100 parameter packer produced the wrong ABI count");
 
   cubin_launch_config_t launch_config{};

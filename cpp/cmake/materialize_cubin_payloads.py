@@ -244,6 +244,11 @@ class _Sm100Spec:
     byte_field: str = ""
     byte_operands: tuple[str, ...] = ()
     byte_sm120_only: bool = False
+    # Optional SM120-specific byte operands when SM120's byte_field covers different operands than SM100's.
+    sm120_byte_operands: tuple[str, ...] = ()
+    # Optional second (field, operands) pair for kernels whose weight and output byte-types vary independently.
+    extra_byte_field: str = ""
+    extra_byte_operands: tuple[str, ...] = ()
 
     def sm120_operands(self, launch_abi: str) -> tuple[tuple[str, int | tuple[int, ...]], ...] | None:
         if self.sm120_by_abi:
@@ -567,11 +572,12 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             # The persistent image of a shape (the full tile at split 1 only) beside the one taking every layout;
             # every image published before the field is the latter's predecessor.
             _Field("is_persistent", _BOOL, "bool is_persistent;", default=False),
-            # SM90 or SM120 ReLU image with E4M3 GEMM operands; legacy images default to bf16.
+            # SM90, SM100, or SM120 ReLU image with E4M3 GEMM operands; legacy images default to bf16.
             _Field("ab_e4m3", _BOOL, "bool ab_e4m3;", default=False),
         ),
         runtime_key=("is_bfloat16", "width", "hidden", "is_silu_gate", "is_persistent", "ab_e4m3"),
         # The C384 ReLU image on SM100 runs GEMM2 in FP16, so it reads W2 as FP16.
+        # The C384 H768 E4M3 image on SM100 reads W1 and W2 as uint8 via the same rank-(2, 3, 2) TMA maps.
         # SM120 uses rank-2 row-major TMA descriptors for x, w1, w2, and output.
         sm100=_Sm100Spec(
             "enabled",
@@ -583,7 +589,6 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             sm120=(("x", 2), ("w1", 2), ("w2", 2), ("output", 2)),
             byte_field="ab_e4m3",
             byte_operands=("w1", "w2"),
-            byte_sm120_only=True,
         ),
     ),
     # A sample-major image maps x and the output as [atoms, C, samples] (rank 3), the others as rows (rank 2).
@@ -706,7 +711,7 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             _Field("blocks_per_sm", _POSITIVE, "std::uint32_t blocks_per_sm;", suffix="U", default=1),
             _Field("planes_e4m3", _BOOL, "bool planes_e4m3;", default=False),
             _Field("transposed", _BOOL, "bool transposed;", default=False),
-            # SM90 K1_2 image with E4M3 GEMM operands (w_in uint8, dynamic per-row E4M3 x); legacy images default false.
+            # E4M3 GEMM operands (w_proj/w_gate uint8, dynamic per-row E4M3 x); legacy images default false.
             _Field("gemm_e4m3", _BOOL, "bool gemm_e4m3;", default=False),
         ),
         runtime_key=(
@@ -748,7 +753,10 @@ _FAMILY_SPECS: dict[str, _FamilySpec] = {
             optional=(("planes", 4), ("a", (3, 4)), ("b", (3, 4))),
             sm120=(("x", 3), ("w_proj", 2), ("w_gate", 2), ("a", 3), ("b", 3)),
             byte_field="planes_e4m3",
-            byte_operands=("w_proj", "w_gate", "a", "b"),
+            byte_operands=("planes",),
+            sm120_byte_operands=("w_proj", "w_gate", "a", "b"),
+            extra_byte_field="gemm_e4m3",
+            extra_byte_operands=("w_proj", "w_gate"),
         ),
     ),
     "trimul_kf_k2": _FamilySpec(
@@ -1215,7 +1223,14 @@ def _validate_sm90_launch(
 
 
 def _validate_sm100_launch(
-    spec: _Sm100Spec, value: object, where: str, dtype: str, kernel_sm: int, launch_abi: str, byte: bool = False
+    spec: _Sm100Spec,
+    value: object,
+    where: str,
+    dtype: str,
+    kernel_sm: int,
+    launch_abi: str,
+    byte: bool = False,
+    extra_byte: bool = False,
 ) -> None:
     has_sm120 = bool(spec.sm120 or spec.sm120_by_abi)
     if kernel_sm != 100 and not (has_sm120 and kernel_sm == 120):
@@ -1247,9 +1262,10 @@ def _validate_sm100_launch(
         if expected_operands is None:
             _fail(f"{where}: unsupported SM120 launch_abi {launch_abi!r}")
         _exact_keys(descriptors, {name for name, _ in expected_operands}, f"{where}.tma_descriptors")
+        sm120_byte_ops = spec.sm120_byte_operands or spec.byte_operands
         for name, rank in expected_operands:
             _validate_tma_descriptor(
-                descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, byte and name in spec.byte_operands
+                descriptors[name], f"{where}.tma_descriptors.{name}", dtype, rank, byte and name in sm120_byte_ops
             )
         return
     if byte and spec.byte_sm120_only:
@@ -1259,13 +1275,10 @@ def _validate_sm100_launch(
     ranks = spec.ranks or (spec.rank,) * len(spec.operands)
     for name, rank in (*zip(spec.operands, ranks, strict=True), *spec.optional):
         if name in descriptors:
+            is_byte = (byte and name in spec.byte_operands) or (extra_byte and name in spec.extra_byte_operands)
             operand_dtype = "f16" if (name, launch_abi) in spec.fp16_operands else dtype
             _validate_tma_descriptor(
-                descriptors[name],
-                f"{where}.tma_descriptors.{name}",
-                operand_dtype,
-                rank,
-                byte and name in spec.byte_operands,
+                descriptors[name], f"{where}.tma_descriptors.{name}", operand_dtype, rank, byte=is_byte
             )
     recorded_ranks = tuple(descriptors[name]["rank"] for name in spec.operands)
     if spec.kernels and (cluster, recorded_ranks) not in spec.kernels:
@@ -1408,6 +1421,7 @@ def _validate_metadata(family: str, variant: VariantRecord, where: str) -> None:
             variant.kernel_sm,
             variant.launch_abi,
             bool(spec.sm100.byte_field and metadata.get(spec.sm100.byte_field, False)),
+            bool(spec.sm100.extra_byte_field and metadata.get(spec.sm100.extra_byte_field, False)),
         )
     if "num_threads" in metadata and cast(int, metadata["num_threads"]) > 1024:
         _fail(f"{where}.num_threads exceeds 1024")

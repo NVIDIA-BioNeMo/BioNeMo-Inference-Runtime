@@ -106,7 +106,7 @@ _SM100_KEYS = {
     "K2_B2": frozenset({"kernel_variant", "tail_w"}),
 }
 #: Keys an SM100 variant may add to its required ones.
-_SM100_OPTIONAL = {"K2_B0": frozenset({"cluster_n"})}
+_SM100_OPTIONAL = {"K2_B0": frozenset({"cluster_n"}), "K2_B1": frozenset({"ab_dtype"})}
 #: Operand types of the a/b planes a tile reads: bf16, or E4M3 with a per-channel product scale.
 AB_DTYPES = ("bf16", "e4m3")
 #: SM100 column tiles: whole 32-wide epilogue subtiles, which also split evenly across a CTA pair's halves of B.
@@ -151,11 +151,7 @@ class TrimulKFK2Sm100Tile(NamedTuple):
     cluster_n: int = 1
     clc: bool = False
     tail_w: int = 0
-
-    @property
-    def ab_dtype(self) -> str:
-        """Blackwell tiles read BF16 planes."""
-        return "bf16"
+    ab_dtype: str = "bf16"
 
     @property
     def dynamic(self) -> bool:
@@ -316,8 +312,11 @@ def _parse_sm100_tile(entry: dict[str, Any], source: str) -> TrimulKFK2Sm100Tile
     elif variant == "K2_B1":
         if not isinstance(entry["clc"], bool):
             raise ValueError(f"{source}: K2_B1 takes clc as true or false")
+        ab_dtype = entry.get("ab_dtype", "bf16")
+        if ab_dtype not in AB_DTYPES:
+            raise ValueError(f"{source}: K2_B1 takes ab_dtype as one of {AB_DTYPES}, got {ab_dtype!r}")
         tile = TrimulKFK2Sm100Tile(
-            variant, tile_n=int(entry["tile_n"]), cluster_n=int(entry["cluster_n"]), clc=entry["clc"]
+            variant, tile_n=int(entry["tile_n"]), cluster_n=int(entry["cluster_n"]), clc=entry["clc"], ab_dtype=ab_dtype
         )
         supported = tile.tile_n in _SM100_TILE_N and tile.cluster_n in (1, 2)
     else:
@@ -380,9 +379,9 @@ def parse_tiles(entry: Any, source: str, kernel_abi: str = "sm90") -> tuple[K2Ti
         )
     )
     if kernel_abi == "sm100":
-        paddings = {(tile.tile_n * tile.cluster_n, tile.tail_w) for tile in tiles}
+        paddings = {(tile.ab_dtype, tile.tile_n * tile.cluster_n, tile.tail_w) for tile in tiles}
         if len(tiles) < 2 or len(paddings) != len(tiles):
-            raise ValueError(f"{source}: a tile list names two or more tiles that pad N differently")
+            raise ValueError(f"{source}: a tile list names two or more tiles that pad N differently per ab_dtype")
         return tiles
     if len(tiles) < 2 or len({(tile.ab_dtype, tile.tile_n) for tile in tiles}) != len(tiles):
         raise ValueError(f"{source}: a tile list names two or more tiles of distinct widths per ab_dtype")
@@ -498,6 +497,14 @@ def select(sm: int, D: int, n: int, outgoing: bool = True, ab_dtype: str = "bf16
     entries = anchors(sm, D, outgoing)
     if not entries:
         return None
+    if ab_dtype == "e4m3" and KERNEL_ABIS[sm] == "sm100":
+        # On SM100, the lowest E4M3 anchor acts as a hard minimum token count so nearest-anchor
+        # selection never promotes shorter lengths (e.g. N=200..248 below S=256) into E4M3.
+        e4m3_buckets = [b for b, candidates in entries.items() if any(tile.ab_dtype == "e4m3" for tile in candidates)]
+        if e4m3_buckets:
+            min_e4m3 = min(e4m3_buckets)
+            if n < min_e4m3 and any(b < min_e4m3 for b in entries):
+                return None
     bucket = nearest_bucket(list(entries), n)
     tiles = tuple(tile for tile in entries[bucket] if tile.ab_dtype == ab_dtype)
     if not tiles:

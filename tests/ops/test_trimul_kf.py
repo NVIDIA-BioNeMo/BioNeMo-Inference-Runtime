@@ -1027,14 +1027,33 @@ def test_shipped_shapes():
     assert {(C, D) for C, D in shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
 
 
-@pytest.mark.parametrize("sm", [100, 103, 107])
-def test_rfd4_trimul_keeps_bf16_outside_sm90(sm: int) -> None:
-    """Every non-SM90/SM120 RFD4 anchor uses BF16 planes in both directions."""
+@pytest.mark.parametrize("sm", [103, 107])
+def test_rfd4_trimul_keeps_bf16_outside_sm90_sm100_sm120(sm: int) -> None:
+    """SM103 and SM107 RFD4 anchors keep BF16 planes in both directions on this branch."""
     assert set(k1_config.ab_dtypes(sm, 384, 256).values()) == {"bf16"}
     for outgoing in (True, False):
         for n in k2_config.anchors(sm, 256, outgoing):
             assert k2_config.select(sm, 256, n, outgoing)[1].ab_dtype == "bf16"
             assert k2_config.select(sm, 256, n, outgoing, "e4m3") is None
+
+
+def test_rfd4_trimul_ships_e4m3_on_sm100() -> None:
+    """SM100 RFD4 anchors enforce hard minimum token thresholds: K1 E4M3 for N>=96 and K2 E4M3 for N>=256."""
+    k1_dtypes = k1_config.ab_dtypes(100, 384, 256)
+    assert k1_dtypes[32] == "bf16"
+    assert {v for k, v in k1_dtypes.items() if k >= 96} == {"e4m3"}
+    boundary_lengths = (64, 72, 88, 96, 192, 200, 224, 248, 256, 264)
+    for n in boundary_lengths:
+        expected_k1 = "e4m3" if n >= 96 else "bf16"
+        assert k1_config.select(100, 384, 256, n).ab_dtype == expected_k1, n
+    for outgoing in (True, False):
+        for n in (*k2_config.anchors(100, 256, outgoing), *boundary_lengths):
+            assert k2_config.select(100, 256, n, outgoing)[1].ab_dtype == "bf16"
+            e4m3_sel = k2_config.select(100, 256, n, outgoing, "e4m3")
+            if n >= 256:
+                assert e4m3_sel is not None and e4m3_sel[1].ab_dtype == "e4m3", (outgoing, n)
+            else:
+                assert e4m3_sel is None, (outgoing, n)
 
 
 def test_centred_input_fold_rows_sum_to_about_zero():

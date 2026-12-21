@@ -36,7 +36,7 @@ from bionemo_ir._torch.layers.normalization import FusedLayerNorm, replace_with_
 from bionemo_ir._torch.layers.transition import MSATransition, PairTransition, Transition
 from bionemo_ir._torch.utils import ChunkPolicy
 from bionemo_ir._torch.utils.common import defer_weight_folds, recursive_calling_load_weights
-from tests._torch import cutedsl_test_modes, require_cubin_family, run_cutedsl_test_mode, skip_if_not_sm90
+from tests._torch import SM_VERSION, cutedsl_test_modes, require_cubin_family, run_cutedsl_test_mode, skip_if_not_sm90
 
 _SOURCE = "bionemo_ir._torch.custom_ops.transition_mlp_w_norm._source"
 _MODES = cutedsl_test_modes(_SOURCE)
@@ -192,6 +192,7 @@ class _ReferenceOp:
     def __init__(self, width: int, hidden: int, activation: str) -> None:
         self.width, self.hidden, self.activation = width, hidden, activation
         self.calls = 0
+        self.runs_e4m3 = False
 
     def accepts(self, z: torch.Tensor, mask: torch.Tensor | None, *, n_valid: torch.Tensor | None = None) -> bool:
         if n_valid is not None or not z.is_cuda or z.dtype != torch.bfloat16 or not z.is_contiguous():
@@ -640,16 +641,17 @@ def test_fused_layer_replays_under_cuda_graph_capture(site) -> None:
 
 
 def test_pair_transition_enable_fp8_runs_e4m3() -> None:
-    """PairTransition(enable_fp8=True) folds and launches E4M3 on SM90 C=384, H=768."""
-    skip_if_not_sm90()
+    """PairTransition(enable_fp8=True) folds and launches E4M3 on SM90/SM100 C=384, H=768."""
+    if SM_VERSION not in (90, 100):
+        pytest.skip("SM90/SM100 E4M3 transition_mlp_w_norm test")
     site = _SITES[4]  # pair C=384, H=768
     layer = _loaded(site, seed=21, enable_fp8=True)
     assert layer.enable_fp8 is True
     op = layer._w_norm_op
     assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
-    if op.backend.force_cubin() and not op.runs_e4m3:
-        pytest.skip("SM90 E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
-    assert op.runs_e4m3, "SM90 build must run E4M3 for C=384, H=768"
+    if not op.runs_e4m3 and (op.backend.force_cubin() or not w_norm_cutedsl._source_available()):
+        pytest.skip(f"SM{SM_VERSION} E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
+    assert op.runs_e4m3, f"SM{SM_VERSION} build must run E4M3 for C=384, H=768"
     z, mask = _inputs(site, "rows", seed=22)
     z[0, 0, 0].zero_()
     z[0, 0, 1].fill_(2.5)
@@ -663,20 +665,22 @@ def test_pair_transition_enable_fp8_runs_e4m3() -> None:
 
 
 def test_pair_transition_enable_fp8_captures_after_weight_edit() -> None:
-    """Capturing the first FP8 forward after a weight edit refolds on device and matches eager bit-for-bit."""
-    skip_if_not_sm90()
+    """Capturing after a weight edit refolds on device on SM90; on SM100 it falls back safely until refolded."""
+    if SM_VERSION not in (90, 100):
+        pytest.skip("SM90/SM100 E4M3 transition_mlp_w_norm test")
     site = _SITES[4]  # pair C=384, H=768
     layer = _loaded(site, seed=21, enable_fp8=True)
     op = layer._w_norm_op
     assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
-    if op.backend.force_cubin() and not op.runs_e4m3:
-        pytest.skip("SM90 E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
-    assert op.runs_e4m3, "SM90 build must run E4M3 for C=384, H=768"
+    if not op.runs_e4m3 and (op.backend.force_cubin() or not w_norm_cutedsl._source_available()):
+        pytest.skip(f"SM{SM_VERSION} E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
+    assert op.runs_e4m3, f"SM{SM_VERSION} build must run E4M3 for C=384, H=768"
     z, mask = _inputs(site, "rows", seed=22)
     x = z.clone()
     with torch.inference_mode():
         before = layer(x, mask, residual=True)
         layer.linear_1.weight.add_(0.002)
+        expected_unfused = _unfused(layer, z, mask, True)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             captured = layer(x, mask, residual=True)
@@ -685,27 +689,88 @@ def test_pair_transition_enable_fp8_captures_after_weight_edit() -> None:
         replayed = captured.clone()
         eager = layer(z, mask, residual=True)
         assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
-        torch.testing.assert_close(replayed, eager, atol=0.0, rtol=0.0)
         assert not torch.equal(replayed, before)
+        if SM_VERSION == 90:
+            torch.testing.assert_close(replayed, eager, atol=0.0, rtol=0.0)
+        else:
+            # SM100 refuses to pack E4M3 under graph capture because checking FP32 scale finiteness needs a host sync.
+            torch.testing.assert_close(replayed, expected_unfused, atol=ATOL, rtol=RTOL)
+            # Once the eager call refolded the edited weights, capturing replays the E4M3 kernel bit-for-bit.
+            x.copy_(z)
+            refolded_graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(refolded_graph):
+                captured_e4m3 = layer(x, mask, residual=True)
+            x.copy_(z)
+            refolded_graph.replay()
+            torch.testing.assert_close(captured_e4m3, eager, atol=0.0, rtol=0.0)
+
+
+def test_pair_transition_enable_fp8_extreme_weight_edit_stays_finite_under_graph_capture() -> None:
+    """An extreme-but-finite weight edit that overflows FP32 W2 scales stays finite in both eager and graph replay."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 E4M3 transition_mlp_w_norm graph-capture range test")
+    site = _SITES[4]  # pair C=384, H=768
+    layer = _loaded(site, seed=21, enable_fp8=True)
+    op = layer._w_norm_op
+    assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
+    if not op.runs_e4m3 and (op.backend.force_cubin() or not w_norm_cutedsl._source_available()):
+        pytest.skip("SM100 E4M3 transition_mlp_w_norm CUBINs are not packaged in this build")
+    assert op.runs_e4m3
+    device = torch.device("cuda")
+    z = torch.ones((1, 32, 32, 384), device=device, dtype=torch.bfloat16)
+    mask = torch.ones((1, 32, 32), device=device, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        normal_out = layer(z, mask, residual=False)
+        assert torch.isfinite(normal_out).all()
+        # Warm up the unfused fallback's LayerNorm and cuBLAS handles outside capture without touching _w_norm_pack.
+        _unfused(layer, z, mask, False)
+        # Construct finite BF16 weights whose E4M3 W2 row scale overflows FP32 while constant input has zero hidden act.
+        layer.layer_norm.weight.fill_(1.0)
+        layer.layer_norm.bias.zero_()
+        layer.linear_1.weight.zero_()
+        layer.linear_1.weight[0, 0] = 2.0**64
+        layer.linear_1.weight[0, 1] = -(2.0**64)
+        layer.linear_1.bias.zero_()
+        layer.linear_2.weight.zero_()
+        layer.linear_2.weight[0, 0] = 2.0**126
+        layer.linear_2.bias.zero_()
+
+        x = z.clone()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = layer(x, mask, residual=False)
+        x.copy_(z)
+        graph.replay()
+        replayed = captured.clone()
+        eager = layer(z, mask, residual=False)
+
+    assert torch.isfinite(replayed).all()
+    assert torch.isfinite(eager).all()
+    assert torch.equal(replayed, torch.zeros_like(replayed))
+    assert torch.equal(eager, torch.zeros_like(eager))
 
 
 def test_pair_transition_enable_fp8_falls_back_when_cubin_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When forced CUBIN mode lacks E4M3 images, the probe caches False and PairTransition falls back to BF16."""
-    skip_if_not_sm90()
+    """When forced CUBIN mode lacks E4M3 images, the same PairTransition instance falls back to BF16 and
+    recovers E4M3 when returning to source mode."""
+    if SM_VERSION not in (90, 100):
+        pytest.skip("SM90/SM100 E4M3 transition_mlp_w_norm test")
     from bionemo_ir._torch.custom_ops.transition_mlp_w_norm.cutedsl import TransitionMlpWNormCuTe
     from bionemo_ir._torch.utils.kernel import CuTeDSLKernelVariantUnavailable
 
     site = _SITES[4]  # pair C=384, H=768
     layer = _loaded(site, seed=21, enable_fp8=True)
+    control = _loaded(site, seed=21, enable_fp8=False)
     op = layer._w_norm_op
     assert op is not None and op.allow_e4m3 is True and op.offers_e4m3 is True
     z, mask = _inputs(site, "rows", seed=22)
     z[0, 0, 0].zero_()
     z[0, 0, 1].fill_(2.5)
 
-    fresh_backend = TransitionMlpWNormCuTe(90)
+    fresh_backend = TransitionMlpWNormCuTe(SM_VERSION)
     probes = 0
 
     orig_load = op.backend._load_cubin_executable
@@ -729,9 +794,28 @@ def test_pair_transition_enable_fp8_falls_back_when_cubin_missing(
         require_cubin_family("transition_mlp_w_norm")
         mp.setattr(op.backend, "_e4m3_probe_cache", {})
         mp.setattr(op.backend, "_load_cubin_executable", missing_e4m3)
+
+        out_source_before = None
+        if "source" in _MODES:
+            mp.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+            assert op.runs_e4m3 is True
+            out_source_before = layer(z, mask, residual=True)
+            assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
+
+        mp.setenv("CUTEDSL_FORCE_CUBIN", "1")
+        assert op.runs_e4m3 is False
         out_fallback = layer(z, mask, residual=True)
+        out_control = control(z, mask, residual=True)
         assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "bf16"
+        torch.testing.assert_close(out_fallback, out_control, atol=0.0, rtol=0.0)
         torch.testing.assert_close(out_fallback, _unfused(layer, z, mask, True), atol=ATOL, rtol=RTOL)
+
+        if out_source_before is not None:
+            mp.delenv("CUTEDSL_FORCE_CUBIN", raising=False)
+            assert op.runs_e4m3 is True
+            out_source_after = layer(z, mask, residual=True)
+            assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
+            torch.testing.assert_close(out_source_after, out_source_before, atol=0.0, rtol=0.0)
 
 
 def test_pair_update_block_forwards_enable_fp8_to_pair_transition(monkeypatch: pytest.MonkeyPatch) -> None:

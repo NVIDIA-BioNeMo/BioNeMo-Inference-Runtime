@@ -48,11 +48,13 @@ W1_BLOCKS = {"relu": 1, "silu_gate": 2}
 #: The hidden activations: ReLU, and SwiGLU ``silu(gate) * value`` with W1's first ``hidden`` rows making ``value`` and
 #: the next ``hidden`` rows ``gate``.
 ACTIVATIONS = tuple(W1_BLOCKS)
-#: GEMM operand types an entry may ship: ``"bf16"`` everywhere, and ``"e4m3"`` for SM90 and SM120 ReLU shapes that
-#: quantize both GEMM 1 and GEMM 2 operands to E4M3FN.
+#: GEMM operand types an entry may ship: ``"bf16"`` everywhere, and ``"e4m3"`` for SM90, SM100, and SM120 ReLU shapes
+#: that quantize both GEMM 1 and GEMM 2 operands to E4M3FN.
 AB_DTYPES = ("bf16", "e4m3")
 #: Blackwell ReLU widths whose GEMM2 runs in fp16 (the SM100 kernel's ``F16_WIDTHS``): the pack holds W2 in fp16.
 F16_WIDTHS = (384,)
+#: Blackwell ReLU ``(width, hidden)`` shapes that also have an E4M3 kernel.
+E4M3_SHAPES = frozenset({(384, 768)})
 # SM103 and SM107 run the SM100 kernel ABI from images compiled for them. SM103's configs copy SM100's (B200-measured)
 # until a B300 tunes them; SM107 has its own. SM120 uses its own TMA + mma.sync kernel ABI.
 KERNEL_ABIS = {90: "sm90", 100: "sm100", 103: "sm100", 107: "sm100", 120: "sm120"}
@@ -91,20 +93,32 @@ def f16_gemm2(width: int, activation: str, kernel_abi: str) -> bool:
     return kernel_abi == "sm100" and activation == "relu" and width in F16_WIDTHS
 
 
+def e4m3_supported(width: int, hidden: int, activation: str, kernel_abi: str) -> bool:
+    """Whether ``(width, hidden, activation)`` has an E4M3 kernel on ``kernel_abi``."""
+    if activation != "relu":
+        return False
+    if kernel_abi == "sm90":
+        return width % 128 == 0
+    if kernel_abi in ("sm100", "sm120"):
+        return (width, hidden) in E4M3_SHAPES
+    return False
+
+
 def image_elements(
     width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90", ab_dtype: str = "bf16"
 ) -> int:
-    """Elements of the ABI-specific weight image, including Blackwell ReLU correction or SM90/SM120 E4M3."""
+    """Elements of the ABI-specific weight image, including Blackwell ReLU correction or E4M3 pack."""
     if ab_dtype == "e4m3":
-        if kernel_abi == "sm90" and activation == "relu" and width % 128 == 0:
-            # Both W1 and W2 hold 1 byte per element (width * hidden bytes each = width * hidden bf16 elements total).
-            return width * hidden
-        if kernel_abi == "sm120" and activation == "relu":
+        if not e4m3_supported(width, hidden, activation, kernel_abi):
+            raise ValueError(
+                f"E4M3 fused transition image is unsupported for width={width}, hidden={hidden}, "
+                f"activation={activation!r}, kernel_abi={kernel_abi!r}"
+            )
+        if kernel_abi == "sm120":
             # Row-major float8_e4m3fn W1 [H, C] followed by W2 [C, H] (1 byte per element).
             return (W1_BLOCKS[activation] + 1) * width * hidden
-        raise ValueError(
-            f"E4M3 fused transition image requires SM90 (width % 128 == 0) or SM120 ReLU, got {kernel_abi}"
-        )
+        # Both W1 and W2 hold 1 byte per element (width * hidden bytes each = width * hidden bf16 elements total).
+        return width * hidden
     if ab_dtype != "bf16":
         raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
     copies = 2 if kernel_abi == "sm100" and activation == "relu" else 1
@@ -112,10 +126,17 @@ def image_elements(
 
 
 def vec_elements(width: int, hidden: int, activation: str, *, kernel_abi: str = "sm90", ab_dtype: str = "bf16") -> int:
-    """fp32 elements of the packed bias (and E4M3 weight scale) vector."""
+    """fp32 elements of the packed bias vector: ``b1`` then ``b2``, plus E4M3 scales when ``ab_dtype == 'e4m3'``.
+
+    SM90 E4M3 packs ``2 * hidden + width + 2`` floats (interleaved ``(b1', s_w1)``, ``b2``, ``(s_w2, 1/s_w2)``);
+    SM100 E4M3 packs ``2 * hidden + 2 * width`` floats (``[b1_eq, s_w1, b2, s_w2]``);
+    SM120 E4M3 packs ``2 * (blocks * hidden + width)`` floats (``[b1', b2, s_w1, s_w2]``).
+    """
     if ab_dtype == "e4m3":
         if kernel_abi == "sm120":
             return 2 * (W1_BLOCKS[activation] * hidden + width)
+        if kernel_abi == "sm100":
+            return 2 * hidden + 2 * width
         return 2 * hidden + width + 2
     if ab_dtype != "bf16":
         raise ValueError(f"unknown fused transition ab_dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
@@ -181,12 +202,13 @@ def parse_layouts(entry: Mapping[str, Any], where: str) -> tuple[tuple[float, in
 
 
 def parse_ab_dtype(entry: Mapping[str, Any], where: str, *, kernel_abi: str = "sm90", activation: str = "relu") -> str:
-    """An entry's GEMM operand dtype (``"bf16"`` by default, or ``"e4m3"`` on SM90/SM120 ReLU); raise if malformed."""
+    """An entry's GEMM operand dtype (``"bf16"`` by default, or ``"e4m3"`` on SM90/SM100/SM120 ReLU); raise if
+    malformed."""
     ab_dtype = entry.get("ab_dtype", "bf16")
     if ab_dtype not in AB_DTYPES:
         raise ValueError(f"{where}: ab_dtype must be one of {AB_DTYPES}, got {ab_dtype!r}")
-    if ab_dtype == "e4m3" and (kernel_abi not in ("sm90", "sm120") or activation != "relu"):
-        raise ValueError(f"{where}: ab_dtype='e4m3' is supported only for SM90/SM120 ReLU entries")
+    if ab_dtype == "e4m3" and (kernel_abi not in ("sm90", "sm100", "sm120") or activation != "relu"):
+        raise ValueError(f"{where}: ab_dtype='e4m3' is supported only for SM90/SM100/SM120 ReLU entries")
     return ab_dtype
 
 
@@ -264,6 +286,16 @@ def ships(sm: int, width: int, hidden: int, activation: str = "relu", *, candida
     candidate entry counts too."""
     entries = _entries(sm, width, hidden)
     return activation in entries and (candidates or not entries[activation])
+
+
+def ships_e4m3(sm: int, width: int, hidden: int, activation: str = "relu", *, candidates: bool = False) -> bool:
+    """Whether ``(width, hidden, activation)`` also ships an E4M3 kernel on ``sm``."""
+    kernel_abi = KERNEL_ABIS.get(sm)
+    if kernel_abi is None or not e4m3_supported(width, hidden, activation, kernel_abi):
+        return False
+    if not ships(sm, width, hidden, activation, candidates=candidates):
+        return False
+    return ab_dtype(sm, width, hidden, activation) == "e4m3"
 
 
 def _shapes(sm: int, candidate: bool) -> frozenset[tuple[int, int, str]]:

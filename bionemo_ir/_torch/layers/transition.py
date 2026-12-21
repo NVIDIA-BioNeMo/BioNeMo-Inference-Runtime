@@ -153,8 +153,8 @@ class _LayerNormFusedPath:
                 ab_dtype=ab_dtype,
             )
         except ValueError:
-            # A W2 the kernel cannot hold (beyond fp16's range where GEMM2 runs in fp16), or one it cannot check
-            # under graph capture: the unfused path.
+            # Weights the kernel cannot hold (beyond fp16's range where GEMM2 runs in fp16, or non-finite FP32
+            # E4M3 scales), or ones it cannot check under graph capture: the unfused path.
             return None
 
     def post_load_weights(self) -> None:
@@ -655,7 +655,7 @@ class PairTransition(_ReluTransition):
             dtype: Weight dtype; ``None`` uses PyTorch's default.
             skip_create_weights: Defer weight allocation until weights are loaded.
             auto_chunk_policy: Optional chunking policy for the unfused fallback path.
-            enable_fp8: Opt-in FP8 E4M3 operand path (changes numerics). Selects E4M3 on SM90 and SM120
+            enable_fp8: Opt-in FP8 E4M3 operand path (changes numerics). Selects E4M3 on SM90, SM100, and SM120
                 ``(c_z=384, n * c_z=768)`` when the config specifies E4M3 and E4M3 images are
                 available; otherwise stays on BF16.
         """

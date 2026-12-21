@@ -249,8 +249,8 @@ def fold_input_weights(
             in-kernel.
         ab_scale: Optional fp32 ``[2D]`` powers of two (:func:`e4m3_ab_scales`) to divide every projection row
             and bias by before folding, so K1 writes ``a / s`` as E4M3 planes and K2 scales the product back.
-        gemm_e4m3: Quantize the folded rows per channel to ``float8_e4m3fn`` for SM90 E4M3 WGMMA ``K1_2`` and
-            store their fp32 per-channel scales in the row-sum slots of ``vec`` (takes precedence over
+        gemm_e4m3: Quantize the folded rows per channel to ``float8_e4m3fn`` for SM90 ``K1_2`` / SM100 ``K1_B0``
+            E4M3 GEMM and store their fp32 per-channel scales in the row-sum slots of ``vec`` (takes precedence over
             ``centred=True``). Requires ``ab_scale``.
     """
     if gemm_e4m3 and ab_scale is None:
@@ -266,7 +266,7 @@ def fold_input_weights(
         p_in_bias = None if p_in_bias is None else p_in_bias.float() / ab_scale
     scaled = torch.cat((p_in_weight.float(), g_in_weight.float())) * gamma
     if gemm_e4m3:
-        # E4M3 K1_2 subtracts row mean before quantizing x to E4M3, so weights need no centring.
+        # E4M3 K1 subtracts row mean before quantizing x to E4M3, so weights need no centring.
         amax = scaled.abs().amax(dim=-1)
         min_scale = torch.finfo(torch.float32).tiny
         w_scale = torch.where(amax > 0, (amax / E4M3_MAX).clamp(min=min_scale), torch.ones_like(amax))
@@ -379,7 +379,7 @@ class TrimulKFK1Op:
 
     @property
     def runs_gemm_e4m3(self) -> bool:
-        """Whether this op allows E4M3 and all three SM90 E4M3 GEMM layouts are available before graph capture."""
+        """Whether this op allows E4M3 and E4M3 GEMM layouts are available before graph capture."""
         return self.allow_e4m3 and self.backend.runs_gemm_e4m3(self.C, self.D)
 
     @property
@@ -454,7 +454,7 @@ class TrimulKFK1Op:
         n = x.shape[1]
         selection = self.select(n, transpose_ab=transpose_ab)
         launch = selection.planes(n, fold.ab_dtype, transpose_ab, gemm_e4m3=fold.gemm_e4m3)
-        if launch.gemm_e4m3 and not self.backend.supports(
+        if launch.ab_dtype == "e4m3" and not self.backend.supports(
             self.C,
             self.D,
             launch.kernel_variant,
@@ -464,7 +464,7 @@ class TrimulKFK1Op:
             gemm_e4m3=launch.gemm_e4m3,
         ):
             raise ValueError(
-                f"trimul KF K1 backend (SM{self.backend.sm_version}, force_cubin={self.backend.force_cubin()}) "
+                f"trimul KF K1 backend (SM{self.backend._sm_version}, force_cubin={self.backend.force_cubin()}) "
                 f"has no image for {launch.kernel_variant} {launch.ab_layout} {launch.ab_dtype} "
                 f"(gemm_e4m3={launch.gemm_e4m3})"
             )

@@ -46,8 +46,10 @@ bool sm100_f16_gemm2(std::int64_t width, Activation activation)
   return activation == Activation::kReLU && width == 384;
 }
 
-char const* sm100_launch_abi(std::int32_t width, Activation activation)
+char const* sm100_launch_abi(std::int32_t width, Activation activation, bool ab_e4m3)
 {
+  if (ab_e4m3)
+    return kSM100LaunchAbi;
   if (sm100_f16_gemm2(width, activation))
     return kSM100F16LaunchAbi;
   return activation == Activation::kSiLUGate && width <= 128 ? kSM100OutputLaunchAbi : kSM100LaunchAbi;
@@ -139,7 +141,7 @@ void validate_image(KernelConfig const& config)
   bool const sm100 = config.cubin.kernel_sm == 100
     && (config.spec.target_sm == 100 || config.spec.target_sm == 103 || config.spec.target_sm == 107);
   bool const sm120 = config.cubin.kernel_sm == 120 && config.spec.target_sm == 120;
-  char const* expected_abi = sm100 ? sm100_launch_abi(config.spec.width, config.spec.activation)
+  char const* expected_abi = sm100 ? sm100_launch_abi(config.spec.width, config.spec.activation, config.spec.ab_e4m3)
     : sm120                        ? kSM120LaunchAbi
                                    : kSM90LaunchAbi;
   if (
@@ -157,9 +159,12 @@ void validate_image(KernelConfig const& config)
   if (spec.ab_e4m3)
   {
     bool const valid_sm90 = sm90 && spec.activation == Activation::kReLU && spec.width % 128 == 0;
+    bool const valid_sm100 = sm100 && spec.activation == Activation::kReLU && spec.width == 384 && spec.hidden == 768;
     bool const valid_sm120 = sm120 && spec.activation == Activation::kReLU && spec.width == 384 && spec.hidden == 768;
-    if (!valid_sm90 && !valid_sm120)
-      throw std::invalid_argument("fused transition E4M3 CUBIN is supported only for SM90 or SM120 ReLU");
+    if (!valid_sm90 && !valid_sm100 && !valid_sm120)
+      throw std::invalid_argument(
+        "fused transition E4M3 CUBIN is supported only for SM90 ReLU (width % 128 == 0) or SM100/SM120 ReLU (C=384, "
+        "H=768)");
   }
   if (
     spec.width <= 0 || spec.hidden <= 0 || spec.num_threads < kWarpgroupThreads || spec.num_threads > 1024
@@ -217,6 +222,7 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
   bool const sm120 = config.cubin.kernel_sm == 120;
   std::int64_t image_elements = 0;
   std::uint64_t image_elem_bytes = kBf16Bytes;
+  std::int64_t vec_elements = blocks * hidden + width;
   if (spec.ab_e4m3)
   {
     if (sm120)
@@ -225,12 +231,13 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
       image_elements
         = checked_mul(checked_mul(blocks + 1, width, "fused transition image"), hidden, "fused transition image");
       image_elem_bytes = 1;
+      vec_elements = 2 * (blocks * hidden + width);
     }
     else
     {
-      /* SM90 E4M3 packs uint8 W1 and W2 in a bf16-viewed tensor (width * hidden bf16 elements = 2*width*hidden bytes).
-       */
-      image_elements = checked_mul(width, hidden, "fused transition image");
+      /* SM90/SM100 E4M3 packs uint8 W1 and W2 in a bf16-viewed tensor (width * hidden bf16 elements total). */
+      image_elements = checked_mul(width, hidden, "fused transition e4m3 image");
+      vec_elements = config.cubin.kernel_sm == 100 ? 2 * hidden + 2 * width : 2 * hidden + width + 2;
     }
   }
   else
@@ -243,11 +250,10 @@ void validate_operands(KernelConfig const& config, LaunchParams const& params, C
   validate_flat(params.image, image_elements, 16, device, "image");
   validate_tensor(params.vec, "vec", 16);
   check_device(params.vec.device, device, "vec");
-  std::int64_t const expected_vec = !spec.ab_e4m3 ? blocks * hidden + width
-    : sm120                                       ? 2 * (blocks * hidden + width)
-                                                  : 2 * hidden + width + 2;
-  if (params.vec.shape[0] != expected_vec)
-    throw std::invalid_argument("vec must hold the expected fp32 biases (and E4M3 weight scales when ab_e4m3)");
+  if (params.vec.shape[0] != vec_elements)
+    throw std::invalid_argument(
+      std::string("vec must hold ") + std::to_string(vec_elements)
+      + (spec.ab_e4m3 ? " fp32 values for an E4M3 image" : " fp32 biases (one per W1 row and per output channel)"));
 
   /* Each row is read before the thread that writes it stores it, so output may be x itself. A partial overlap would
    * let one tile write rows another has yet to read, and every CTA reads the mask, the lengths and the weights.
@@ -367,15 +373,16 @@ void launch_sm100(
   if (metadata.x.rank != 2 || metadata.w1.rank != (blocks == 1 ? 3U : 4U) || metadata.w2.rank != 2)
     throw std::invalid_argument("SM100 fused transition has invalid TMA ranks");
   TmaTensorSource const x_source{params.x.data, {width, rows, 0, 0}, {1, width, 0, 0}};
-  // ReLU packs high and low BF16 parts across W1's K axis; SwiGLU packs its two row blocks.
-  std::uint64_t const w1_width = spec.activation == Activation::kReLU ? 2 * width : width;
+  // BF16 ReLU packs high and low BF16 parts across W1's K axis; E4M3 ReLU packs 1 byte/elem; SwiGLU packs two blocks.
+  std::uint64_t const w1_width = spec.activation == Activation::kReLU && !spec.ab_e4m3 ? 2 * width : width;
+  std::uint64_t const w1_elem_bytes = spec.ab_e4m3 ? 1 : kBf16Bytes;
   TmaTensorSource const w1_source{
     params.image.data,
     {w1_width, 64, blocks == 2 ? blocks : hidden / 64, blocks == 2 ? hidden / 64 : 0},
     {1, w1_width, blocks == 2 ? w1_width * hidden : w1_width * 64, blocks == 2 ? w1_width * 64 : 0},
   };
   TmaTensorSource const w2_source{
-    params.image.data + blocks * w1_width * hidden * kBf16Bytes,
+    params.image.data + blocks * w1_width * hidden * w1_elem_bytes,
     {hidden, width, 0, 0},
     {1, hidden, 0, 0},
   };
@@ -387,10 +394,12 @@ void launch_sm100(
     throw std::invalid_argument("SM100 fused transition output map disagrees with its launch ABI");
   auto const dtype = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
   encode_tma_descriptor(device_params.x_tma, metadata.x, dtype, x_source, "x");
-  encode_tma_descriptor(device_params.w1_tma, metadata.w1, dtype, w1_source, "w1");
-  /* The image's launch ABI, which the kernel was built for, says whether W2 is fp16. */
+  auto const w1_dtype = spec.ab_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : dtype;
+  encode_tma_descriptor(device_params.w1_tma, metadata.w1, w1_dtype, w1_source, "w1");
+  /* The image's launch ABI (or ab_e4m3) says whether W2 is uint8, fp16, or bf16. */
   bool const f16_w2 = std::strcmp(config.cubin.launch_abi, kSM100F16LaunchAbi) == 0;
-  auto const w2_dtype = f16_w2 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : dtype;
+  auto const w2_dtype
+    = spec.ab_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : (f16_w2 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : dtype);
   encode_tma_descriptor(device_params.w2_tma, metadata.w2, w2_dtype, w2_source, "w2");
   finalize_sm100_tma_atom(device_params.x_tma);
   finalize_sm100_tma_atom(device_params.w1_tma);
@@ -554,7 +563,7 @@ embedded::CubinImage const& find_embedded_cubin(
            image.cubin.launch_abi,
            target_sm == 90      ? kSM90LaunchAbi
              : target_sm == 120 ? kSM120LaunchAbi
-                                : sm100_launch_abi(width, activation))
+                                : sm100_launch_abi(width, activation, ab_e4m3))
         == 0
       && image.is_bfloat16 == is_bfloat16 && image.width == width && image.hidden == hidden
       && image.is_silu_gate == is_silu_gate && image.is_persistent == persistent && image.ab_e4m3 == ab_e4m3)

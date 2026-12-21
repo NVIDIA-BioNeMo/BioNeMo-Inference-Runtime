@@ -620,6 +620,32 @@ def test_sm120_trimul_fp8_matches_rounded_reference(
         assert torch.count_nonzero(actual[~mask]) == 0
 
 
+@pytest.mark.parametrize("multiplication_type", _DIRECTIONS, ids=lambda direction: direction.name.lower())
+def test_sm100_trimul_fp8_dispatch_thresholds(multiplication_type: TriangleMultiplicationNodeType) -> None:
+    """SM100 TriMul keeps K1 in BF16 for N<96 and keeps K2 and the combined chain in BF16 for N<256."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 TriMul precision selection")
+    torch.manual_seed(73)
+    node_fp8 = _kf_trimul_node(dim=384, hidden_dim=256, multiplication_type=multiplication_type, enable_fp8=True)
+    torch.manual_seed(73)
+    node_bf16 = _kf_trimul_node(dim=384, hidden_dim=256, multiplication_type=multiplication_type, enable_fp8=False)
+    k1, k2, _ = node_fp8._kf_ops
+    assert k1.offers_e4m3 and k2.offers_e4m3
+    if not (k1.runs_e4m3 and k2.runs_e4m3):
+        pytest.skip("this build lacks the SM100 E4M3 images")
+    for tokens in (64, 72, 88, 96, 192, 200, 224, 248, 256, 264):
+        assert k1.select(tokens).ab_dtype == ("e4m3" if tokens >= 96 else "bf16"), tokens
+        assert (k2.e4m3_tile(tokens) is not None) == (tokens >= 256), tokens
+        assert _runs_e4m3(node_fp8, tokens) == (tokens >= 256), tokens
+    # Verify actual execution stays bit-exact with BF16 below N=256 (where nearest-anchor previously enabled FP8).
+    with torch.inference_mode():
+        for tokens in (72, 200, 248):
+            x, mask, metadata = _kf_inputs(tokens, 384)
+            out_fp8 = node_fp8(x, mask, metadata, residual=True)
+            out_bf16 = node_bf16(x, mask, metadata, residual=True)
+            torch.testing.assert_close(out_fp8, out_bf16, atol=0.0, rtol=0.0)
+
+
 @pytest.mark.parametrize(
     ("flag", "warm"),
     [("planes_e4m3", False), ("ab_e4m3", False), ("transposed", True), ("ab_e4m3", True)],

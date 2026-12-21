@@ -95,7 +95,7 @@ AB_LAYOUT_RULES = ("dense", "pad_n_mod_16_8", "pad_n_mod_64_56")
 #: Types an anchor names for its planes.
 AB_DTYPES = ("bf16", "e4m3")
 #: Variants that may write E4M3 planes.
-E4M3_VARIANTS = frozenset({"K1_2", "K1_S0", "K1_S1"})
+E4M3_VARIANTS = frozenset({"K1_2", "K1_B0", "K1_S0", "K1_S1"})
 E4M3_LAYOUTS = (*AB_LAYOUTS, "transposed")
 #: Row pitch E4M3 planes need, in elements: K2's TMA reads rows in whole 16-byte units.
 E4M3_PITCH_ALIGN = 16
@@ -195,8 +195,8 @@ class TrimulKFK1Selection(NamedTuple):
         """Resolve a checked selection to the physical planes for this fold and direction."""
         if ab_dtype == "e4m3" and self.ab_dtype != "e4m3":
             raise ValueError(f"trimul KF K1 writes no E4M3 planes for N={n}; fold without an ab_scale")
-        if gemm_e4m3 and (self.kernel_variant != "K1_2" or ab_dtype != "e4m3"):
-            raise ValueError("only SM90 K1_2 E4M3 planes support E4M3 GEMM")
+        if gemm_e4m3 and (self.kernel_variant not in ("K1_2", "K1_B0") or ab_dtype != "e4m3"):
+            raise ValueError(f"trimul KF K1 {self.kernel_variant} supports no E4M3 GEMM with {ab_dtype!r} planes")
         if transpose_ab:
             if self.kernel_variant != "K1_2" or ab_dtype != "e4m3":
                 raise ValueError("only SM90 E4M3 planes can be stored transposed")
@@ -361,6 +361,12 @@ def select(sm: int, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
     ab_dtype = anchor.ab_dtype
     if ab_dtype == "e4m3" and anchor.kernel_variant not in PADDED_VARIANTS and ab_pitch(n, layout) % E4M3_PITCH_ALIGN:
         ab_dtype = "bf16"
+    if ab_dtype == "e4m3" and KERNEL_ABIS[sm] == "sm100":
+        # On SM100, the lowest E4M3 anchor acts as a hard minimum token count so nearest-anchor
+        # selection never promotes shorter lengths (e.g. N=72, 88 below S=96) into E4M3.
+        min_e4m3 = min(b for b, entry in entries.items() if entry.ab_dtype == "e4m3")
+        if n < min_e4m3 and any(b < min_e4m3 for b in entries):
+            ab_dtype = "bf16"
     return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, ab_dtype)
 
 

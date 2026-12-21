@@ -97,8 +97,9 @@ def _padded(t: torch.Tensor, pitch: int) -> torch.Tensor:
 
 
 def _layouts(a: torch.Tensor, b: torch.Tensor) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-    """Dense planes and planes padded to whole lines, one layout at a time."""
-    yield a, b
+    """Dense planes (when 16-byte row-aligned for TMA) and planes padded to whole lines, one layout at a time."""
+    if a.shape[-1] * a.element_size() % 16 == 0:
+        yield a, b
     pitch = -(-a.shape[-1] // _PAD) * _PAD
     yield _padded(a, pitch), _padded(b, pitch)
 
@@ -126,9 +127,15 @@ def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
     assert k2_config.shipped_widths(100) == k2_config.shipped_widths(103) == frozenset(_WIDTHS)
     for D in _WIDTHS:
         bundles = [json.loads((k2_config.CONFIGS_DIR / f"D{D}_sm{sm}.json").read_text()) for sm in _SM100_FAMILY]
-        assert bundles[0] == bundles[1] and bundles[0]["kernel_abi"] == "sm100"
+        assert bundles[0]["kernel_abi"] == bundles[1]["kernel_abi"] == "sm100"
+        if D != 256:
+            assert bundles[0] == bundles[1]
         for outgoing in (True, False):
-            assert k2_config.anchors(100, D, outgoing) == k2_config.anchors(103, D, outgoing)
+            bf16_100 = {
+                n: tuple(t for t in tiles if t.ab_dtype == "bf16")
+                for n, tiles in k2_config.anchors(100, D, outgoing).items()
+            }
+            assert bf16_100 == k2_config.anchors(103, D, outgoing)
             assert all(isinstance(tile, _T) for tile in _shipped(100, D, outgoing))
     assert k2_config.shipped_widths(90) == frozenset(_WIDTHS)
     assert all(isinstance(tile, k2_config.TrimulKFK2Tile) for tile in _shipped(90, 128, True))
@@ -197,9 +204,11 @@ def test_sm100_dispatch_runs_k2_b0_below_512_then_pair_tiles_and_tails(D):
                     assert tile.tile_n == (192 if narrow else 256 if wide else 224), (n, tile)
                 else:
                     assert tile.tile_n == 256 or (outgoing and tile.padded(n) < -(-n // 256) * 256), (n, tile)
-        # Each direction compiles a handful of images, fallbacks included (up to 16 per direction at D = 128 and 256,
-        # tail widths included; shared by every width that lists them).
-        assert len(k2_config.shipped_tiles(list(k2_config.anchors(100, D, outgoing).values()))) <= 16
+        # Each direction compiles a handful of BF16 images, fallbacks included (up to 16 per direction at D = 128 and
+        # 256, tail widths included; shared by every width that lists them), plus E4M3 K2_B1 tiles at D = 256.
+        shipped = k2_config.shipped_tiles(list(k2_config.anchors(100, D, outgoing).values()))
+        assert len([t for t in shipped if t.ab_dtype == "bf16"]) <= 16
+        assert len([t for t in shipped if t.ab_dtype == "e4m3"]) <= (4 if D == 256 else 0)
 
 
 @pytest.mark.parametrize("D", _WIDTHS)
@@ -488,7 +497,7 @@ def test_large_n_tiles_match_reference(case, monkeypatch):
 
 
 @pytest.mark.parametrize("outgoing", [True, False], ids=["out", "in"])
-@pytest.mark.parametrize("N", [8, 40, 136, 264, 520])
+@pytest.mark.parametrize("N", [8, 16, 40, 136, 264, 520])
 @_requires_source
 def test_every_shipped_tile_handles_any_plane_size(N, outgoing, monkeypatch):
     """Every tile a bundle ships, run at sizes its anchor never sends it: planes below one tile, partial K blocks,
@@ -500,12 +509,22 @@ def test_every_shipped_tile_handles_any_plane_size(N, outgoing, monkeypatch):
     reference = _k2_reference(a, b, outgoing)
     op = _op(D, outgoing)
     entries = [entry for width in _WIDTHS for entry in k2_config.anchors(100, width, outgoing).values()]
+    a_e4m3, b_e4m3 = a.to(torch.float8_e4m3fn), b.to(torch.float8_e4m3fn)
+    scale = torch.linspace(0.5, 1.5, D, dtype=torch.float32, device=a.device)
+    reference_e4m3 = _k2_reference(a_e4m3.bfloat16(), b_e4m3.bfloat16(), outgoing) * scale[None, :, None, None]
     for tile in k2_config.shipped_tiles(entries):
-        for aa, bb in _layouts(a, b):
-            prod = op.backend.run(aa, bb, outgoing, tile)
-            torch.testing.assert_close(
-                prod.float(), reference, atol=_ATOL, rtol=1e-2, msg=lambda m, t=tile: f"{t}: {m}"
-            )
+        if tile.ab_dtype == "e4m3":
+            for aa, bb in _layouts(a_e4m3, b_e4m3):
+                prod = op.backend.run(aa, bb, outgoing, tile, scale=scale)
+                torch.testing.assert_close(
+                    prod.float(), reference_e4m3, atol=_ATOL, rtol=1e-2, msg=lambda m, t=tile: f"{t}: {m}"
+                )
+        else:
+            for aa, bb in _layouts(a, b):
+                prod = op.backend.run(aa, bb, outgoing, tile)
+                torch.testing.assert_close(
+                    prod.float(), reference, atol=_ATOL, rtol=1e-2, msg=lambda m, t=tile: f"{t}: {m}"
+                )
 
 
 @pytest.mark.parametrize("outgoing", [True, False], ids=["out", "in"])

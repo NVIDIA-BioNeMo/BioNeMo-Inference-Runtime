@@ -324,9 +324,26 @@ class TransitionMlpWNormCuTe(CuteKernelCache):
 
         ``z``, ``mask``, ``image`` and ``out`` are flat. Without ``n_valid`` every one of the ``rows`` rows is
         computed, and ``n`` and ``n_batch`` are 0; with it, ``z`` is ``n_batch`` pair maps of side ``n``.
-        ``layout``: the launch's ``(tile_wgs, split)``, one of the kernel's (:meth:`geometry`); by default
-        :meth:`launch_layout`'s. The full tile at split 1 runs the persistent image, every other layout the image
-        that takes them all.
+        The full tile at split 1 runs the persistent image, every other layout the image that takes them all.
+
+        Args:
+            z: Flat bf16 input rows.
+            mask: Flat bf16 per-row mask, or ``None``.
+            image: Packed weight image matching ``ab_e4m3`` (BF16 weights when ``False``, packed E4M3 when ``True``).
+            vec: Packed fp32 vector matching ``ab_e4m3`` (biases when ``False``, scale-bearing E4M3 vector when ``True``).
+            n_valid: Optional int32 valid-length prefix tensor ``[n_batch]`` for square pair maps.
+            rows: Total row count.
+            n: Pair map side length (0 for flat rows).
+            n_batch: Pair map batch count (0 for flat rows).
+            eps: LayerNorm epsilon.
+            residual: Whether to add ``z`` to the masked update.
+            out: Flat bf16 output buffer.
+            width: Feature width ``C``.
+            hidden: Hidden width ``H``.
+            activation: Activation mode (``"relu"`` or ``"silu_gate"``).
+            layout: Explicit ``(tile_wgs, split)`` launch layout; ``None`` selects one using the same logic as
+                :meth:`launch_layout`.
+            ab_e4m3: Run the E4M3 image; requires both ``image`` and ``vec`` in the E4M3 pack format.
         """
         # Compiling, loading and launching all use the current device's context, and a source-backed launch its
         # stream, so make z's device current. Switch only when they differ: an unconditional guard costs several

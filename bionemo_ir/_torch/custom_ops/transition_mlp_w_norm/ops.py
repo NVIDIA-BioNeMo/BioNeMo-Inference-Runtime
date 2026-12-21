@@ -180,13 +180,17 @@ class TransitionMlpWNormPack:
     Attributes:
         image: bf16 packed W1 and W2. SM90 holds ``(blocks + 1) * width * hidden`` elements in its shared-memory
             order, with permuted W2 rows (or ``width * hidden`` bf16-viewed elements when ``ab_dtype == "e4m3"``,
-            packing both E4M3 W1 and E4M3 W2). Blackwell holds three ``width * hidden`` matrices:
+            packing both E4M3 W1 and E4M3 W2). Blackwell holds three ``width * hidden`` matrices in BF16:
             ReLU stores its folded W1 and a rounding correction as ``[hidden, 2 * width]``, then row-major W2;
             SwiGLU stores its value and gate rows as ``[2 * hidden, width]``, then W2. The correction accumulates
-            into the same FP32 GEMM1 tile.
-        vec: fp32 ``[blocks * hidden + width]``: ``b1 + W1 beta`` (SwiGLU: the value half, then the gate half
-            halved), then ``b2``. With ``ab_dtype == "e4m3"``, ``[2 * hidden + width + 2]`` interleaving
-            ``(b1'[2k], b1'[2k+1], s_w1[2k], s_w1[2k+1])`` followed by ``b2`` and ``(s_w2, 1 / s_w2)``.
+            into the same FP32 GEMM1 tile. On SM100 with ``ab_dtype == "e4m3"``, ``image`` holds ``width * hidden``
+            bf16-viewed elements packing row-major E4M3 W1 bytes followed by row-major E4M3 W2 bytes.
+        vec: fp32 ``[blocks * hidden + width]`` in BF16: ``b1 + W1 beta`` (SwiGLU: the value half, then the gate half
+            halved), then ``b2``. With ``ab_dtype == "e4m3"``:
+            - SM90 stores ``[2 * hidden + width + 2]`` interleaving ``(b1'[2k], b1'[2k+1], s_w1[2k], s_w1[2k+1])``
+              followed by ``b2`` and ``(s_w2, 1 / s_w2)`` (1,922 floats for C=384, H=768).
+            - SM100 stores ``[2 * hidden + 2 * width]`` ordered as ``[b1_eq, s_w1, b2, s_w2]``
+              (2,304 floats for C=384, H=768).
         width: Feature width ``C``.
         hidden: Hidden width ``H``.
         activation: ``"relu"`` or ``"silu_gate"``.
@@ -267,6 +271,11 @@ def pack_weights(
     cannot hold. The check costs one host synchronization; under graph capture, where it cannot run, the fold raises.
     A missing bias is zero.
 
+    When ``ab_dtype == "e4m3"`` on SM100 ReLU (``C = 384, H = 768``), positive-homogeneous ReLU channel equalization
+    bounds every pre-ReLU hidden activation to ``<= 400`` (below E4M3 max 448) by rescaling ``W1'`` and ``b1'`` down
+    and ``W2``'s matching columns up. Both ``W1'`` and ``W2`` are quantized per output row to E4M3, packed into
+    ``image``, with ``[b1_eq, s_w1, b2, s_w2]`` in ``vec``.
+
     Args:
         norm_weight: ``[C]`` LayerNorm weight ``gamma``.
         norm_bias: ``[C]`` LayerNorm bias ``beta``, or ``None``.
@@ -278,9 +287,9 @@ def pack_weights(
             and on ``C``.
         kernel_abi: The kernel to lay the weights out for (``"sm90"`` or ``"sm100"``); by default that of the
             weights' CUDA device, and SM90's off one.
-        ab_dtype: Operand dtype for the packed weight image, ``"bf16"`` or ``"e4m3"``. ``"e4m3"`` requires SM90,
-            ``activation="relu"``, ``width % 128 == 0``, and ``width > 128``; unsupported combinations raise
-            ``ValueError``.
+        ab_dtype: Operand dtype for the packed weight image, ``"bf16"`` or ``"e4m3"``. ``"e4m3"`` requires
+            ``activation="relu"`` on SM90 (``width % 128 == 0`` and ``width > 128``) or SM100
+            (``(width, hidden)`` in :data:`._config.E4M3_SHAPES`); unsupported combinations raise ``ValueError``.
     """
     width, hidden = w2.shape
     if kernel_abi is None:
@@ -311,7 +320,7 @@ def pack_weights(
     folded_bias = (bias1 + w1d @ beta).float()
     if ab_dtype == "e4m3":
         if kernel_abi == "sm120":
-            if activation != "relu" or width != 384 or hidden != 768:
+            if not _config.e4m3_supported(width, hidden, activation, kernel_abi):
                 raise ValueError(
                     f"SM120 E4M3 transition pack supports C=384, H=768, activation='relu', kernel_abi='sm120'; "
                     f"got C={width}, H={hidden}, {activation!r}, {kernel_abi!r}"
@@ -329,10 +338,48 @@ def pack_weights(
             image = torch.cat([w1_q.reshape(-1), w2_q.reshape(-1)]).contiguous()
             vec = torch.cat([folded_bias, bias2, s_w1.float(), s_w2.float()]).contiguous()
             return TransitionMlpWNormPack(image, vec, width, hidden, activation, kernel_abi, ab_dtype="e4m3")
+        if kernel_abi == "sm100":
+            if not _config.e4m3_supported(width, hidden, activation, kernel_abi):
+                raise ValueError(
+                    f"the E4M3 fused transition does not support width={width}, hidden={hidden}, "
+                    f"activation={activation!r}, kernel_abi={kernel_abi!r}"
+                )
+            # Checking packed FP32 scale finiteness needs a host sync, which graph capture forbids: decline
+            # under capture so callers fall back to the unfused path rather than capturing non-finite scales.
+            if w2.is_cuda and torch.cuda.is_current_stream_capturing():
+                raise ValueError("the E4M3 fused transition cannot check its FP32 scale range under graph capture")
+            exact = w1d * norm_weight.double()
+            exact = exact - exact.mean(dim=-1, keepdim=True)
+            folded_bias_d = bias1 + w1d @ beta
+            h_bound = exact.norm(dim=-1) * (width**0.5) + folded_bias_d.clamp(min=0.0)
+            s_h = 400.0
+            # Zero out W2 columns for hidden channels that can never activate (h_bound == 0) so dead
+            # channels cannot inflate w2_amax and underflow live weights in E4M3.
+            scale_h = torch.where(h_bound > 0, h_bound / s_h, torch.zeros_like(h_bound))
+            inv_scale_h = torch.where(h_bound > 0, s_h / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
+
+            w1_amax = exact.abs().amax(dim=-1)
+            s_w1 = ((w1_amax / 448.0) * inv_scale_h).float()
+            inv_w1 = torch.where(w1_amax > 0, 448.0 / w1_amax.clamp(min=1e-30), torch.zeros_like(w1_amax))
+            w1_q = (exact * inv_w1[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+            b1_scaled = (folded_bias_d * inv_scale_h).float()
+
+            w2_eff = w2.double() * scale_h[None, :]
+            w2_amax = w2_eff.abs().amax(dim=-1)
+            s_w2 = (w2_amax / 448.0).float()
+            inv_w2 = torch.where(w2_amax > 0, 448.0 / w2_amax.clamp(min=1e-30), torch.zeros_like(w2_amax))
+            w2_q = (w2_eff * inv_w2[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+
+            image_u8 = torch.cat([w1_q.view(torch.uint8).reshape(-1), w2_q.view(torch.uint8).reshape(-1)]).contiguous()
+            image = image_u8.view(_SUPPORTED_DTYPE)
+            vec = torch.cat([b1_scaled, s_w1, bias2, s_w2]).contiguous()
+            if not torch.isfinite(vec).all():
+                raise ValueError("the E4M3 fused transition requires finite FP32 scales and biases")
+            return TransitionMlpWNormPack(image, vec, width, hidden, activation, kernel_abi, ab_dtype="e4m3")
         if kernel_abi != "sm90" or activation != "relu" or width % 128 != 0 or width <= A_REGS_WIDTH.get(activation, 0):
             raise ValueError(
-                f"E4M3 fused transition pack requires SM90 ReLU (width % 128 == 0, width > 128) or SM120 ReLU (384, 768), "
-                f"got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}, hidden={hidden}"
+                f"E4M3 fused transition pack requires SM90 ReLU (width % 128 == 0, width > 128) or SM100/SM120 ReLU "
+                f"(C=384, H=768), got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}, hidden={hidden}"
             )
         exact = w1d * norm_weight.double()
         folded_bias_d = bias1 + w1d @ beta

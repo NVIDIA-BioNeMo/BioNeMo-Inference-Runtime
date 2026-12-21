@@ -136,16 +136,20 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("Hopper E4M3 GEMM requires E4M3 planes on trimul KF K1_2");
     return;
   }
+  if (spec.transposed)
+    throw std::invalid_argument("transposed trimul KF K1 requires Hopper");
   if (config.cubin.kernel_sm == 100 && abi != nullptr && std::strcmp(abi, kSM100LaunchAbi) == 0)
   {
-    if (spec.planes_e4m3 || spec.transposed || spec.gemm_e4m3)
-      throw std::invalid_argument("SM100 trimul KF K1 writes BF16 planes only");
     embedded::SM100LaunchInfo const& sm100 = config.embedded_image->sm100;
     if (!sm100.enabled)
       throw std::invalid_argument("trimul KF K1 CUBIN is missing its Blackwell launch metadata");
     if (spec.kernel_variant < 0 || spec.kernel_variant > 1)
       throw std::invalid_argument("trimul KF K1 CUBIN has an invalid Blackwell variant");
     bool const tiled = spec.kernel_variant == kSM100TiledVariant;
+    if (spec.planes_e4m3 && !tiled)
+      throw std::invalid_argument("Blackwell E4M3 planes require trimul KF K1_B0");
+    if (spec.gemm_e4m3 && (!tiled || !spec.planes_e4m3))
+      throw std::invalid_argument("Blackwell E4M3 GEMM requires E4M3 planes on trimul KF K1_B0");
     if (tiled != (spec.tile.ctas != 0) || (tiled && spec.tile.ctas > 2))
       throw std::invalid_argument("trimul KF K1 CUBIN has an invalid Blackwell tile");
     if (
@@ -156,6 +160,8 @@ void validate_image(KernelConfig const& config)
       throw std::invalid_argument("trimul KF K1 CUBIN is missing its a/b store TMA metadata");
     return;
   }
+  if (spec.planes_e4m3 || spec.gemm_e4m3)
+    throw std::invalid_argument("E4M3 trimul KF K1 requires Hopper or SM100");
   if (config.cubin.kernel_sm == 120 && abi != nullptr && std::strcmp(abi, kSM120LaunchAbi) == 0)
   {
     auto const& launch = config.embedded_image->sm100;
@@ -301,7 +307,7 @@ void launch_k1(
   if (!pingpong)
   {
     TmaTensorSource const w_gate_source = matrix_source(params.w_gate_in.data, 2 * D, C);
-    encode_tma_descriptor(device_params.w_gate_tma, metadata.w_gate, expected_dtype, w_gate_source, "w_gate_in");
+    encode_tma_descriptor(device_params.w_gate_tma, metadata.w_gate, weight_dtype, w_gate_source, "w_gate_in");
     finalize_sm90_tma_atom(device_params.w_gate_tma, sm90_tma_operation_tag(w_gate_source));
   }
   if (spec.padded)
@@ -408,6 +414,8 @@ void launch_k1_blackwell(
   std::int64_t const nn = checked_mul(n, n, "trimul KF K1 rows");
   std::int64_t const rows = checked_mul(nb, nn, "trimul KF K1 rows");
   std::int64_t const pitch = ab_pitch(n, spec.padded);
+  if (spec.planes_e4m3 && pitch % 16 != 0)
+    throw std::invalid_argument("trimul KF K1 E4M3 plane pitch must be a multiple of 16");
   std::int64_t const ab_positions = checked_mul(n, pitch, "trimul KF K1 a/b");
   std::int64_t const plane = checked_mul(pitch, pitch, "trimul KF K1 a/b");
   std::int64_t const ab_elements = checked_mul(nb, checked_mul(D, plane, "trimul KF K1 a/b"), "trimul KF K1 a/b");
@@ -442,8 +450,9 @@ void launch_k1_blackwell(
   }
 
   CUtensorMapDataType const expected_dtype = tma_data_type(true);
-  CUtensorMapDataType const plane_dtype = (sm120 && spec.planes_e4m3) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
-  CUtensorMapDataType const weight_dtype = (sm120 && spec.planes_e4m3) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
+  CUtensorMapDataType const plane_dtype = spec.planes_e4m3 ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
+  CUtensorMapDataType const weight_dtype
+    = (spec.gemm_e4m3 || (sm120 && spec.planes_e4m3)) ? CU_TENSOR_MAP_DATA_TYPE_UINT8 : expected_dtype;
   abi::BlackwellParams device_params{};
   auto const encode = [&](
                         CUtensorMap& descriptor,

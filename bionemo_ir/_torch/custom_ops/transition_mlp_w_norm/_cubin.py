@@ -62,15 +62,28 @@ class TransitionMlpWNormCubinExecutable(CuTeDSLKernelLibraryExecutable):
         persistent: bool = False,
         ab_e4m3: bool = False,
     ) -> None:
+        """Bind a packaged fused-transition CUBIN executable.
+
+        Args:
+            kernel_library: Embedded CUBIN library module.
+            launcher: Fused-transition launcher namespace from ``kernel_library``.
+            target_sm: Target compute capability (e.g. ``90``, ``100``, ``103``, ``107``, ``120``).
+            width: Feature width ``C``.
+            hidden: Hidden width ``H``.
+            activation: Activation mode (``"relu"`` or ``"silu_gate"``).
+            persistent: Whether to bind the persistent split-1 image instead of the multi-layout image.
+            ab_e4m3: Select the E4M3 image, which expects E4M3-packed ``image`` and scale-bearing ``vec`` operands.
+        """
         activations = getattr(launcher, "Activation", None)
         if target_sm == 120:
             abi_attribute, expected_abi = "SM120_LAUNCH_ABI", SM120_LAUNCH_ABI
         elif target_sm in (100, 103, 107):
             abi_attribute, expected_abi = "SM100_LAUNCH_ABI", SM100_LAUNCH_ABI
-            if activation == "silu_gate" and width <= 128:
-                abi_attribute, expected_abi = "SM100_OUTPUT_LAUNCH_ABI", SM100_OUTPUT_LAUNCH_ABI
-            if f16_gemm2(width, activation, "sm100"):
-                abi_attribute, expected_abi = "SM100_F16_LAUNCH_ABI", SM100_F16_LAUNCH_ABI
+            if not ab_e4m3:
+                if activation == "silu_gate" and width <= 128:
+                    abi_attribute, expected_abi = "SM100_OUTPUT_LAUNCH_ABI", SM100_OUTPUT_LAUNCH_ABI
+                if f16_gemm2(width, activation, "sm100"):
+                    abi_attribute, expected_abi = "SM100_F16_LAUNCH_ABI", SM100_F16_LAUNCH_ABI
         else:
             abi_attribute, expected_abi = "LAUNCH_ABI", LAUNCH_ABI
         if activations is None or getattr(launcher, abi_attribute, None) != expected_abi:

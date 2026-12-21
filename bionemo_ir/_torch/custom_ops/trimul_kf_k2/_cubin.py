@@ -173,6 +173,8 @@ class TrimulKFK2Sm100CubinExecutable(_DenseK2CubinExecutable):
         self, kernel_library: ModuleType, launcher: Any, target_sm: int, outgoing: bool, tile: TrimulKFK2Sm100Tile
     ) -> None:
         pair = tile.kernel_variant != "K2_B0" or tile.tile_m == 256
+        scaled = tile.ab_dtype == "e4m3"
+        operands = {"ab_e4m3": True} if scaled else {}
         try:
             config = launcher.make_kernel_config(
                 target_sm,
@@ -187,12 +189,13 @@ class TrimulKFK2Sm100CubinExecutable(_DenseK2CubinExecutable):
                 cluster_n=1 if tile.kernel_variant == "K2_B2" else tile.cluster_n,
                 clc=bool(tile.clc),
                 tail_w=tile.tail_w,
+                **operands,
             )
         except (RuntimeError, TypeError, ValueError) as error:
             raise CuTeDSLKernelVariantUnavailable(
                 f"No trimul KF K2 CUBIN for SM{target_sm}, outgoing={outgoing}, {tile}"
             ) from error
-        super().__init__(kernel_library, launcher, config)
+        super().__init__(kernel_library, launcher, config, scaled=scaled)
 
 
 class TrimulKFK2Sm120CubinExecutable(_DenseK2CubinExecutable):

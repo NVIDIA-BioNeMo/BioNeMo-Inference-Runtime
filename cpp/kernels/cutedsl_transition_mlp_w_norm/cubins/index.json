@@ -1,11 +1,11 @@
 {
-  "compile_fingerprint": "484684542ed46624b276dc025aac929b7c7f092005baad2a989a283239df2ba5",
+  "compile_fingerprint": "f9bfd849290f97010c61d08448bdf3b3364882077570b9c9f2f7878c2079e2a9",
   "family": "transition_mlp_w_norm",
   "format": "bioir-cubin-pack-v2",
   "packs": {
     "sm_100a": {
-      "sha256": "eec1fbdf92e2de57cd60739e7516c11dc72c5e9f9e282313ae8b5af6c3b910e5",
-      "size": 263244
+      "sha256": "2c73d02c4a15e8b6b23e4ac0552e0c6fbc217869f85abd7271bda85c332d1a58",
+      "size": 305288
     },
     "sm_103a": {
       "sha256": "393378e75eecc10901981c27a6015528c4b0f7b15940c87bf34b083b4a599a46",
@@ -39,8 +39,8 @@
       "size": 13281
     },
     "3": {
-      "sha256": "fefb009ccfbe1a41256378f9a3aa3edd5bfe5256a9c2e06bc49cb53b98bb03c8",
-      "size": 19767
+      "sha256": "338597c3ec2093edd83f01f5d808fb5e070844dd3dd32b7dff3a317f8ba32d39",
+      "size": 22041
     },
     "4": {
       "sha256": "07903a1a7880f01b3dea4f9fa71f9dc1ea086adf88366baa00a4983a1a722f62",
@@ -63,8 +63,8 @@
       "size": 15977
     },
     "9": {
-      "sha256": "1c4213ed823b784a01da4e73d8062977da9a40c47ba595b5a199e3ac7a0cd371",
-      "size": 15259
+      "sha256": "8d501bda23eff564e94962d67f7fd78c59df2ffc7fe0c8d80355c2b50a8d9d5a",
+      "size": 15790
     },
     "a": {
       "sha256": "258be023d0d67d68a30332d2c3ff61a6b2132be8a2c55569e90c6b92b07af70c",
@@ -75,8 +75,8 @@
       "size": 23837
     },
     "c": {
-      "sha256": "63c9c186e7f8a2781134f30ae982abc2eb7830228c3623bab9a532f311f1c083",
-      "size": 19693
+      "sha256": "ddc41c44280805a035c6c4b856846ef9723b4a4a6441a8c5f0fe0268f542e499",
+      "size": 20224
     },
     "d": {
       "sha256": "83cb80921a7f72a46ac85db6351b8153fc707372bb3e1d9a2164a6c176399126",
@@ -87,8 +87,8 @@
       "size": 27459
     },
     "f": {
-      "sha256": "465b07e7078ad8e4995eaf7ff747b668ff2de730f0d8aa1352bda4e594633554",
-      "size": 35865
+      "sha256": "689dfdc821b7800df90c6e70036d307e7ec970d5cf45cff43b90304a70b4c7b2",
+      "size": 38136
     }
   },
   "toolchain": {

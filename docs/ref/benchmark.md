@@ -24,10 +24,10 @@ and 1.61x–3.82x on GB10. Figures below 1.00x are printed rather than dropped.
 
 On GB10, OSS `torch.compile` leads on the largest OpenFold2 multimer input
 (1,734 residues, 0.97x, while BioIR leads eager at 1.07x), and OSS eager edges
-ahead on six medium-to-long Protenix inputs (766 residues at 0.98x and
+ahead on six medium-to-long Protenix-v2 inputs (766 residues at 0.98x and
 1,142–1,734 residues at 0.98x–0.99x). Margins narrow with length on GB10, so
 check long inputs there before quoting a single overall geomean.
-OpenFold3 and Protenix run BioIR's 0.3.0 default `frame_reuse_period="auto"`
+OpenFold3 and Protenix-v2 run BioIR's 0.3.0 default `frame_reuse_period="auto"`
 (period 4 in the churn-free tail at 200 steps), while Boltz-2 runs exact
 (`frame_reuse_period=0`); the accuracy tables below show lDDT stays matched to
 the OSS baselines on matched sample sets across all models, as does DockQ
@@ -69,7 +69,7 @@ a single geomean.
 - [Boltz-2](#boltz-2)
 - [OpenFold3](#openfold3)
 - [OpenFold2 / AlphaFold2](#openfold2--alphafold2)
-- [Protenix](#protenix)
+- [Protenix-v2](#protenix-v2)
 - [RFProteína](#rfproteína)
 - [Reproducing](#reproducing)
 
@@ -113,8 +113,8 @@ Three backends fold the same inputs on the same GPU in the same container
 | OSS PyTorch eager | The reference implementation, unmodified                                   |
 
 Each OSS baseline runs its own inference script: eager always, plus
-`torch.compile` when it passes a dynamic-shape probe. Protenix has no compile
-path, so its compile column stays empty.
+`torch.compile` when it passes a dynamic-shape probe. Protenix-v2 has no
+compile path, so its compile column stays empty.
 
 ### Units
 
@@ -520,7 +520,7 @@ means it allocates more.
 Each cell is `BioIR / OSS torch.compile / OSS PyTorch eager`. lDDT covers every
 sample, and DockQ covers all four multimer interfaces.
 
-## Protenix
+## Protenix-v2
 
 | GPU            | vs OSS torch.compile | vs OSS PyTorch eager | &lt;512 res | 512-1024 res | &gt;1024 res | n  |
 | -------------- | -------------------- | -------------------- | ----------- | ------------ | ------------ | -- |
@@ -541,7 +541,7 @@ sample, and DockQ covers all four multimer interfaces.
 | `rtxpro6000ws` | —                    | 4.48x                | — / 7.15x   | — / 3.56x    | — / 3.36x    | 17 |
 | `gb10`         | —                    | 1.30x                | — / 2.04x   | — / 1.03x    | — / 0.98x    | 17 |
 
-Bucket cells are `OSS torch.compile / OSS PyTorch eager`. Protenix has no
+Bucket cells are `OSS torch.compile / OSS PyTorch eager`. Protenix-v2 has no
 `torch.compile` path. Below 1.00x means the baseline was faster.
 
 ### Forward Latency
@@ -713,7 +713,7 @@ distributional rather than a per-sample score.
 These numbers come from BioIR `0.3.0` on one GPU with public inputs and
 upstream baselines at pinned tags.
 
-- **Folding models (Boltz-2, OpenFold3, OpenFold2 / AlphaFold2, Protenix).**
+- **Folding models (Boltz-2, OpenFold3, OpenFold2 / AlphaFold2, Protenix-v2).**
   The procedure lives in the
   [`bench-perf-oss`](../../skills/bench-perf-oss/SKILL.md) agent skill — point
   an agent at it rather than following steps by hand. It installs BioIR and

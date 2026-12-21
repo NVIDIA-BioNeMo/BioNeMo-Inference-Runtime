@@ -21,14 +21,15 @@ prediction models — from FASTA/MSA to PDB/mmCIF.
 
 ## News
 
-- **2026-12-17 — BioIR 0.3.0**: Up to **17.8x** folding speedup over OSS
-  PyTorch on Blackwell (`GB300`: `17.8x` OpenFold2 monomer, `16.8x` OpenFold3,
-  `10.6x` Boltz-2, `9.7x` Protenix, and `10.2x` RFProteína vs. eager; up to
-  `17.8x` vs. `torch.compile`) and **1.60x–1.89x** lower BioIR latency on
-  `GB300` vs. `H100` (with up to **13.7x** speedup on `H100`). Ships Blackwell
-  transition optimizations, default `frame_reuse_period="auto"` on OpenFold3
-  and Protenix, and model-only base install (`bionemo-ir`) with
-  `bionemo-ir[all]` for full pipelines
+- **2026-12-17 — BioIR 0.3.0**: Up to **17.75x** folding speedup over OSS
+  PyTorch eager and **17.84x** over `torch.compile` on Blackwell (`GB300`:
+  `17.75x` OpenFold2 monomer, `16.81x` OpenFold3, `10.60x` Boltz-2, `9.70x`
+  Protenix-v2, and `9.25x` OpenFold2 multimer vs. eager; `10.18x` on RFProteína
+  design vs. eager), plus **1.60x–1.89x** lower BioIR latency on `GB300` vs.
+  `H100` (up to **13.73x** vs. `torch.compile` and **13.51x** vs. eager on
+  `H100`). Ships Blackwell transition optimizations, default
+  `frame_reuse_period="auto"` on OpenFold3 and Protenix-v2, and model-only base
+  install (`bionemo-ir`) with `bionemo-ir[all]` for full pipelines
   ([Changelog](CHANGELOG.md), [Benchmarks](docs/ref/benchmark.md)).
 - **2026-11-19 — BioIR 0.2.2**: Refactored RFProteína into a standalone
   numerical engine with selectable `eager`, `compile`, and `bioir` backends
@@ -89,7 +90,8 @@ BioIR runs on the Ampere, Ada Lovelace, Hopper, Blackwell, and Vera Rubin GPUs
 listed in the [support matrix](docs/ref/support-matrix.md#gpus). That page also
 shows which fused kernels apply to each architecture. The
 [Benchmarks](docs/ref/benchmark.md) page reports measured speedup, peak memory,
-and accuracy for H200, H100, A100, L40S, GB200, and GB300.
+and accuracy across sixteen GPUs, including the six qualified for this release
+(H200, H100, A100, L40S, GB200, and GB300).
 
 ### Install
 
@@ -216,9 +218,9 @@ every listed template.
   model's trunk recycle, diffusion step, and confidence Pairformer (OpenFold2:
   trunk recycle only) for inputs up to 1024 tokens, or 2048 for the diffusion
   step on GPUs with at least 64 GiB; larger inputs run those regions eagerly.
-  OpenFold3 and Protenix use BioIR's default `frame_reuse_period="auto"`, while
-  Boltz-2 runs exact (`frame_reuse_period=0`). The results below were measured
-  2026-12-16 on BioIR 0.3.0.
+  OpenFold3 and Protenix-v2 use BioIR's default `frame_reuse_period="auto"`,
+  while Boltz-2 runs exact (`frame_reuse_period=0`). The results below were
+  measured 2026-12-16 on BioIR 0.3.0.
 - OSS runs its own inference script: eager always, plus `torch.compile` when it
   passes a dynamic-shape probe.
 - Runtime knobs match on both sides — 200 sampling steps, 3 or 5 diffusion
@@ -238,11 +240,11 @@ every listed template.
 | OpenFold3                       | 7.94x / 11.15x  | 7.34x / 10.48x  | 9.88x / 13.61x  | 11.80x / 15.16x | 12.40x / 16.81x |
 | OpenFold2 / AlphaFold2 monomer  | 13.73x / 13.51x | 12.56x / 12.80x | 13.10x / 14.12x | 16.43x / 16.51x | 17.84x / 17.75x |
 | OpenFold2 / AlphaFold2 multimer | 6.06x / 6.99x   | 5.84x / 6.85x   | 6.52x / 7.93x   | 6.98x / 8.36x   | 7.72x / 9.25x   |
-| Protenix                        | — / 6.62x       | — / 6.05x       | — / 7.17x       | — / 8.57x       | — / 9.70x       |
+| Protenix-v2                     | — / 6.62x       | — / 6.05x       | — / 7.17x       | — / 8.57x       | — / 9.70x       |
 
 Geomean speedup, `vs OSS torch.compile / vs OSS PyTorch eager`; above 1 favors
-BioIR. Protenix has no `torch.compile` path. All sixteen GPUs (including A100,
-Ada, B300, Blackwell workstation/server, GB10, and Vera Rubin), per-model
+BioIR. Protenix-v2 has no `torch.compile` path. All sixteen GPUs (including
+A100, Ada, B300, Blackwell workstation/server, GB10, and Vera Rubin), per-model
 latency, accuracy and peak memory, RFProteína results, and how to reproduce any
 of it: [`docs/ref/benchmark.md`](docs/ref/benchmark.md).
 

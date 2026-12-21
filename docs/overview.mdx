@@ -10,14 +10,15 @@ layout: overview
 
 ## News
 
-- **2026-12-17 — BioIR 0.3.0**: Up to **17.8x** folding speedup over OSS
-  PyTorch on Blackwell (`GB300`: `17.8x` OpenFold2 monomer, `16.8x` OpenFold3,
-  `10.6x` Boltz-2, `9.7x` Protenix, and `10.2x` RFProteína vs. eager; up to
-  `17.8x` vs. `torch.compile`) and **1.60x–1.89x** lower BioIR latency on
-  `GB300` vs. `H100` (with up to **13.7x** speedup on `H100`). Ships Blackwell
-  transition optimizations, default `frame_reuse_period="auto"` on OpenFold3
-  and Protenix, and model-only base install (`bionemo-ir`) with
-  `bionemo-ir[all]` for full pipelines
+- **2026-12-17 — BioIR 0.3.0**: Up to **17.75x** folding speedup over OSS
+  PyTorch eager and **17.84x** over `torch.compile` on Blackwell (`GB300`:
+  `17.75x` OpenFold2 monomer, `16.81x` OpenFold3, `10.60x` Boltz-2, `9.70x`
+  Protenix-v2, and `9.25x` OpenFold2 multimer vs. eager; `10.18x` on RFProteína
+  design vs. eager), plus **1.60x–1.89x** lower BioIR latency on `GB300` vs.
+  `H100` (up to **13.73x** vs. `torch.compile` and **13.51x** vs. eager on
+  `H100`). Ships Blackwell transition optimizations, default
+  `frame_reuse_period="auto"` on OpenFold3 and Protenix-v2, and model-only base
+  install (`bionemo-ir`) with `bionemo-ir[all]` for full pipelines
   ([Release Notes](release-notes/index.md), [Benchmarks](ref/benchmark.md)).
 - **2026-11-19 — BioIR 0.2.2**: Refactored RFProteína into a standalone
   numerical engine with selectable `eager`, `compile`, and `bioir` backends

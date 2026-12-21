@@ -45,7 +45,7 @@ MAX_ROWS = 2**31 - 257
 #: kernel's ``TILING`` holds them; W1 takes as many slots per chunk for each of its row blocks.
 IMAGE_LAYOUT = {
     "relu": {384: (64, 2), 256: (128, 4), 128: (128, 1), 64: (64, 1)},
-    "silu_gate": {256: (64, 2), 128: (128, 1), 64: (64, 1)},
+    "silu_gate": {512: (64, 2), 256: (64, 2), 128: (128, 1), 64: (64, 1)},
 }
 #: W1 row blocks per hidden unit, per activation: SwiGLU's ``value`` rows, then its ``gate`` rows.
 _W1_BLOCKS = {"relu": 1, "silu_gate": 2}
@@ -128,12 +128,23 @@ def _weight_image(w1_rows: torch.Tensor, w2: torch.Tensor, activation: str) -> t
     chunks, w1_slots = hidden // hidden_chunk, blocks * w2_slots
     if width <= A_REGS_WIDTH.get(activation, 0):
         w1_rows = w1_rows[:, _a_fragment_order(width, w1_rows.device)]
-    w1_chunks = (
-        w1_rows.view(blocks, chunks, hidden_chunk, width)
-        .transpose(0, 1)
-        .reshape(chunks, blocks * hidden_chunk, w1_slots, width // w1_slots)
-        .transpose(1, 2)
-    )
+    if activation == "silu_gate" and width == 512:
+        # 2-WG split-N/split-H: each warpgroup owns half of a hidden chunk's value and gate rows
+        # ([val_0..31, gate_0..31] for WG0, then [val_32..63, gate_32..63] for WG1) so each warpgroup reads a
+        # contiguous 64-row half of every W1 slot with zero redundant GEMM 1 compute.
+        w1_chunks = (
+            w1_rows.view(blocks, chunks, 2, hidden_chunk // 2, width)
+            .permute(1, 2, 0, 3, 4)
+            .reshape(chunks, blocks * hidden_chunk, w1_slots, width // w1_slots)
+            .transpose(1, 2)
+        )
+    else:
+        w1_chunks = (
+            w1_rows.view(blocks, chunks, hidden_chunk, width)
+            .transpose(0, 1)
+            .reshape(chunks, blocks * hidden_chunk, w1_slots, width // w1_slots)
+            .transpose(1, 2)
+        )
     channels = _permuted_channel(torch.arange(width, device=w2.device))
     w2_chunks = w2[channels].view(width, chunks, w2_slots, hidden_chunk // w2_slots).permute(1, 2, 0, 3)
     return torch.cat([_kmajor_slabs(w1_chunks), _kmajor_slabs(w2_chunks)], dim=1).reshape(-1).contiguous()

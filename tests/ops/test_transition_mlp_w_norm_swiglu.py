@@ -30,7 +30,7 @@ _requires_source = pytest.mark.skipif(not source_module_available(_SOURCE), reas
 EPS = 1e-5
 ATOL, RTOL = 5e-2, 2e-2  # tests/ops/test_transition_mlp.py's tolerance
 # (C, H) of every SwiGLU transition in scope; each runs on pair maps and on flat rows
-SHAPES = [(128, 512), (256, 1024), (64, 256), (64, 128), (128, 256), (256, 512)]
+SHAPES = [(128, 512), (256, 1024), (512, 2048), (64, 256), (64, 128), (128, 256), (256, 512), (512, 1024)]
 _EXE = {}
 
 
@@ -85,7 +85,7 @@ def _launch(z, mask, pack, out, n_valid, residual, layout=None, persistent=False
 
     width = z.shape[-1]
     batch, tokens = (1, 1) if n_valid is None else (z.shape[0], z.shape[1])
-    tile_wgs, split = layout or (_source.launch_geometry(width, pack.hidden, "silu_gate")["tile_m"] // 64, 1)
+    tile_wgs, split = layout or (_source.launch_geometry(width, pack.hidden, "silu_gate")["num_threads"] // 128, 1)
     launch_compiled_kernel(
         _compiled(width, pack.hidden, persistent),
         *(z.view(-1), 0 if mask is None else mask.data_ptr(), pack.image, pack.vec, out.view(-1)),

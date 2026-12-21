@@ -42,7 +42,7 @@ WIDTHS = (128, 256, 512)
 CHANNELS = 128
 SUPPORTED_SMS = (80, 86, 89, 90, 120)
 # The channels a STREAMED_WIDTHS layer projects to.
-STREAMED_CHANNELS = (256, 768)
+STREAMED_CHANNELS = (256, 512, 768)
 # Both kernels read the contiguous heads-inner output in slabs of this many
 # channels, so they see H*D / SLAB heads of SLAB channels whatever the split.
 SLAB = 64

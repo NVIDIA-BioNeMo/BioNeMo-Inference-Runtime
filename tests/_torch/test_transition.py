@@ -289,6 +289,9 @@ class _CountingKernel:
         self.calls += 1
         return self.op.launch(*args, **kwargs)
 
+    def __getattr__(self, name: str):
+        return getattr(self.op, name)
+
 
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("normalize", [False, True])

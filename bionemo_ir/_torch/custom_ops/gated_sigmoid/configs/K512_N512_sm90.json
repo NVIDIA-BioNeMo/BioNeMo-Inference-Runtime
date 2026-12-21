@@ -1,0 +1,38 @@
+{
+  "kernel_abi": "sm90",
+  "configs": {
+    "0": {
+      "kernel_abi": "sm80",
+      "m_block_size": 32,
+      "n_block_size": 32,
+      "k_block_size": 64,
+      "num_stages": 4,
+      "atom_layout_mnk": [2, 2, 1],
+      "raster_factor": 1
+    },
+    "257": {
+      "n_block_size": 32,
+      "k_block_size": 64,
+      "num_stages": 6,
+      "unroll": 2
+    },
+    "769": {
+      "n_block_size": 32,
+      "k_block_size": 64,
+      "num_stages": 5,
+      "unroll": 2
+    },
+    "1025": {
+      "n_block_size": 32,
+      "k_block_size": 64,
+      "num_stages": 4,
+      "unroll": 1
+    },
+    "2049": {
+      "n_block_size": 128,
+      "k_block_size": 64,
+      "num_stages": 3,
+      "unroll": 2
+    }
+  }
+}

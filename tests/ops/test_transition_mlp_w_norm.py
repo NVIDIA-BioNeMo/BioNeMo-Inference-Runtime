@@ -56,7 +56,7 @@ def _full_tile_wgs(width, hidden, activation="relu"):
     """The persistent launch's warpgroups per row tile: all of the kernel's."""
     from bionemo_ir._torch.custom_ops.transition_mlp_w_norm import _source
 
-    return _source.launch_geometry(width, hidden, activation)["tile_m"] // 64
+    return _source.launch_geometry(width, hidden, activation)["num_threads"] // 128
 
 
 def _params(seed=0):

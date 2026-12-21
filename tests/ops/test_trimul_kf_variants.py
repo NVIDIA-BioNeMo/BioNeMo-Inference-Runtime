@@ -87,7 +87,7 @@ def _k1(problem: dict, layout: str | None = None) -> k1.TrimulKFK1Output:
     fold_in, _ = _folds(problem)
     if layout is None:
         return op1(x, problem["seqlen"], fold_in, _EPS)
-    # Direct backend calls bypass the op's choice of plane dtype from the fold.
+    # Direct backend calls bypass the op's choice of plane dtype and GEMM precision from the fold.
     selection = op1.select(x.shape[1])._replace(
         ab_layout=layout, ab_dtype=fold_in.ab_dtype, gemm_e4m3=fold_in.gemm_e4m3
     )
@@ -194,7 +194,7 @@ def test_k1_layout_rules():
 #: padding one at 2 M - S pad from M up). The D=256 bundles (C=256 and C=384) pad from 496: from N = 504 the padded
 #: planes (and, where N % 64 >= 56, the pitched product K2 writes on them) speed the whole chain up over both
 #: directions; at N = 488 and below, K2's dynamic schedule runs the dense planes faster.
-_K1_PAD_FROM = {(32, 32): 512, (64, 64): 512, (128, 128): 512, (256, 256): 496, (384, 256): 496}
+_K1_PAD_FROM = {(32, 32): 512, (64, 64): 512, (128, 128): 512, (256, 256): 496, (384, 256): 496, (512, 512): 496}
 
 
 def test_shipped_k1_bundles_pad_where_their_anchors_say():
@@ -227,7 +227,7 @@ def test_k2_tile_lists_take_the_tile_that_pads_n_least():
 #: adds cluster_m 1 tiles for 513-988 tokens (RFD4 and Protenix): two more outgoing, one more incoming, and a 240-wide
 #: dynamic tile from 989 tokens. D=128 runs dynamic 192/224/240/256 tiles and a K2_2 192 pair from 433 to 1888 tokens
 #: beside the static tiles of its other anchors: nine outgoing, seven incoming.
-_K2_TILE_BUDGET = {128: (9, 7), 256: (7, 5)}
+_K2_TILE_BUDGET = {128: (9, 7), 256: (7, 5), 512: (7, 6)}
 
 
 @pytest.mark.parametrize("D", sorted(k2_config.shipped_widths(90)))

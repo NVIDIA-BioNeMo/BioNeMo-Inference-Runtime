@@ -534,3 +534,98 @@ def test_unfused_residual_matches_separate_add(
         assert actual.data_ptr() == residual.data_ptr()
     else:
         assert torch.equal(residual, x)
+
+
+@pytest.mark.parametrize("node_type", NODE_TYPES, ids=lambda t: t.name.lower())
+@pytest.mark.parametrize(("num_heads", "head_dim"), [(8, 64), (16, 32)], ids=["H8_D64", "H16_D32"])
+@pytest.mark.parametrize("inplace", [False, True], ids=["out_of_place", "inplace"])
+@pytest.mark.parametrize("bias", [False, True], ids=["nobias", "bias"])
+@pytest.mark.parametrize("seq_len", [16, 25, 65], ids=["R256_tiled", "R625_tiled_tail", "R4225_streamed_tail"])
+def test_opendde_c512_epilogue_matches_separate_residual_add(
+    monkeypatch: pytest.MonkeyPatch,
+    node_type: TriangleAttentionNodeType,
+    num_heads: int,
+    head_dim: int,
+    inplace: bool,
+    bias: bool,
+    seq_len: int,
+) -> None:
+    """OpenDDE v2 C=512 epilogue covers both H=8,D=64 and H=16,D=32 across SM80 tiled and SM90 streamed anchors."""
+    if "source" not in MODES:
+        pytest.skip("compiles H8_D64_C512 from source")
+    major, minor = torch.cuda.get_device_capability()
+    if major * 10 + minor != 90:
+        pytest.skip("H8_D64_C512_sm90.json targets SM90")
+    node = _fused_node(node_type, channels=512, num_heads=num_heads, head_dim=head_dim, bias=bias)
+    calls = _count_o_proj_calls(node)
+    x, mask = _inputs(1, seq_len, torch.bfloat16, channels=512)
+    with torch.inference_mode():
+        expected = x + node(x, mask)
+        calls.clear()
+        actual = run_cutedsl_test_mode(
+            "source",
+            monkeypatch,
+            epilogue_cutedsl.AttnEpilogueCuTe,
+            epilogue_cutedsl,
+            lambda: node(x.clone(), mask, residual=True, inplace_residual=inplace),
+        )
+        residual = x.clone()
+        stored = node(residual, mask, residual=True, inplace_residual=inplace)
+
+    assert not calls
+    torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
+    assert torch.equal(stored, actual)
+    if inplace:
+        assert stored.data_ptr() == residual.data_ptr()
+    else:
+        assert torch.equal(residual, x)
+
+
+@pytest.mark.parametrize(("num_heads", "head_dim"), [(8, 64), (16, 32)], ids=["H8_D64", "H16_D32"])
+@pytest.mark.parametrize("rows", [512, 8192], ids=["tiled_R512", "streamed_R8192"])
+def test_opendde_c512_epilogue_cuda_graph_replay(num_heads: int, head_dim: int, rows: int) -> None:
+    """Captured H8_D64_C512 SM80-tiled and SM90-streamed anchors replay bitwise-identically to eager."""
+    if "source" not in MODES:
+        pytest.skip("compiles H8_D64_C512 from source")
+    major, minor = torch.cuda.get_device_capability()
+    if major * 10 + minor != 90:
+        pytest.skip("H8_D64_C512_sm90.json targets SM90")
+    op = get_attn_epilogue_op(torch.bfloat16, num_heads, head_dim, 512, has_bias=True, has_residual=True)
+    assert op is not None
+    expected_abi, expected_variant = ("sm80", "tiled") if rows <= 2048 else ("sm90", "streamed")
+    assert rows in op._anchors, f"expected anchor R={rows} ({expected_abi}/{expected_variant}) in {op._anchors}"
+    tuning = op._backends[rows]._tuning()
+    assert tuning is not None
+    assert (tuning.kernel_abi, tuning.kernel_variant) == (expected_abi, expected_variant)
+    width = num_heads * head_dim
+
+    def make_operands(seed: int) -> tuple[torch.Tensor, ...]:
+        g = torch.Generator(device="cuda").manual_seed(seed)
+        mha_o = torch.randn(rows, 1, num_heads, head_dim, device="cuda", dtype=torch.bfloat16, generator=g)
+        gate = torch.randn(1, rows, 1, width, device="cuda", dtype=torch.bfloat16, generator=g)
+        weight = (torch.randn(512, width, device="cuda", generator=g) * width**-0.5).to(torch.bfloat16)
+        bias = (torch.randn(512, device="cuda", generator=g) * 0.1).to(torch.bfloat16)
+        residual = torch.randn(1, rows, 1, 512, device="cuda", dtype=torch.bfloat16, generator=g)
+        return mha_o, gate, weight, bias, residual
+
+    mha_o, gate, weight, bias, residual = make_operands(0)
+    static_mha, static_gate, static_res = mha_o.clone(), gate.clone(), residual.clone()
+    static_out = torch.empty_like(residual)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.inference_mode(), torch.cuda.stream(stream):
+        op(static_mha, static_gate, weight, static_res, static_out, bias=bias)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.inference_mode(), torch.cuda.graph(graph, stream=stream):
+        op(static_mha, static_gate, weight, static_res, static_out, bias=bias)
+
+    for seed in (1, 2):
+        mha_i, gate_i, _, _, res_i = make_operands(seed)
+        static_mha.copy_(mha_i)
+        static_gate.copy_(gate_i)
+        static_res.copy_(res_i)
+        graph.replay()
+        with torch.inference_mode():
+            eager = op(mha_i, gate_i, weight, res_i, torch.empty_like(res_i), bias=bias)
+        torch.testing.assert_close(static_out, eager, rtol=0, atol=0)

@@ -354,7 +354,7 @@ def test_sm100_and_sm103_bundles_are_identical():
 
 def test_sm90_selection_is_unchanged():
     """The parser the ABIs share still reads every SM90 bundle's anchors and product layout rules as written."""
-    assert k3_config.shipped_shapes(90) == set(_VARIANTS)
+    assert k3_config.shipped_shapes(90) == set(_VARIANTS) | {(512, 512)}
     for C, D in _VARIANTS:
         configs = json.loads((k3_config.CONFIGS_DIR / f"C{C}_D{D}_sm90.json").read_text())["configs"]
         buckets = {int(key.removeprefix("S=")): entry for key, entry in configs.items()}

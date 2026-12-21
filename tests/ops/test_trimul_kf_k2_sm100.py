@@ -137,7 +137,7 @@ def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
             }
             assert bf16_100 == k2_config.anchors(103, D, outgoing)
             assert all(isinstance(tile, _T) for tile in _shipped(100, D, outgoing))
-    assert k2_config.shipped_widths(90) == frozenset(_WIDTHS)
+    assert k2_config.shipped_widths(90) == frozenset(_WIDTHS) | {512}
     assert all(isinstance(tile, k2_config.TrimulKFK2Tile) for tile in _shipped(90, 128, True))
 
 

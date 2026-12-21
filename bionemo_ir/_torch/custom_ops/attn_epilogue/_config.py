@@ -58,7 +58,7 @@ OUTPUT_GATE_WIDTHS = (128, 256)
 # SM90 kernel, or for few rows the channel-tiled SM80 one, with any head split
 # of these H*D. SM80, SM86 and SM89 take the channel-tiled kernel at every
 # size.
-STREAMED_WIDTHS = (256, 768)
+STREAMED_WIDTHS = (256, 512, 768)
 # Token transformers that add the residual themselves, after a gate of their
 # own, take an epilogue that writes the bare projection.
 NO_RESIDUAL_WIDTHS = (768,)

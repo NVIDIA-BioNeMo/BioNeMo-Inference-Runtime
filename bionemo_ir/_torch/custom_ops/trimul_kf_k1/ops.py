@@ -357,11 +357,15 @@ class TrimulKFK1Op:
                 selection = selection._replace(ab_layout="dense")
             if selection.ab_dtype == "e4m3":
                 layout = selection.planes(n, "e4m3", transpose_ab).ab_layout
-                if self.allow_e4m3 and self.backend.supports(
-                    self.C, self.D, variant, layout, tile, "e4m3", gemm_e4m3=True
+                if (
+                    self.allow_e4m3
+                    and selection.gemm_e4m3
+                    and self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3", gemm_e4m3=True)
                 ):
                     selection = selection._replace(gemm_e4m3=True)
-                elif not self.allow_e4m3 or not self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3"):
+                elif self.allow_e4m3 and self.backend.supports(self.C, self.D, variant, layout, tile, "e4m3"):
+                    selection = selection._replace(gemm_e4m3=False)
+                else:
                     selection = selection._replace(ab_dtype="bf16", gemm_e4m3=False)
             self._selections[key] = selection
         return selection

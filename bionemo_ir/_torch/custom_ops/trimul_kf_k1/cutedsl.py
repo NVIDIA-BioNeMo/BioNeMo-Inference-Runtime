@@ -43,6 +43,7 @@ from ._config import (
     TrimulKFK1Tile,
     ab_dtypes,
     anchors,
+    gemm_e4m3_flags,
     layout_rules,
     select,
     tiles,
@@ -156,13 +157,14 @@ class TrimulKFK1CuTe(CuteKernelCache):
         if self.kernel_abi != "sm100" or C < 128 or C % 128:
             return False
         dtypes = ab_dtypes(self._sm_version, C, D) or {}
-        if "e4m3" not in dtypes.values():
+        flags = gemm_e4m3_flags(self._sm_version, C, D) or {}
+        if not any(ab_dtype == "e4m3" and flags.get(bucket, False) for bucket, ab_dtype in dtypes.items()):
             return False
         variants = anchors(self._sm_version, C, D) or {}
         anchor_tiles = tiles(self._sm_version, C, D) or {}
         runs = False
         for bucket, ab_dtype in dtypes.items():
-            if ab_dtype == "e4m3":
+            if ab_dtype == "e4m3" and flags.get(bucket, False):
                 tile = anchor_tiles[bucket]
                 layouts = [
                     self.supports(C, D, variants[bucket], layout, tile, "e4m3", gemm_e4m3=True) for layout in AB_LAYOUTS

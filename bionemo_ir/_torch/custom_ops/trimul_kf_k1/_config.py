@@ -133,6 +133,7 @@ class _Anchor(NamedTuple):
     ab_layout: str
     tile: TrimulKFK1Tile | None
     ab_dtype: str = "bf16"
+    gemm_e4m3: bool = False
 
 
 def ab_pitch(n: int, ab_layout: str = "dense") -> int:
@@ -265,6 +266,8 @@ def _parse_anchors(configs: dict[str, Any], source: str, kernel_abi: str) -> dic
             allowed |= set(TrimulKFK1Tile._fields)
         if variant in E4M3_VARIANTS:
             allowed.add("ab_dtype")
+        if kernel_abi == "sm100" and variant in E4M3_VARIANTS:
+            allowed.add("gemm_e4m3")
         if set(entry) - allowed:
             raise ValueError(f"{source}: {key} names {sorted(set(entry) - allowed)}, which {variant} does not take")
         rule = entry.get("ab_layout", "dense")
@@ -273,8 +276,16 @@ def _parse_anchors(configs: dict[str, Any], source: str, kernel_abi: str) -> dic
         ab_dtype = entry.get("ab_dtype", "bf16")
         if ab_dtype not in AB_DTYPES:
             raise ValueError(f"{source}: {key} names a/b dtype {ab_dtype!r}; expected one of {AB_DTYPES}")
+        supports_gemm_e4m3 = ab_dtype == "e4m3" and (
+            (kernel_abi == "sm100" and variant == "K1_B0") or (kernel_abi == "sm90" and variant == "K1_2")
+        )
+        gemm_e4m3 = entry.get("gemm_e4m3", supports_gemm_e4m3)
+        if not isinstance(gemm_e4m3, bool) or (gemm_e4m3 and not supports_gemm_e4m3):
+            raise ValueError(
+                f"{source}: {key} names invalid gemm_e4m3={gemm_e4m3!r} for {kernel_abi} {variant} ab_dtype={ab_dtype!r}"
+            )
         tile = parse_tile(entry, f"{source}: {key}") if variant in TILED_VARIANTS else None
-        anchors[int(match["bucket"])] = _Anchor(variant, rule, tile, ab_dtype)
+        anchors[int(match["bucket"])] = _Anchor(variant, rule, tile, ab_dtype, gemm_e4m3)
     if not anchors:
         raise ValueError(f"{source}: declares no K1 variant")
     return dict(sorted(anchors.items()))
@@ -300,6 +311,11 @@ def parse_tiles(
 def parse_ab_dtypes(configs: dict[str, Any], source: str = "configs", kernel_abi: str = "sm90") -> dict[int, str]:
     """``anchor -> a/b dtype`` for one ``kernel_abi`` bundle's ``configs``, in ascending anchor order."""
     return {bucket: anchor.ab_dtype for bucket, anchor in _parse_anchors(configs, source, kernel_abi).items()}
+
+
+def parse_gemm_e4m3(configs: dict[str, Any], source: str = "configs", kernel_abi: str = "sm90") -> dict[int, bool]:
+    """``anchor -> gemm_e4m3`` for one ``kernel_abi`` bundle's ``configs``, in ascending anchor order."""
+    return {bucket: anchor.gemm_e4m3 for bucket, anchor in _parse_anchors(configs, source, kernel_abi).items()}
 
 
 def _bundle_anchors(sm: int, C: int, D: int) -> dict[int, _Anchor] | None:
@@ -344,6 +360,12 @@ def ab_dtypes(sm: int, C: int, D: int) -> dict[int, str] | None:
     return None if entries is None else {bucket: anchor.ab_dtype for bucket, anchor in entries.items()}
 
 
+def gemm_e4m3_flags(sm: int, C: int, D: int) -> dict[int, bool] | None:
+    """``anchor -> gemm_e4m3`` shipped for ``(C, D)`` on ``sm``, or ``None``."""
+    entries = _bundle_anchors(sm, C, D)
+    return None if entries is None else {bucket: anchor.gemm_e4m3 for bucket, anchor in entries.items()}
+
+
 def nearest_bucket(buckets: tuple[int, ...] | list[int], seqlen: int) -> int:
     """The anchor closest to ``seqlen``, ties going to the smaller."""
     return min(buckets, key=lambda anchor: (abs(anchor - seqlen), anchor))
@@ -359,15 +381,18 @@ def select(sm: int, C: int, D: int, n: int) -> TrimulKFK1Selection | None:
     anchor = entries[bucket]
     layout = ab_layout(anchor.ab_layout, n)
     ab_dtype = anchor.ab_dtype
+    gemm_e4m3 = anchor.gemm_e4m3
     if ab_dtype == "e4m3" and anchor.kernel_variant not in PADDED_VARIANTS and ab_pitch(n, layout) % E4M3_PITCH_ALIGN:
         ab_dtype = "bf16"
+        gemm_e4m3 = False
     if ab_dtype == "e4m3" and KERNEL_ABIS[sm] == "sm100":
-        # On SM100, the lowest E4M3 anchor acts as a hard minimum token count so nearest-anchor
+        # On SM100-ABI targets, the lowest E4M3 anchor acts as a hard minimum token count so nearest-anchor
         # selection never promotes shorter lengths (e.g. N=72, 88 below S=96) into E4M3.
         min_e4m3 = min(b for b, entry in entries.items() if entry.ab_dtype == "e4m3")
         if n < min_e4m3 and any(b < min_e4m3 for b in entries):
             ab_dtype = "bf16"
-    return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, ab_dtype)
+            gemm_e4m3 = False
+    return TrimulKFK1Selection(bucket, anchor.kernel_variant, layout, anchor.tile, ab_dtype, gemm_e4m3)
 
 
 def shipped_shapes(sm: int) -> frozenset[tuple[int, int]]:

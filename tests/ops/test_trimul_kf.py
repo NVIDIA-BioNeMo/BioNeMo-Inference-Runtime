@@ -1115,24 +1115,14 @@ def test_shipped_shapes():
     assert {(C, D) for C, D in shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
 
 
-@pytest.mark.parametrize("sm", [103])
-def test_rfd4_trimul_keeps_bf16_on_sm103(sm: int) -> None:
-    """SM103 RFD4 anchors keep BF16 planes in both directions on this branch."""
-    assert set(k1_config.ab_dtypes(sm, 384, 256).values()) == {"bf16"}
-    for outgoing in (True, False):
-        for n in k2_config.anchors(sm, 256, outgoing):
-            assert k2_config.select(sm, 256, n, outgoing)[1].ab_dtype == "bf16"
-            assert k2_config.select(sm, 256, n, outgoing, "e4m3") is None
-
-
-@pytest.mark.parametrize(("sm", "min_k1"), [(100, 96), (107, 184)])
-def test_rfd4_trimul_ships_e4m3_on_sm100_and_sm107(sm: int, min_k1: int) -> None:
-    """SM100 and SM107 RFD4 anchors enforce hard minimum token thresholds for K1 and K2 E4M3."""
+@pytest.mark.parametrize(("sm", "min_k1", "uses_k1_gemm_e4m3"), [(100, 96, True), (103, 96, True), (107, 184, False)])
+def test_rfd4_trimul_ships_e4m3_on_sm100_family(sm: int, min_k1: int, uses_k1_gemm_e4m3: bool) -> None:
+    """SM100, SM103, and SM107 RFD4 anchors enforce hard minimum token thresholds for K1 and K2 E4M3."""
     k1_dtypes = k1_config.ab_dtypes(sm, 384, 256)
     assert k1_dtypes[32] == "bf16"
     assert {v for k, v in k1_dtypes.items() if k >= min_k1} == {"e4m3"}
     gemm_flags = k1_config.gemm_e4m3_flags(sm, 384, 256)
-    if sm == 100:
+    if uses_k1_gemm_e4m3:
         assert {v for k, v in gemm_flags.items() if k >= min_k1} == {True}
     else:
         assert set(gemm_flags.values()) == {False}
@@ -1141,7 +1131,7 @@ def test_rfd4_trimul_ships_e4m3_on_sm100_and_sm107(sm: int, min_k1: int) -> None
         sel = k1_config.select(sm, 384, 256, n)
         expected_k1 = "e4m3" if n >= min_k1 else "bf16"
         assert sel.ab_dtype == expected_k1, (sm, n)
-        assert sel.gemm_e4m3 is (sm == 100 and n >= min_k1), (sm, n)
+        assert sel.gemm_e4m3 is (uses_k1_gemm_e4m3 and n >= min_k1), (sm, n)
     for outgoing in (True, False):
         for n in (*k2_config.anchors(sm, 256, outgoing), *boundary_lengths):
             assert k2_config.select(sm, 256, n, outgoing)[1].ab_dtype == "bf16"

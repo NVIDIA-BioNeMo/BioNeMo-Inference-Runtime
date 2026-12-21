@@ -128,14 +128,9 @@ def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
     for D in _WIDTHS:
         bundles = [json.loads((k2_config.CONFIGS_DIR / f"D{D}_sm{sm}.json").read_text()) for sm in _SM100_FAMILY]
         assert bundles[0]["kernel_abi"] == bundles[1]["kernel_abi"] == "sm100"
-        if D != 256:
-            assert bundles[0] == bundles[1]
+        assert bundles[0] == bundles[1]
         for outgoing in (True, False):
-            bf16_100 = {
-                n: tuple(t for t in tiles if t.ab_dtype == "bf16")
-                for n, tiles in k2_config.anchors(100, D, outgoing).items()
-            }
-            assert bf16_100 == k2_config.anchors(103, D, outgoing)
+            assert k2_config.anchors(100, D, outgoing) == k2_config.anchors(103, D, outgoing)
             assert all(isinstance(tile, _T) for tile in _shipped(100, D, outgoing))
     assert k2_config.shipped_widths(90) == frozenset(_WIDTHS) | {512}
     assert all(isinstance(tile, k2_config.TrimulKFK2Tile) for tile in _shipped(90, 128, True))

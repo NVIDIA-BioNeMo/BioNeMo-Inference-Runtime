@@ -238,33 +238,26 @@ def _sm103_s480(sm: int, C: int, D: int, n: int) -> bool:
     return sm == 103 and (C, D) == (256, 256) and 288 < n <= 516
 
 
-#: SM100 anchors that ship E4M3 a/b planes while SM103 stays BF16 on this branch.
+#: SM100/SM103 anchors that ship E4M3 a/b planes on this branch.
 _SM100_E4M3_SHAPES = {(384, 256)}
 
 
 def test_sm100_and_sm103_ship_one_bundle_per_shape():
-    """Every shape ships on both SMs from ``sm100`` bundles with the same anchors, equal except SM103's retuned ones
-    and SM100's RFD4 E4M3 plane dtype."""
+    """Every shape ships on both SMs from ``sm100`` bundles with the same anchors, equal except SM103's retuned ones."""
     assert k1_config.shipped_shapes(100) == k1_config.shipped_shapes(103) == set(_SHAPES)
     assert k1_config.KERNEL_ABIS[100] == k1_config.KERNEL_ABIS[103] == "sm100"
     for C, D in _SHAPES:
         sm100, sm103 = (json.loads((k1_config.CONFIGS_DIR / f"C{C}_D{D}_sm{sm}.json").read_text()) for sm in _B200_B300)
         assert sm100["kernel_abi"] == sm103["kernel_abi"] == "sm100", (C, D)
         assert sm100["configs"].keys() == sm103["configs"].keys(), (C, D)
-        differing = {
-            key
-            for key, entry in sm100["configs"].items()
-            if {k: v for k, v in entry.items() if k != "ab_dtype"}
-            != {k: v for k, v in sm103["configs"][key].items() if k != "ab_dtype"}
-        }
+        differing = {key for key, entry in sm100["configs"].items() if entry != sm103["configs"][key]}
         assert differing == _SM103_RETUNED.get((C, D), set()), (C, D)
-        sm100_dtypes = k1_config.ab_dtypes(100, C, D)
-        sm103_dtypes = k1_config.ab_dtypes(103, C, D)
-        expected_sm100 = {
-            bucket: ("e4m3" if (C, D) in _SM100_E4M3_SHAPES and bucket >= 96 else "bf16") for bucket in sm100_dtypes
-        }
-        assert sm100_dtypes == expected_sm100, (C, D)
-        assert sm103_dtypes == dict.fromkeys(sm103_dtypes, "bf16"), (C, D)
+        for sm in _B200_B300:
+            dtypes = k1_config.ab_dtypes(sm, C, D)
+            expected = {
+                bucket: ("e4m3" if (C, D) in _SM100_E4M3_SHAPES and bucket >= 96 else "bf16") for bucket in dtypes
+            }
+            assert dtypes == expected, (sm, C, D)
         assert k1_config.anchors(100, C, D) == k1_config.anchors(103, C, D)
 
 

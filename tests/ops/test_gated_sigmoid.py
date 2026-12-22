@@ -1141,3 +1141,99 @@ def test_gated_sigmoid_c512_sm90_cuda_graph_replay(K, N, rows, no_fallback, monk
             mask=fresh["mask"],
         )
         torch.testing.assert_close(static_out, eager, rtol=0, atol=0)
+
+
+@_FROM_SOURCE
+@pytest.mark.parametrize(("K", "N"), [(512, 512), (512, 768)], ids=["K512_N512", "K512_N768"])
+@pytest.mark.parametrize("rows", [127, 256, 504, 769, 1000, 1536, 2561])
+@pytest.mark.parametrize("has_bias", [False, True], ids=["nobias", "bias"])
+@pytest.mark.parametrize("has_mask", [False, True], ids=["nomask", "mask"])
+@pytest.mark.parametrize("has_residual", [False, True], ids=["nores", "res"])
+def test_gated_sigmoid_c512_sm100_runtime_and_buckets(
+    K: int,
+    N: int,
+    rows: int,
+    has_bias: bool,
+    has_mask: bool,
+    has_residual: bool,
+    no_fallback: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenDDE v2 SM100 K512_N512 and K512_N768 configs dispatch SM100 across all M buckets and match fp32."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 K512_N512 / K512_N768 runtime check")
+    assert gated_config.get_kernel_abi(100, K, N, rows) == "sm100"
+    problem = _broadcast_problem(
+        torch.bfloat16, K, N, 1, 1, rows, has_bias=has_bias, has_residual=has_residual, has_mask=has_mask, seed=rows
+    )
+    op = GatedSigmoidCuTe()
+    result = run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, lambda: op(**problem))
+    assert {abi for _, abi in op._launches.values()} == {"sm100"}
+    _assert_matches_pytorch(result, problem)
+    if has_residual:
+        inplace_res = problem["residual"].clone()
+        inplace_out = op(**{**problem, "residual": inplace_res}, output=inplace_res)
+        assert inplace_out.data_ptr() == inplace_res.data_ptr()
+        torch.testing.assert_close(inplace_out, result, rtol=0, atol=0)
+
+
+@_FROM_SOURCE
+@pytest.mark.parametrize(
+    ("K", "N", "rows"),
+    [(512, 512, 256), (512, 512, 1536), (512, 768, 512), (512, 768, 2560)],
+    ids=["K512_N512_M256_sm100", "K512_N512_M1536_sm100", "K512_N768_M512_sm100", "K512_N768_M2560_sm100"],
+)
+def test_gated_sigmoid_c512_sm100_cuda_graph_replay(
+    K: int, N: int, rows: int, no_fallback: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Captured SM100 K512_N512 and K512_N768 launches replay bitwise-identically to eager across M buckets."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 K512_N512 / K512_N768 CUDA-Graph replay check")
+    problem = _broadcast_problem(torch.bfloat16, K, N, 1, 1, rows, has_bias=True, has_residual=True, has_mask=True)
+    op = GatedSigmoidCuTe()
+    static_s = problem["s"].clone()
+    static_mha = problem["mha_out"].clone()
+    static_res = problem["residual"].clone()
+    static_mask = problem["mask"].clone()
+    static_out = torch.empty_like(static_res)
+
+    def invoke() -> torch.Tensor:
+        return op(
+            static_s,
+            problem["weight"],
+            static_mha,
+            problem["bias"],
+            output=static_out,
+            residual=static_res,
+            mask=static_mask,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, invoke)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert {abi for _, abi in op._launches.values()} == {"sm100"}
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        invoke()
+
+    for seed in (1, 2):
+        fresh = _broadcast_problem(
+            torch.bfloat16, K, N, 1, 1, rows, has_bias=True, has_residual=True, has_mask=True, seed=seed
+        )
+        static_s.copy_(fresh["s"])
+        static_mha.copy_(fresh["mha_out"])
+        static_res.copy_(fresh["residual"])
+        static_mask.copy_(fresh["mask"])
+        graph.replay()
+        eager = op(
+            fresh["s"],
+            problem["weight"],
+            fresh["mha_out"],
+            problem["bias"],
+            output=torch.empty_like(fresh["residual"]),
+            residual=fresh["residual"],
+            mask=fresh["mask"],
+        )
+        torch.testing.assert_close(static_out, eager, rtol=0, atol=0)

@@ -986,6 +986,76 @@ def test_c512_graph_replay_and_anchor_dispatch(N: int, monkeypatch: pytest.Monke
         torch.testing.assert_close(out, out_then_in(x, sync=True), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("N", "expected_layout"),
+    [(264, "dense"), (760, "padded"), (1000, "padded")],
+    ids=["N264_dense", "N760_pad64", "N1000_pad16"],
+)
+def test_c512_sm100_graph_replay_and_anchor_dispatch(
+    N: int, expected_layout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenDDE v2 (512, 512) chain dispatches tuned SM100 anchors (dense and padded) and replays identically under CUDA Graph."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 (512, 512) TriMul KF graph replay check")
+    if "source" not in _CUTEDSL_MODES:
+        pytest.skip("compiles (512, 512) TriMul KF from source")
+    _skip_without_room(1, N, 512, 512, outputs=2, reference=False)
+    caches = _use_mode("source", monkeypatch)
+    C = D = 512
+    assert k1_config.select(100, C, D, N).ab_layout == expected_layout
+    assert k3_config.select(100, C, D, N).kernel_variant == "K3_B2"
+
+    problem = _problem(1, N, C, True, "tail", D=D)
+    op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, D)
+    op2 = {outgoing: k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing) for outgoing in (True, False)}
+    op3 = k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, True)
+    assert op1 is not None and op3 is not None and all(op is not None for op in op2.values())
+    fold_in = k1.fold_input_weights(
+        problem["norm_in_weight"],
+        problem["norm_in_bias"],
+        problem["p_in_weight"],
+        problem["g_in_weight"],
+        problem["p_in_bias"],
+        problem["g_in_bias"],
+        centred=op1.centred,
+    )
+    fold_out = k3.fold_output_weights(
+        problem["norm_out_weight"],
+        problem["norm_out_bias"],
+        problem["norm_in_weight"],
+        problem["norm_in_bias"],
+        problem["p_out_weight"],
+        problem["g_out_weight"],
+        problem["p_out_bias"],
+        problem["g_out_bias"],
+    )
+
+    def out_then_in(x: torch.Tensor, sync: bool) -> torch.Tensor:
+        for outgoing in (True, False):
+            a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS)
+            prod = op2[outgoing](a, b, pitched=False)
+            x = op3(prod, x, fold_out, stats, _EPS, residual=True, actual_seqlen=problem["out_seqlen"])
+            if sync:
+                torch.cuda.synchronize()
+        return x
+
+    static = problem["x"].clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        out_then_in(static, sync=False)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out = out_then_in(static, sync=False)
+    _assert_dispatched(caches, "source")
+    for seed in (1, 2):
+        x = _problem(1, N, C, True, "tail", seed=seed, D=D)["x"]
+        static.copy_(x)
+        graph.replay()
+        torch.testing.assert_close(out, out_then_in(x.clone(), sync=True), rtol=0, atol=0)
+
+
 def _rows_reference(problem: dict, a: torch.Tensor, b: torch.Tensor, prod: torch.Tensor, outgoing: bool, rows):
     """fp32 ``a``, ``b``, product and output rows of the last batch, each from its stage's own inputs."""
     B, N, _, C = problem["x"].shape
@@ -1103,15 +1173,17 @@ def test_k2_tiles_fill_their_clusters_and_deferred_stores(D):
     assert k2_config.runtime_tile(paired, 384) == paired
 
 
-def test_shipped_shapes():
+def test_shipped_shapes() -> None:
     shapes = {(32, 32), (64, 64), (128, 128), (256, 256), (384, 256)}
-    sm90_shapes = shapes | {(512, 512)}
-    assert k1_config.shipped_shapes(90) == sm90_shapes == k3_config.shipped_shapes(90)
+    c512_shapes = shapes | {(512, 512)}
+    assert k1_config.shipped_shapes(90) == c512_shapes == k3_config.shipped_shapes(90)
     assert k2_config.shipped_widths(90) == {32, 64, 128, 256, 512}
+    assert k1_config.shipped_shapes(100) == c512_shapes == k3_config.shipped_shapes(100)
+    assert k2_config.shipped_widths(100) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(120) == shapes == k3_config.shipped_shapes(120)
     assert k2_config.shipped_widths(120) == {32, 64, 128, 256}
     assert k1_config.shipped_shapes(80) == frozenset()
-    assert {(C, D) for C, D in sm90_shapes if k1_config.select(90, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
+    assert {(C, D) for C, D in c512_shapes if k1_config.select(90, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
     assert {(C, D) for C, D in shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
 
 

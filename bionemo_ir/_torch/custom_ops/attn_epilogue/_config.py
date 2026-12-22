@@ -102,7 +102,7 @@ NO_RESIDUAL_WIDTHS = (768,)
 # Widths at which the triangle kernel also takes an output gate. Its logits take a slot beside each residual
 # slot: 48 KB more at these tunings, which fits beside the 16 KB of Wo each CTA holds at C = 128 but not beside
 # the 64 KB at C = 256.
-SM100_OUTPUT_GATE_WIDTHS = (128,)
+SM100_OUTPUT_GATE_WIDTHS = (128, 512)
 # The token kernel serves ``H*D = C = TOKEN_WIDTH`` with an output gate, on
 # 128-row tiles whose gated chunks six CTAs of a cluster share. ``triples``
 # runs 1-SM CTAs of 128 channels, three to a tile, for calls of up to one wave

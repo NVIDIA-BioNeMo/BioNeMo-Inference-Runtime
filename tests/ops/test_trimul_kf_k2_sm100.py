@@ -123,8 +123,10 @@ def _shipped(sm: int, D: int, outgoing: bool) -> set:
 
 
 def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
+    """SM100 and SM103 share identical bundles on every common width; SM100 also ships D = 512 before SM103."""
     assert k2_config.KERNEL_ABIS[100] == k2_config.KERNEL_ABIS[103] == "sm100"
-    assert k2_config.shipped_widths(100) == k2_config.shipped_widths(103) == frozenset(_WIDTHS)
+    assert k2_config.shipped_widths(100) == frozenset(_WIDTHS) | {512}
+    assert k2_config.shipped_widths(103) == frozenset(_WIDTHS)
     for D in _WIDTHS:
         bundles = [json.loads((k2_config.CONFIGS_DIR / f"D{D}_sm{sm}.json").read_text()) for sm in _SM100_FAMILY]
         assert bundles[0]["kernel_abi"] == bundles[1]["kernel_abi"] == "sm100"
@@ -132,6 +134,10 @@ def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
         for outgoing in (True, False):
             assert k2_config.anchors(100, D, outgoing) == k2_config.anchors(103, D, outgoing)
             assert all(isinstance(tile, _T) for tile in _shipped(100, D, outgoing))
+    d512 = json.loads((k2_config.CONFIGS_DIR / "D512_sm100.json").read_text())
+    assert d512["kernel_abi"] == "sm100"
+    for outgoing in (True, False):
+        assert all(isinstance(tile, _T) for tile in _shipped(100, 512, outgoing))
     assert k2_config.shipped_widths(90) == frozenset(_WIDTHS) | {512}
     assert all(isinstance(tile, k2_config.TrimulKFK2Tile) for tile in _shipped(90, 128, True))
 

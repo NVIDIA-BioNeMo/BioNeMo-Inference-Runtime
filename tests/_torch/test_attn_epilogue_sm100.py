@@ -1046,3 +1046,128 @@ def test_transposed_inplace_epilogue_declines_misaligned_batch_stride_before_wri
     original = residual.clone()
     assert op(mha, gate, weight, residual, residual) is None
     assert torch.equal(residual, original)
+
+
+# ---- OpenDDE v2 C=512 epilogue (H=8, D=64 and H=16, D=32) & H=16, D=48, C=768 diffusion dispatch ----
+
+_C512_SHAPES = [(8, 64, 512), (16, 32, 512)]
+
+
+@requires_source
+@pytest.mark.parametrize("shape", _C512_SHAPES, ids=["h8_d64_c512", "h16_d32_c512"])
+@pytest.mark.parametrize("has_bias", [False, True], ids=["no_bias", "bias"])
+@pytest.mark.parametrize("has_output_gate", [False, True], ids=["no_out_gate", "out_gate"])
+@pytest.mark.parametrize("inplace", [False, True], ids=["out_of_place", "in_place"])
+@pytest.mark.parametrize(
+    ("rows", "columns", "expected_abi"),
+    [
+        (1, 264, "sm80"),
+        (1, 504, "sm80"),
+        (3, 776, "sm80"),
+        (16, 512, "sm100"),
+        (13, 632, "sm100"),
+        (64, 512, "sm100"),
+    ],
+    ids=["r264_sm80", "r504_sm80", "r2328_sm80", "r8192_sm100", "r8216_sm100", "r32768_sm100"],
+)
+def test_c512_epilogue_matches_unfused_and_dispatches_sm100(
+    shape: tuple[int, int, int],
+    has_bias: bool,
+    has_output_gate: bool,
+    inplace: bool,
+    rows: int,
+    columns: int,
+    expected_abi: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenDDE v2 C=512 (H=8,D=64 and H=16,D=32) dispatches SM80 and SM100 anchors across all (bias, output_gate) combos."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 C=512 AttnEpilogue runtime check")
+    monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
+    monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
+    heads, head_dim, channels = shape
+    op = get_attn_epilogue_op(
+        torch.bfloat16, heads, head_dim, channels, has_bias=has_bias, has_output_gate=has_output_gate
+    )
+    assert type(op) is AttnEpilogue
+    tunings = tuned_configs(SM_VERSION, channels // SLAB, SLAB, channels)
+    assert op._anchors == [tuning.rows for tuning in tunings]
+    assert tunings[-1].kernel_abi == "sm100"
+    selected_backend = op._backends[nearest_anchor(op._anchors, rows * columns)]
+    selected_tuning = selected_backend._tuning()
+    assert selected_tuning is not None and selected_tuning.kernel_abi == expected_abi
+
+    mha_o, gate, weight, residual = _operands(shape, rows, columns, transposed=False)
+    bias = _bias(channels) if has_bias else None
+    logits = torch.randn(1, rows, columns, channels, **BF16) if has_output_gate else None
+    with torch.inference_mode():
+        if has_output_gate:
+            assert logits is not None
+            expected = _gated_unfused(mha_o, gate, weight, residual, logits, bias)
+        else:
+            expected = _unfused(mha_o, gate, weight, residual, bias)
+        target = residual.clone() if inplace else residual
+        actual = op(mha_o, gate, weight, target, target if inplace else None, bias=bias, output_gate=logits)
+    assert actual is not None
+    _assert_matches(actual, expected)
+    if inplace:
+        assert actual is target
+
+
+@requires_source
+@pytest.mark.parametrize("shape", _C512_SHAPES, ids=["h8_d64_c512", "h16_d32_c512"])
+@pytest.mark.parametrize("has_output_gate", [False, True], ids=["no_out_gate", "out_gate"])
+@pytest.mark.parametrize(
+    ("rows", "columns", "expected_abi"),
+    [(4, 256, "sm80"), (16, 512, "sm100")],
+    ids=["r1024_sm80", "r8192_sm100"],
+)
+def test_c512_epilogue_replays_from_a_cuda_graph(
+    shape: tuple[int, int, int],
+    has_output_gate: bool,
+    rows: int,
+    columns: int,
+    expected_abi: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenDDE v2 C=512 SM80/SM100 epilogues replay bitwise-identically under CUDA Graph capture."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 C=512 AttnEpilogue CUDA-Graph check")
+    monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
+    monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
+    heads, head_dim, channels = shape
+    op = get_attn_epilogue_op(torch.bfloat16, heads, head_dim, channels, has_bias=True, has_output_gate=has_output_gate)
+    assert type(op) is AttnEpilogue
+    selected_tuning = op._backends[nearest_anchor(op._anchors, rows * columns)]._tuning()
+    assert selected_tuning is not None and selected_tuning.kernel_abi == expected_abi
+    mha_o, gate, weight, residual = _operands(shape, rows, columns, transposed=False)
+    bias = _bias(channels)
+    logits = torch.randn(1, rows, columns, channels, **BF16) if has_output_gate else None
+    kwargs: dict[str, torch.Tensor] = {"bias": bias}
+    if logits is not None:
+        kwargs["output_gate"] = logits
+    with torch.inference_mode():
+        expected = op(mha_o, gate, weight, residual, **kwargs)
+        assert expected is not None
+        assert torch.equal(_replayed(op, mha_o, gate, weight, residual, **kwargs), expected)
+
+
+@requires_source
+def test_diffusion_h16_d48_c768_dispatches_to_h12_d64_c768_sm100_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Diffusion H=16, D=48, C=768 dispatches directly to the H12_D64_C768_sm100.json token anchors."""
+    if SM_VERSION != 100:
+        pytest.skip("SM100 diffusion H=16, D=48, C=768 dispatch check")
+    monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
+    monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueTokenCuTe, "_compiled_cache", {})
+    op = get_attn_epilogue_op(torch.bfloat16, 16, 48, 768, has_bias=True, has_output_gate=True)
+    assert type(op) is AttnEpilogueToken
+    expected_tunings = tuned_configs(SM_VERSION, 12, 64, 768)
+    assert set(op._anchors) <= {tuning.rows for tuning in expected_tunings}
+    assert op._anchors and expected_tunings[-1].kernel_abi == "sm100_token"
+    *operands, logits = _token_operands(504, 1, shape=(16, 48, 768))
+    bias = _bias(768)
+    with torch.inference_mode():
+        expected = _gated_unfused(*operands, logits, bias)
+        actual = op(*operands, bias=bias, output_gate=logits)
+    assert actual is not None
+    _assert_matches(actual, expected)

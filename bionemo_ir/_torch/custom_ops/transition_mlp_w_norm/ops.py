@@ -54,7 +54,7 @@ _W1_BLOCKS = {"relu": 1, "silu_gate": 2}
 A_REGS_WIDTH = {"relu": 128}
 #: Per activation, the widths the SM100 kernel takes. Its image is W1' and then W2, both row-major: it loads them
 #: by tensor maps, which swizzle them into shared memory.
-SM100_WIDTHS = {"relu": (64, 128, 256, 384), "silu_gate": (64, 128, 256)}
+SM100_WIDTHS = {"relu": (64, 128, 256, 384), "silu_gate": (64, 128, 256, 512)}
 # The kernel bulk-copies z and the weight image and stores the output 16 bytes at a time.
 _ALIGNMENT_BYTES = 16
 # fp16's largest finite value, where an fp16 GEMM2's hidden activations and released updates saturate.

@@ -78,7 +78,7 @@ PROD_LAYOUT_RULES = ("dense", "pitched", "pitched_n_mod_64_ge_56")
 SM100_VARIANT_SHAPES = {
     "K3_B0": frozenset({(32, 32), (64, 64), (128, 128)}),
     "K3_B1": frozenset({(256, 256)}),
-    "K3_B2": frozenset({(384, 256)}),
+    "K3_B2": frozenset({(384, 256), (512, 512)}),
     "K3_B3": frozenset({(128, 128)}),
 }
 #: The ``(C, D)`` pairs each SM120 variant is built and validated for.

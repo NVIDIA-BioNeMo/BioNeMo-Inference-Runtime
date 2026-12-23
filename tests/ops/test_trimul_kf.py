@@ -1757,6 +1757,7 @@ def test_k1_reuses_centring_for_both_input_folds(monkeypatch: pytest.MonkeyPatch
 def test_replayed_centring_matches_eager_bitwise(shape, dtype, monkeypatch):
     """The graph each shape replays reproduces the eager passes bit for bit, input after input."""
     monkeypatch.setattr(centring, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_counts", {})
     generator = torch.Generator(device="cuda").manual_seed(59)
     for _ in range(3):
         w = (torch.randn(shape, device="cuda", generator=generator, dtype=torch.float64) * 0.05).to(dtype)
@@ -1775,11 +1776,17 @@ def test_replayed_centring_matches_eager_bitwise(shape, dtype, monkeypatch):
 def test_replayed_centring_is_safe_across_threads_and_streams(captured, monkeypatch):
     """Threads centring weights of one shape on their own streams each get their own weights' result."""
     monkeypatch.setattr(centring, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_counts", {})
     generator = torch.Generator(device="cuda").manual_seed(61)
     weights = [(torch.randn(256, 256, device="cuda", generator=generator) * 0.05).bfloat16() for _ in range(4)]
     expected = [k3.ops._centre_rows(w, k3.ops._CENTRE_PASSES) for w in weights]
     if captured:
-        k3.ops.centre_rows_bf16(weights[0])
+        for _ in range(2):
+            k3.ops.centre_rows_bf16(weights[0])
+        assert len(centring._centre_graphs) == 1
+    # Worker threads read weights and expected on fresh non-blocking streams;
+    # wait for the default-stream setup above before releasing them.
+    torch.cuda.synchronize()
     barrier = threading.Barrier(len(weights))
 
     def centre(index: int) -> int:
@@ -1800,6 +1807,7 @@ def test_replayed_centring_is_safe_across_threads_and_streams(captured, monkeypa
 def test_replayed_centring_across_inference_mode(first, monkeypatch):
     """A refold in a forward runs under inference_mode, a construction fold under no_grad: either may come first."""
     monkeypatch.setattr(centring, "_centre_graphs", {})
+    monkeypatch.setattr(centring, "_centre_counts", {})
     generator = torch.Generator(device="cuda").manual_seed(73)
     w = (torch.randn(128, 128, device="cuda", generator=generator, dtype=torch.float64) * 0.05).bfloat16()
     eager = k3.ops._centre_rows(w, k3.ops._CENTRE_PASSES)

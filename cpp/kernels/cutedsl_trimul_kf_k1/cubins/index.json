@@ -1,5 +1,5 @@
 {
-  "compile_fingerprint": "926af5f10aa7a3ab6f2f15c05582cf74d094ea8ab1d2514713371b276431ab97",
+  "compile_fingerprint": "8bdcf6d83bf02032165cc0a3999557bdaa6cb068e6d11968e1e66a36630a161a",
   "family": "trimul_kf_k1",
   "format": "bioir-cubin-pack-v2",
   "packs": {
@@ -12,8 +12,8 @@
       "size": 172828
     },
     "sm_107a": {
-      "sha256": "98b219278512353a3446f1d26358cdbc3d99cec05ed20a7915d388aeb8446c42",
-      "size": 295172
+      "sha256": "3ad6cf1660e8974792fcefefc44a9ebb2ff5e5df979254e7d2811bbbee3e88e4",
+      "size": 315872
     },
     "sm_120a": {
       "sha256": "a54de1bf5be1897bc24aff1676622705d2ba4d16e27be3a4bb182f47450c0a3c",
@@ -35,8 +35,8 @@
       "size": 45237
     },
     "2": {
-      "sha256": "3612edb2e90920a151c1c2ff040fbf690974eafa42c643bbe487ce60648d4e14",
-      "size": 24724
+      "sha256": "6e78545cd31f3ab5eb529db3656eaceb2c6ae910783f30014820e75bf3108473",
+      "size": 25246
     },
     "3": {
       "sha256": "cb5baffd081e6126594f3583d9c576010ceb5de66937ca6adebd086fd24ae296",
@@ -55,12 +55,12 @@
       "size": 37441
     },
     "7": {
-      "sha256": "6ceea9e6fd7ab248bc6d9d8007f3ce3def045bd5b30ed550f6692424df08e315",
-      "size": 21394
+      "sha256": "785d5e2eee1e57c9a6c6b59fc471c22129d0a0ecbb3dbacbcb45cdb5f69da149",
+      "size": 24417
     },
     "8": {
-      "sha256": "3c2316ecbb49f69ff319ae799711584ad3961f48dbbc03aa53516a51fe44189a",
-      "size": 39264
+      "sha256": "51c8cbe1c24bd9975200c705375bca1370abf9cec1f89f03e85a9035d540d773",
+      "size": 42754
     },
     "9": {
       "sha256": "939fee645041ebf56f9255c40692a23d7bf37bd7691fcb6e738b8ee5ca5b5bc5",

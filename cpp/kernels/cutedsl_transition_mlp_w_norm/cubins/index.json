@@ -1,19 +1,19 @@
 {
-  "compile_fingerprint": "ae311eddd24c86bdaf1ac1161549e2a3400e45993a990be43768a272b067817e",
+  "compile_fingerprint": "4bf2c0f790a022224146203558d4a3948c78b2016744e85378185d999f1a6cc7",
   "family": "transition_mlp_w_norm",
   "format": "bioir-cubin-pack-v2",
   "packs": {
     "sm_100a": {
-      "sha256": "89f05daff9d3e972203f6a5c549a4a76961ceb2ccb2b1d85dc94d82f9c6b11cd",
-      "size": 341236
+      "sha256": "8c1f2b97728714c969b7cdcb4cb11ac2cbd379f8d7ff8d781906a77855e59aaa",
+      "size": 340672
     },
     "sm_103a": {
-      "sha256": "cbdfd64ac3c134b3f4f00ef05014fe9a7f4e0b6b32eba8f4b405a69f1b459604",
-      "size": 341528
+      "sha256": "d230dce0195cb3a9719a517337c97d9a7697e3b06aa75e8e5ce77054e4f8abf2",
+      "size": 341160
     },
     "sm_107a": {
-      "sha256": "6e0b54d2bc30815e5831c3d73acb56451ce4dc3363ee8eabeed7ce89c9c715ff",
-      "size": 305484
+      "sha256": "2399c51466a6479ee573457dd30177f64ae5e4e8d04af4160e8ea464c9372bdb",
+      "size": 330692
     },
     "sm_120a": {
       "sha256": "8c62c744a72541482a77748787364a8421dfc5338f29f47d69715f2c6377e10b",
@@ -27,43 +27,43 @@
   "registry_version": 2,
   "shards": {
     "0": {
-      "sha256": "d3444aa8e8ac78c281fd502fb24ea3a2f66163d1faaa5e7cd9e40ae841cbcd37",
-      "size": 27281
+      "sha256": "f1ad721c2aea7c0e07de8bc4d53ab3fd1ed2bd28ab38dc882cdf9bc5a4f943ab",
+      "size": 27811
     },
     "1": {
       "sha256": "6dec826565b9207cb07f3b526a2f93acf4806fc02181846ad48625db7772db71",
       "size": 23530
     },
     "2": {
-      "sha256": "4fbea93336ff4234c1ede979367b10057a5b56595a2e5fa81e20d665c6240dd4",
-      "size": 14231
+      "sha256": "d63c4999b026c10179504223aca049544a5112f089f387ecd4341905bdc43e52",
+      "size": 14761
     },
     "3": {
-      "sha256": "a80271e503f48b7b19ed91bfa735fae6d1fceec10d92fb56e7ef7bd891afe506",
-      "size": 25694
+      "sha256": "8f3b4c2f7dbbe227294bf55682ac9dd13a96c954210eb438eb92ff50ec1aef36",
+      "size": 30315
     },
     "4": {
-      "sha256": "c7765b55a0e06fa95cc242e1b30d558fb13648b377bb04c9e7d9ace41c0e477e",
-      "size": 23310
+      "sha256": "4db6c27b580de2b6dbda1be27ee32cd3f93094ba43442dcd24cf06e388e734a0",
+      "size": 23840
     },
     "5": {
-      "sha256": "fef2feb2521a540acec6de6bd6862b10655ca2632bc085ab4f8ed563c3a037c8",
-      "size": 20711
+      "sha256": "007bc4f92764a67302b8803081c5d17b4981cff5a5d76797b12daa2382aa0b0e",
+      "size": 21241
     },
     "6": {
-      "sha256": "51c774e165704a6acda4f5b5eab1c4068af609579502c0274dc3a896ab6f5c87",
-      "size": 14240
+      "sha256": "1565f88725d5b6a23c83c5a2fb85ada1e9e2329ea2d9fb85e5e7463cc8649692",
+      "size": 14770
     },
     "7": {
       "sha256": "8e53f05fc974afd17978eaec9a113d2b497ed362529c34814555a21de8395c32",
       "size": 29873
     },
     "8": {
-      "sha256": "042b13d6bb94b660d4967dadc0025d1f0ef6c6b5e362080db1ec16052a0ec2d2",
-      "size": 20978
+      "sha256": "ee41607ab0540cc2d8d054ab2e3e9b66ed3fe9a939b6f051cfcd5affc48adf72",
+      "size": 23820
     },
     "9": {
-      "sha256": "1c45c30b92277c66f657adafcae05a2bb31ea0285bd9cc7c59e4e3b70347de58",
+      "sha256": "45ece14e8e4fd90766a3fc03abdf2eb1ba95a16f5d3cf503ca5e20f55b1a429b",
       "size": 19701
     },
     "a": {
@@ -75,19 +75,19 @@
       "size": 27961
     },
     "c": {
-      "sha256": "e1d2c53bcebd602e8800873aa3d1cd7c59fa501dd75948e9819982e1b03f6fdf",
-      "size": 23598
+      "sha256": "86398cb665b67957f905de5994b33bf2d86981826d6038a79cb88dd96cc5ad44",
+      "size": 23068
     },
     "d": {
-      "sha256": "73545bbe1aa24e1d68f7238e92fcffa5b003ec4a12de717d5ee6a31886013c56",
-      "size": 30808
+      "sha256": "4a60186323ee2f4b16527945adb994833f58837e559d7b0fef41015973d3c442",
+      "size": 32587
     },
     "e": {
       "sha256": "23e71bbe4507e4c5bf4e1f7d31a9db99bd4d6a65ffe63fb6b70b91eabdd4583d",
       "size": 30157
     },
     "f": {
-      "sha256": "5aa47ec2528624fb17e8b8908432600be62cfaf523cb87135f8a8d5311974441",
+      "sha256": "b73307da18da33dd10fbb481f9a97bc9406a2866e4604b168fb56803f6f7ab2f",
       "size": 38610
     }
   },

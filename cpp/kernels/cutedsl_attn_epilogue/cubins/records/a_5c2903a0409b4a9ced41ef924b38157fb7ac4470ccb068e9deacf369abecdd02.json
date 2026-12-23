@@ -111,6 +111,18 @@
       "target_arch": "sm_100a",
       "target_sm": 100
     },
+    "a257193aa81b5d94263ba9273df0269da3dfbf1956063af0c445be2a23a1201c": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 198656,
+      "image_sha256": "6c4594ad05d835a3d46076842bbbc22968df1571fdaab889262679bb56146ba5",
+      "image_size": 35576,
+      "kernel_sm": 90,
+      "kernel_symbol": "4e6bfb064e684914e97b0303e0e43a7b303f26b370e5a148704a72b5a6696501",
+      "launch_abi": "attn_epilogue_sm90_v1",
+      "sm90_launch": "f1f0e4a31117721326cc9f94f890533c4a0e51d85db9e8f20a551b8ca022049b",
+      "target_arch": "sm_90a",
+      "target_sm": 90
+    },
     "a34f87c574a2071b4b18a5e4ea1fe6ed7fa581b42639fedf5ada4d036c2ee853": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 45056,
@@ -132,18 +144,6 @@
       "launch_abi": "attn_epilogue_sm80_tiled_v1",
       "target_arch": "sm_100a",
       "target_sm": 100
-    },
-    "a440839dbb6a50f1e0a6e6e35818900b84365ab40006d08128518f69724d9e78": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 232448,
-      "image_sha256": "dc78340965a349d21b9b57a4dcaa68c48c0952f862d666f996f64a8561d41d6d",
-      "image_size": 126904,
-      "kernel_sm": 90,
-      "kernel_symbol": "2312e5c43635910d29907b8480aa96b08ad3ddb8597af2e41043f21c162b7fcd",
-      "launch_abi": "attn_epilogue_sm90_streamed_v1",
-      "sm90_launch": "d3ec7dbfe258fb39d0c7c394ae7b2dff8ad35912a7b67308ddea69b40e90cb6a",
-      "target_arch": "sm_90a",
-      "target_sm": 90
     },
     "a4799036fe5ba06bdd50502265cb3973d74945fe265a6727ea0e87085164c2df": {
       "dtype": "bf16",
@@ -256,6 +256,30 @@
       "target_arch": "sm_80",
       "target_sm": 80
     },
+    "a7d13c59338b23639340863d381885029305903ffb111d65581bcda4b3a149e6": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "822e7a737543d3f291eb9a9c2eb7b6ac60d5df6bde1430a946fe5cec14f045d1",
+      "image_size": 57264,
+      "kernel_sm": 90,
+      "kernel_symbol": "504ee6f8f50b5a91e9f96c23f767807aaacc63dee5b47f2959beecee711766cb",
+      "launch_abi": "attn_epilogue_sm90_v1",
+      "sm90_launch": "d3ec7dbfe258fb39d0c7c394ae7b2dff8ad35912a7b67308ddea69b40e90cb6a",
+      "target_arch": "sm_90a",
+      "target_sm": 90
+    },
+    "a7e3b46af631b86f6e256e12665eb8e01b03ec1feb50b0d6aa8eefaef1048866": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 232448,
+      "image_sha256": "f5d4f2865936f25599df573dfffe22ea80ab8032b2c9ab3f0804ef2fe038374a",
+      "image_size": 111352,
+      "kernel_sm": 90,
+      "kernel_symbol": "2312e5c43635910d29907b8480aa96b08ad3ddb8597af2e41043f21c162b7fcd",
+      "launch_abi": "attn_epilogue_sm90_streamed_v1",
+      "sm90_launch": "d3ec7dbfe258fb39d0c7c394ae7b2dff8ad35912a7b67308ddea69b40e90cb6a",
+      "target_arch": "sm_90a",
+      "target_sm": 90
+    },
     "a7f22ebe5e0e4e1e4db4e071ccd8d2924e0c88ea581317685eda2a54054030d2": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 106496,
@@ -300,6 +324,18 @@
       "target_arch": "sm_107a",
       "target_sm": 107
     },
+    "a9634ee6d5b291a3c6cf00d221275ec5e47eb9d39c9ae4390c30011802f99c96": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 230400,
+      "image_sha256": "d06f5a78f91671e0b6a12ce9b9961b6ae45ec9ec88d28e41d2d78600a578515c",
+      "image_size": 77744,
+      "kernel_sm": 90,
+      "kernel_symbol": "762d05abe7d992bd65c1b7a75c647f5d90b22ec4fe03e68e4e2d539339a991ff",
+      "launch_abi": "attn_epilogue_sm90_streamed_v1",
+      "sm90_launch": "d3ec7dbfe258fb39d0c7c394ae7b2dff8ad35912a7b67308ddea69b40e90cb6a",
+      "target_arch": "sm_90a",
+      "target_sm": 90
+    },
     "aa482ca71fb016ccf37a6c45b9693aca98c2a00aefc1c1d69b321bb1ebf86cdb": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 45056,
@@ -310,6 +346,18 @@
       "launch_abi": "attn_epilogue_sm80_tiled_v1",
       "target_arch": "sm_100a",
       "target_sm": 100
+    },
+    "aa4b8de349586ef80fd8d6c488133cf5aa7f562926a7b0595b5f5eb8228cee60": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 148480,
+      "image_sha256": "df8b5e8d21002ea362c100861b139d919a7cfbf0b365159145a40b7a1491896f",
+      "image_size": 44784,
+      "kernel_sm": 90,
+      "kernel_symbol": "107ae2f64b20b85135e325c1f89ac322398f4298557f79e8648071ad39ff099d",
+      "launch_abi": "attn_epilogue_sm90_v1",
+      "sm90_launch": "a2ba885bcd05465a79b488bf42d2c4f11abbb14b8efd329e6c29414dffaf3c99",
+      "target_arch": "sm_90a",
+      "target_sm": 90
     },
     "ab1cc9fb82d26f94430f6b7643900bc753f7769757933cc315cf30eea7f5e698": {
       "dtype": "bf16",
@@ -432,18 +480,6 @@
       "target_arch": "sm_89",
       "target_sm": 89
     },
-    "af0fa2d24bb231e418a79a73d754c095a912122f44b3d9ec50267d9f467f99b6": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 181248,
-      "image_sha256": "22e505bea407eb43cc1179c263e8e1de5130d01d414755b0ae16bcba4622f7a2",
-      "image_size": 58288,
-      "kernel_sm": 90,
-      "kernel_symbol": "107ae2f64b20b85135e325c1f89ac322398f4298557f79e8648071ad39ff099d",
-      "launch_abi": "attn_epilogue_sm90_v1",
-      "sm90_launch": "a2ba885bcd05465a79b488bf42d2c4f11abbb14b8efd329e6c29414dffaf3c99",
-      "target_arch": "sm_90a",
-      "target_sm": 90
-    },
     "af8e2c0abfc86e02b5be065b2e76f5989f0c6caec9bf6defbac2f669d0fd43f0": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 53248,
@@ -454,6 +490,18 @@
       "launch_abi": "attn_epilogue_sm80_tiled_v1",
       "target_arch": "sm_100a",
       "target_sm": 100
+    },
+    "afaccf98b324c28ac6d544df6fefe1ba366d61ce978ad837bb390d75b70078af": {
+      "dtype": "bf16",
+      "dynamic_smem_bytes": 115712,
+      "image_sha256": "f5c1288a5b847f7c710c1e2a1dbea385985a388a60c3fc0c34b3742c2f0173f7",
+      "image_size": 32496,
+      "kernel_sm": 90,
+      "kernel_symbol": "4e6bfb064e684914e97b0303e0e43a7b303f26b370e5a148704a72b5a6696501",
+      "launch_abi": "attn_epilogue_sm90_v1",
+      "sm90_launch": "a2ba885bcd05465a79b488bf42d2c4f11abbb14b8efd329e6c29414dffaf3c99",
+      "target_arch": "sm_90a",
+      "target_sm": 90
     },
     "afe31d6ebd304944a0462b7f8b236587740cb21d88e3cd17b9897331071593a0": {
       "dtype": "bf16",
@@ -811,7 +859,7 @@
       "variant_id": "a1b12dd29f68cab5b53f"
     },
     {
-      "executable": "3d90d734e218d8255e4ea0307e326aad000aa883b37459e7d793db2ee2f68368",
+      "executable": "d8f726ae00bd00221fd46418936dfa7c0299f73ce27a4d9af31ff1defbe52a19",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 1048576,
@@ -831,7 +879,7 @@
       "variant_id": "a2911ed2a5e7d0c855cd"
     },
     {
-      "executable": "41f75e9363812b36c85aaa46b586d5917b04e123737a0fb8d1112fad91778817",
+      "executable": "efcdba6c10f28576d02bb57a234a0c33e535b88711ea19fa7fc9e586f268728c",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 2359296,
@@ -851,7 +899,7 @@
       "variant_id": "a2c92803e476eb3862eb"
     },
     {
-      "executable": "47df004027756dabb3ae8eae155f2519fb5a6dd2f8f750bfeca3431faec219a0",
+      "executable": "1486b061a48f866e6cf4e2befdfe658b782d5916399f5c9b0818ac5f44cea698",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 16384,
@@ -1105,7 +1153,7 @@
       "variant_id": "a592a81861e79192b7ed"
     },
     {
-      "executable": "5e61ffdd43da2f87039e7446001e40f6e0672230c8e6fa1f67676fcc2bfcf8de",
+      "executable": "39ec206e509badb89644dab87d5336e66e82282e0b6b09153a9af767233e77bb",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 589824,
@@ -1285,7 +1333,7 @@
       "variant_id": "a8c77abd597e02cba547"
     },
     {
-      "executable": "5e61ffdd43da2f87039e7446001e40f6e0672230c8e6fa1f67676fcc2bfcf8de",
+      "executable": "39ec206e509badb89644dab87d5336e66e82282e0b6b09153a9af767233e77bb",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 147456,
@@ -1325,7 +1373,7 @@
       "variant_id": "a9bb01aa4b7509451da5"
     },
     {
-      "executable": "6c98cc9f248156e13e6d19689883d1c1fa8a719b8e354c8b8dd1bd088c945043",
+      "executable": "fe215cf1cca3fd5cd00c34fd8a33b5d9ce1e14106a1b9f2ca80fc06a00f08d39",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 4096,
@@ -1445,7 +1493,7 @@
       "variant_id": "aab6143d29bd7011b0eb"
     },
     {
-      "executable": "297dd7f8963ee1446e6115ffa201058c998b632b52c6d37f172629ca9ff08855",
+      "executable": "b58a933be67eae2a75fe88a873801e8d2a55b766d9ba01509f0230c4d811ba7f",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 589824,
@@ -1565,7 +1613,7 @@
       "variant_id": "ac64196425bb756da967"
     },
     {
-      "executable": "3d90d734e218d8255e4ea0307e326aad000aa883b37459e7d793db2ee2f68368",
+      "executable": "d8f726ae00bd00221fd46418936dfa7c0299f73ce27a4d9af31ff1defbe52a19",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 147456,
@@ -1725,7 +1773,7 @@
       "variant_id": "ae3c469644cd9f22e967"
     },
     {
-      "executable": "da3817f8a6652c85785dde8d8439d0aebee91930b5367a11c6645284bc9bcf8e",
+      "executable": "6605917aa7cfa9b8238ef403a023be97ea83816c7bf858affc24e5e19f7c5820",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 2359296,
@@ -1765,7 +1813,7 @@
       "variant_id": "ae77b010b7bd02f43170"
     },
     {
-      "executable": "30c697727239eccc5c9518a72d2e65cdbf5745f4fef6910be42203bfdabf8129",
+      "executable": "d062c4da7caf5c1968fa34558506af74fb04ee853d05421c3c9782bf075c221e",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 1048576,
@@ -1885,7 +1933,7 @@
       "variant_id": "af695faacf72b30cf459"
     },
     {
-      "executable": "3d90d734e218d8255e4ea0307e326aad000aa883b37459e7d793db2ee2f68368",
+      "executable": "d8f726ae00bd00221fd46418936dfa7c0299f73ce27a4d9af31ff1defbe52a19",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 65536,

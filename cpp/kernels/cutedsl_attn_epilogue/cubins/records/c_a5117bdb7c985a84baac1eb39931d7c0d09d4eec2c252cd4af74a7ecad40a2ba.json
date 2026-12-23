@@ -179,18 +179,6 @@
       "target_arch": "sm_107a",
       "target_sm": 107
     },
-    "c5b2ac7ec70a99e754cf14800f094ac58b48d9357a2c22f8eda988310df64cf8": {
-      "dtype": "bf16",
-      "dynamic_smem_bytes": 230400,
-      "image_sha256": "628e4b69acb1075ab4ae47b05f868e898917cc7f4d3baecf3312c72a84fa0cde",
-      "image_size": 93744,
-      "kernel_sm": 90,
-      "kernel_symbol": "2312e5c43635910d29907b8480aa96b08ad3ddb8597af2e41043f21c162b7fcd",
-      "launch_abi": "attn_epilogue_sm90_streamed_v1",
-      "sm90_launch": "d3ec7dbfe258fb39d0c7c394ae7b2dff8ad35912a7b67308ddea69b40e90cb6a",
-      "target_arch": "sm_90a",
-      "target_sm": 90
-    },
     "c5c284b2467e310d8a92abec64cb517c9900b446b3466c872468f6390ec425f4": {
       "dtype": "bf16",
       "dynamic_smem_bytes": 53248,
@@ -339,7 +327,7 @@
       "variant_id": "c017f96ddb33dc4cb6d3"
     },
     {
-      "executable": "47df004027756dabb3ae8eae155f2519fb5a6dd2f8f750bfeca3431faec219a0",
+      "executable": "1486b061a48f866e6cf4e2befdfe658b782d5916399f5c9b0818ac5f44cea698",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 36864,
@@ -379,7 +367,7 @@
       "variant_id": "c05f630f51c4f29ea329"
     },
     {
-      "executable": "da3817f8a6652c85785dde8d8439d0aebee91930b5367a11c6645284bc9bcf8e",
+      "executable": "6605917aa7cfa9b8238ef403a023be97ea83816c7bf858affc24e5e19f7c5820",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 1048576,
@@ -399,7 +387,7 @@
       "variant_id": "c0b6bb52cc6213ed6e0f"
     },
     {
-      "executable": "edc6c039af705a8310e405c4c71f82291e8e9d31f0e8c960acaa69c8ef57924e",
+      "executable": "a9634ee6d5b291a3c6cf00d221275ec5e47eb9d39c9ae4390c30011802f99c96",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 4096,
@@ -868,7 +856,7 @@
       "variant_id": "c752c8314ef07b779825"
     },
     {
-      "executable": "4dd6c238d6466f17bd43ad0f827c1913de2894cd3b00cdf5be52e47f2a6cf7c4",
+      "executable": "35d85925bba5287814c65c31e618b5141b911653ca13039c84dc43fc95c7be7b",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 16384,
@@ -1028,7 +1016,7 @@
       "variant_id": "c8bbf4a7d29b59dc3d0e"
     },
     {
-      "executable": "30c697727239eccc5c9518a72d2e65cdbf5745f4fef6910be42203bfdabf8129",
+      "executable": "d062c4da7caf5c1968fa34558506af74fb04ee853d05421c3c9782bf075c221e",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 2359296,
@@ -1208,7 +1196,7 @@
       "variant_id": "cb7342d263671cfaa82c"
     },
     {
-      "executable": "5cfefc0e9471895a9f2d5c3640a19c91a519ed7d486951f513e80dafd457c291",
+      "executable": "6ef14afd73553ab77d7916ec57b9fc0ea229331a14ec4da90b17798404b48191",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 147456,
@@ -1497,7 +1485,7 @@
       "variant_id": "cdddec4bffc16f9ba64d"
     },
     {
-      "executable": "e41992c561864b2b0c9a212053ced03712ce995ee78061b1c05c06ed7448fb8b",
+      "executable": "4098e6645ce72bddcf565fe531f4aa918502940c71423f2cc5277cb59dd7a080",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 1048576,
@@ -1577,7 +1565,7 @@
       "variant_id": "ce8e924404e9fbbfb1a6"
     },
     {
-      "executable": "777186feff2305ef01dae5cb3d538663303566d30df6ce987ea9af756ed0c280",
+      "executable": "b57dffaf7a002e6ca980462a6f766594ca1d1e390400e168ab87d477f32d9cd0",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 16384,
@@ -1617,7 +1605,7 @@
       "variant_id": "cef2ec23c76da0b26f26"
     },
     {
-      "executable": "3d90d734e218d8255e4ea0307e326aad000aa883b37459e7d793db2ee2f68368",
+      "executable": "d8f726ae00bd00221fd46418936dfa7c0299f73ce27a4d9af31ff1defbe52a19",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 262144,
@@ -1783,7 +1771,7 @@
       "variant_id": "cf1d14598c01adb6a710"
     },
     {
-      "executable": "3d5e1cd6dd3d3a69753ba47dda4175f5a7d543bf83129a78f45d2571dd5b7f5e",
+      "executable": "a7d13c59338b23639340863d381885029305903ffb111d65581bcda4b3a149e6",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 1048576,
@@ -1823,7 +1811,7 @@
       "variant_id": "cf4bec37a28697a6e6e3"
     },
     {
-      "executable": "efe42e9cb7ff0ade6ec6b0c00c2a975908e898b5ed5a42bda43a39cab08d5153",
+      "executable": "203c484f7c31190ddfdaebe45c53771e52abcde2289e41837d24f39daf86052e",
       "runtime_metadata": {
         "blocks_per_sm": 1,
         "bucket": 65536,

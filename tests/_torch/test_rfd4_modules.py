@@ -2294,7 +2294,8 @@ def test_rfproteina_decoder_shapes_and_ca_anchoring() -> None:
     assert all(mask_bias is attention_mask_biases[0] for mask_bias in attention_mask_biases[1:])
 
     # The generated CA is authoritative and the padded tail stays empty.
-    torch.testing.assert_close(output["coords"][..., 1, :], backbone_ca)
+    torch.testing.assert_close(output["coords"][mask, 1, :], backbone_ca[mask])
+    assert torch.count_nonzero(output["coords"][~mask]) == 0
     assert torch.count_nonzero(output["sequence_logits"][1, 7:]) == 0
 
 
@@ -3493,3 +3494,162 @@ def test_feature_contract_rejects_parameter_free_semantic_changes() -> None:
         )
     with pytest.raises(ValueError, match="xt_pair_dist_max"):
         validate_reference_config({"xt_pair_dist_max": 30.0}, _small_config(), RFProteinaRepresentationConfig())
+
+
+def test_unified_decoder_separates_attention_mask_from_emit_mask() -> None:
+    """Unified decoder attends over ``mask`` (including non-context atomized tokens) and emits on ``emit_mask``."""
+    config = RFProteinaDecoderConfig(
+        dtype="float32",
+        transformer_dtype="float32",
+        input_schema="unified",
+        use_pair_bias=False,
+        precompute_bias=False,
+        use_atom_presence=True,
+        num_layers=1,
+        token_dim=32,
+        pair_dim=16,
+        condition_dim=8,
+        num_heads=4,
+        num_residue_types=33,
+    )
+    decoder = RFProteinaLatentDecoder(config).cuda().eval()
+    init_module_weights(decoder)
+
+    torch.manual_seed(17)
+    backbone_ca = torch.randn(2, 5, 3, device="cuda")
+    local_latents = torch.randn(2, 5, config.latent_dim, device="cuda")
+    # Row 0: token 0, 2 emitted; token 1 is non-context atomized (in attention, not emitted);
+    # token 3 is in-context/masked; token 4 is padded. Row 1: all-False attention mask.
+    attn_mask = torch.tensor(
+        [[True, True, True, False, False], [False, False, False, False, False]],
+        device="cuda",
+    )
+    emit_mask = torch.tensor(
+        [[True, False, True, False, False], [False, False, False, False, False]],
+        device="cuda",
+    )
+    token_type = torch.tensor([[0, 3, 0, 99, 99], [99, 99, 99, 99, 99]], device="cuda")
+    # Poison masked inputs with NaN to ensure torch.where guards prevent NaN * 0 contamination.
+    backbone_ca[0, 3:] = float("nan")
+    backbone_ca[1] = float("nan")
+    local_latents[0, 1] = float("nan")
+    local_latents[0, 3:] = float("nan")
+    local_latents[1] = float("nan")
+
+    with torch.inference_mode():
+        base = decoder(backbone_ca, local_latents, attn_mask, token_type=token_type, emit_mask=emit_mask)
+
+        # Perturbing backbone_ca on the non-context atomized token must influence emitted tokens via attention.
+        moved_ca = backbone_ca.clone()
+        moved_ca[0, 1] += 5.0
+        moved = decoder(moved_ca, local_latents, attn_mask, token_type=token_type, emit_mask=emit_mask)
+
+        # Perturbing local_latents on a non-emitted token must have zero effect.
+        changed_latents = local_latents.clone()
+        changed_latents[0, 1] = 123.0
+        same = decoder(backbone_ca, changed_latents, attn_mask, token_type=token_type, emit_mask=emit_mask)
+
+        # Default emit_mask=None must still mask masked-out backbone_ca (including NaNs) to zero.
+        clean_latents = torch.where(attn_mask.unsqueeze(-1), torch.nan_to_num(local_latents), float("nan"))
+        default_emit = decoder(backbone_ca, clean_latents, attn_mask, token_type=token_type)
+
+    for key in ("coords", "sequence_logits", "residue_type", "atom_presence_logits"):
+        assert torch.isfinite(base[key]).all(), f"{key} produced non-finite values"
+    assert torch.isfinite(default_emit["coords"]).all()
+    assert not default_emit["coords"][~attn_mask].any()
+    assert not torch.allclose(base["sequence_logits"][0, 0], moved["sequence_logits"][0, 0])
+    torch.testing.assert_close(base["coords"], same["coords"], atol=0, rtol=0)
+    torch.testing.assert_close(base["sequence_logits"], same["sequence_logits"], atol=0, rtol=0)
+    assert not base["coords"][~emit_mask].any()
+    assert not base["sequence_logits"][~emit_mask].any()
+    assert not base["residue_type"][~emit_mask].any()
+
+
+def test_unified_encoder_separates_attention_mask_and_ignores_residue_type() -> None:
+    """Unified encoder attends over ``attention_mask``, emits on ``can_be_encoded``, and ignores ``residue_type``."""
+    config = _chemistry_encoder_config(dtype="float32", transformer_dtype="float32")
+    encoder = RFProteinaLatentEncoder(config).cuda().eval()
+    init_module_weights(encoder)
+    torch.manual_seed(23)
+    coordinates = torch.randn(2, 5, 37, 3, device="cuda") * 0.2
+    atom_mask = torch.zeros(2, 5, 37, dtype=torch.bool, device="cuda")
+    atom_mask[:, :, :4] = True
+    padding_mask = torch.tensor([[True, True, True, True, False], [True, True, False, False, False]], device="cuda")
+    # Token 1 is non-context atomized (in attention, not emitted); token 3 is in-context (excluded); row 1 all-False.
+    attention_mask = torch.tensor(
+        [[True, True, True, False, False], [False, False, False, False, False]],
+        device="cuda",
+    )
+    can_be_encoded = torch.tensor(
+        [[True, False, True, False, False], [False, False, False, False, False]],
+        device="cuda",
+    )
+    token_type = torch.tensor([[0, 3, 0, 99, 99], [99, 99, 99, 99, 99]], device="cuda")
+    coordinates[0, 3:] = float("nan")
+    coordinates[1] = float("nan")
+    vocab147_residue_type = torch.full((2, 5), 120, dtype=torch.long, device="cuda")
+
+    with torch.inference_mode():
+        without_res = encoder(
+            coordinates,
+            atom_mask,
+            None,
+            padding_mask,
+            can_be_encoded=can_be_encoded,
+            attention_mask=attention_mask,
+            token_type=token_type,
+            sample=False,
+        )
+        with_147_res = encoder(
+            coordinates,
+            atom_mask,
+            vocab147_residue_type,
+            padding_mask,
+            can_be_encoded=can_be_encoded,
+            attention_mask=attention_mask,
+            token_type=token_type,
+            sample=False,
+        )
+        moved_coords = coordinates.clone()
+        moved_coords[0, 1, :4] += 5.0
+        moved = encoder(
+            moved_coords,
+            atom_mask,
+            None,
+            padding_mask,
+            can_be_encoded=can_be_encoded,
+            attention_mask=attention_mask,
+            token_type=token_type,
+            sample=False,
+        )
+
+    torch.testing.assert_close(without_res["encoding_mask"], can_be_encoded)
+    for key in ("mean", "log_scale", "z_latent"):
+        assert torch.isfinite(without_res[key]).all(), f"{key} produced non-finite values"
+        torch.testing.assert_close(without_res[key], with_147_res[key], atol=0, rtol=0)
+        assert not without_res[key][~can_be_encoded].any()
+    assert not torch.allclose(without_res["mean"][0, 0], moved["mean"][0, 0])
+
+
+def test_decoder_left_align_tracks_restores_holed_mask_order() -> None:
+    """Left-aligning holed decoder tracks produces 1...1 0...0 masks and restores exact token order."""
+    from bionemo_ir._torch.layers.transformers.local_latents_decoder import (
+        _left_align_transformer_tracks,
+        _restore_token_order,
+    )
+
+    torch.manual_seed(5)
+    single = torch.randn(2, 5, 8, device="cuda")
+    pair = torch.randn(2, 5, 5, 4, device="cuda")
+    mask = torch.tensor(
+        [[True, False, True, False, True], [False, True, True, False, False]],
+        device="cuda",
+    )
+    aligned_single, aligned_pair, aligned_mask, permutation = _left_align_transformer_tracks(single, pair, mask)
+    assert permutation is not None
+    assert bool(torch.all(aligned_mask[:, :-1] >= aligned_mask[:, 1:]))
+    torch.testing.assert_close(_restore_token_order(aligned_single, permutation), single, atol=0, rtol=0)
+    # Pair axes must move together with the single track.
+    for b in range(2):
+        idx = permutation[b]
+        torch.testing.assert_close(aligned_pair[b], pair[b][idx][:, idx], atol=0, rtol=0)

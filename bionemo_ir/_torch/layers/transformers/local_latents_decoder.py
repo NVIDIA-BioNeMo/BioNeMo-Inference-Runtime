@@ -129,6 +129,46 @@ def sequence_separation_bin_indices(token_index: torch.Tensor, num_bins: int) ->
     return torch.bucketize(separation.to(torch.float32), bin_limits)
 
 
+def _left_align_transformer_tracks(
+    single: torch.Tensor,
+    pair: torch.Tensor,
+    mask: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Permute tokens so valid entries are left-aligned when ``mask`` has holes.
+
+    CuTeDSL pairwise attention consumes only the number of valid keys and
+    therefore requires ``1...1 0...0`` masks. Autoencoder masks can contain
+    holes after excluding in-context conditioning tokens or non-encodable
+    residues. The transformer is permutation equivariant when both pair axes
+    move with the single track, so align those tracks and restore output order
+    later.
+    """
+    mask = mask.to(torch.bool)
+    if mask.shape[-1] < 2 or bool(torch.all(mask[..., :-1] >= mask[..., 1:])):
+        return single, pair, mask, None
+
+    permutation = torch.argsort((~mask).to(torch.int8), dim=-1, stable=True)
+    single = torch.gather(
+        single,
+        1,
+        permutation.unsqueeze(-1).expand(-1, -1, single.shape[-1]),
+    )
+    batch_index = torch.arange(pair.shape[0], device=pair.device)[:, None, None]
+    pair = pair[batch_index, permutation[:, :, None], permutation[:, None, :]]
+    mask = torch.gather(mask, 1, permutation)
+    return single, pair, mask, permutation
+
+
+def _restore_token_order(value: torch.Tensor, permutation: torch.Tensor | None) -> torch.Tensor:
+    """Scatter a left-aligned transformer output back to input token order."""
+    if permutation is None:
+        return value
+    index = permutation
+    for _ in range(value.ndim - 2):
+        index = index.unsqueeze(-1)
+    return torch.empty_like(value).scatter_(1, index.expand_as(value), value)
+
+
 class RFProteinaLatentDecoder(nn.Module):
     """Decode ``(bb_ca, local_latents)`` into atom37 coordinates and sequence.
 
@@ -317,11 +357,11 @@ class RFProteinaLatentDecoder(nn.Module):
             if token_type.shape != mask.shape:
                 raise ValueError(f"token_type must have shape {tuple(mask.shape)}, got {tuple(token_type.shape)}")
             token_type = token_type.to(device=mask.device, dtype=torch.long)
-            invalid_token_type = (token_type < 0) | (token_type >= self.token_type_embedding.num_embeddings)
+            invalid_token_type = mask & ((token_type < 0) | (token_type >= self.token_type_embedding.num_embeddings))
             if torch.any(invalid_token_type):
                 values = torch.unique(token_type[invalid_token_type]).detach().cpu().tolist()
                 raise ValueError(f"token_type contains invalid values {values}")
-            single_features.append(self.token_type_embedding(token_type))
+            single_features.append(self.token_type_embedding(token_type.masked_fill(~mask, 0)))
 
             if conditional_residue_type is None or conditional_residue_mask is None:
                 conditioned_sequence = torch.zeros(
@@ -333,7 +373,7 @@ class RFProteinaLatentDecoder(nn.Module):
             else:
                 if conditional_residue_type.shape != mask.shape or conditional_residue_mask.shape != mask.shape:
                     raise ValueError("conditional residue tensors must have shape [B, N]")
-                conditional_residue_mask = conditional_residue_mask.to(device=mask.device, dtype=torch.bool)
+                conditional_residue_mask = conditional_residue_mask.to(device=mask.device, dtype=torch.bool) & mask
                 conditional_residue_type = conditional_residue_type.to(device=mask.device, dtype=torch.long)
                 conditional_residue_type = conditional_residue_type * conditional_residue_mask
                 conditioned_sequence = self.conditional_residue_embedding(conditional_residue_type)
@@ -390,23 +430,33 @@ class RFProteinaLatentDecoder(nn.Module):
         token_type: torch.Tensor | None = None,
         conditional_residue_type: torch.Tensor | None = None,
         conditional_residue_mask: torch.Tensor | None = None,
+        emit_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Decode a product-space state.
 
         Args:
             backbone_ca: CA coordinates in nanometres ``[B, N, 3]``.
             local_latents: Per-token latents ``[B, N, latent_dim]``.
-            mask: Boolean valid-token mask ``[B, N]``.
+            mask: Boolean attention mask ``[B, N]`` (tokens visible to the decoder).
             token_index: Optional 1-based token positions ``[B, N]``.
             metadata: Optional pairwise-attention metadata.
             buffers: Optional preallocated Torch buffers.
             token_type: Optional token-kind IDs ``[B, N]``. For the unified
-                33-class decoder, this constrains each token to the matching
+                decoder, this constrains each emitted token to the matching
                 protein, RNA, DNA, atomized, or unknown output classes.
             conditional_residue_type: Optional conditioned residue classes
                 ``[B, N]`` of the unified decoder.
             conditional_residue_mask: Which tokens ``conditional_residue_type``
                 holds a condition for, ``[B, N]``.
+            emit_mask: Optional boolean mask ``[B, N]`` of tokens whose outputs
+                are reconstructed. Defaults to ``mask``; when narrower (for
+                instance when non-context atomized tokens participate in unified
+                decoder self-attention without emitting local latents), attention
+                still runs over ``mask`` while ``local_latents``, ``coords``,
+                ``sequence_logits``, and ``residue_type`` are masked to
+                ``mask & emit_mask`` (``atom_presence_logits`` stays raw to
+                match upstream ``DecoderTransformer``; :meth:`RFProteina.decode`
+                masks non-emitted presence logits to ``-inf``).
         Returns:
             Coordinates [B, N, 37, 3] in nm, sequence logits and their argmax,
             and raw presence logits [B, N, 37] when the checkpoint has that head.
@@ -414,10 +464,18 @@ class RFProteinaLatentDecoder(nn.Module):
             residue overrides, atom selection and structure assembly.
         """
         mask = mask.to(torch.bool)
+        if emit_mask is None:
+            emit = mask
+        else:
+            if emit_mask.shape != mask.shape:
+                raise ValueError(f"emit_mask must have shape {tuple(mask.shape)}, got {tuple(emit_mask.shape)}")
+            emit = mask & emit_mask.to(device=mask.device, dtype=torch.bool)
+        masked_backbone_ca = torch.where(mask.unsqueeze(-1), backbone_ca, 0.0)
+        masked_local_latents = torch.where(emit.unsqueeze(-1), local_latents, 0.0)
         valid = mask.unsqueeze(-1).to(self.dtype)
         single, pair = self._build_representations(
-            backbone_ca,
-            local_latents,
+            masked_backbone_ca,
+            masked_local_latents,
             mask,
             valid,
             token_index,
@@ -426,14 +484,18 @@ class RFProteinaLatentDecoder(nn.Module):
             conditional_residue_mask,
         )
 
+        attn_mask = mask
+        permutation = None
+        if self.config.pairwise_attention_backend == "CuTeDSL" and pair is not None:
+            single, pair, attn_mask, permutation = _left_align_transformer_tracks(single, pair, attn_mask)
         precomputed_single_masks = precompute_single_masks(
             self.config.pairwise_attention_backend,
-            mask,
+            attn_mask,
             inf=self.config.mask_inf,
         )
-        condition = torch.zeros(*mask.shape, self.config.condition_dim, device=mask.device, dtype=self.dtype)
-        condition = self.transition_c_1(condition, mask)
-        condition = self.transition_c_2(condition, mask)
+        condition = torch.zeros(*attn_mask.shape, self.config.condition_dim, device=attn_mask.device, dtype=self.dtype)
+        condition = self.transition_c_1(condition, attn_mask)
+        condition = self.transition_c_2(condition, attn_mask)
         # Only the transformer stack runs in reduced precision. The factories,
         # condition transitions, and output heads stay in the decoder dtype.
         single = single.to(self.transformer_dtype)
@@ -453,7 +515,7 @@ class RFProteinaLatentDecoder(nn.Module):
                         single,
                         biases[i],
                         condition,
-                        mask,
+                        attn_mask,
                         metadata=metadata,
                         buffers=buffers,
                         precomputed_single_masks=precomputed_single_masks,
@@ -467,14 +529,15 @@ class RFProteinaLatentDecoder(nn.Module):
                     single,
                     pair,
                     condition,
-                    mask,
+                    attn_mask,
                     metadata=metadata,
                     buffers=buffers,
                     precomputed_single_masks=precomputed_single_masks,
                 )
 
-        single = single.to(self.dtype)
-        sequence_logits = self.logit_linear(single) * valid
+        single = _restore_token_order(single, permutation)
+        single = torch.where(mask.unsqueeze(-1), single.to(self.dtype), 0.0)
+        sequence_logits = torch.where(emit.unsqueeze(-1), self.logit_linear(single), 0.0)
         if token_type is not None:
             allowed_residue_types = self.allowed_residue_types(sequence_logits.device)
             if allowed_residue_types is not None:
@@ -482,7 +545,7 @@ class RFProteinaLatentDecoder(nn.Module):
                     raise ValueError(f"token_type must have shape {tuple(mask.shape)}, got {tuple(token_type.shape)}")
                 token_type = token_type.to(device=sequence_logits.device, dtype=torch.long)
                 max_token_type = allowed_residue_types.shape[0] - 1
-                invalid = (token_type < 0) | (token_type > max_token_type)
+                invalid = mask & ((token_type < 0) | (token_type > max_token_type))
                 if torch.any(invalid):
                     bad_values = torch.unique(token_type[invalid]).detach().cpu().tolist()
                     raise ValueError(
@@ -490,22 +553,24 @@ class RFProteinaLatentDecoder(nn.Module):
                         "unified AE decoding; got invalid values "
                         f"{bad_values}"
                     )
-                allowed_per_token = allowed_residue_types[token_type] | ~mask.unsqueeze(-1)
+                safe_token_type = token_type.masked_fill(~mask, 0)
+                allowed_per_token = allowed_residue_types[safe_token_type] | ~emit.unsqueeze(-1)
                 sequence_logits = sequence_logits.masked_fill(
                     ~allowed_per_token, torch.finfo(sequence_logits.dtype).min
                 )
-        coords = (self.struct_linear(single) * valid).unflatten(-1, (ATOM37_SIZE, 3))
+        coords = torch.where(emit.unsqueeze(-1), self.struct_linear(single), 0.0).unflatten(-1, (ATOM37_SIZE, 3))
 
         # The generated CA is authoritative: OSS zeroes the predicted CA slot
         # and (when abs_coors is False) treats the rest as offsets from it.
         coords = coords.clone()
         coords[..., ATOM37_CA_INDEX, :] = 0.0
         if self.absolute_coordinates:
-            coords[..., ATOM37_CA_INDEX, :] = backbone_ca.to(coords.dtype)
+            coords[..., ATOM37_CA_INDEX, :] = masked_backbone_ca.to(coords.dtype)
         else:
-            coords = coords + backbone_ca.to(coords.dtype).unsqueeze(-2)
+            coords = coords + masked_backbone_ca.to(coords.dtype).unsqueeze(-2)
+        coords = torch.where(emit[..., None, None], coords, 0.0)
 
-        residue_type = torch.argmax(sequence_logits, dim=-1) * mask
+        residue_type = torch.where(emit, torch.argmax(sequence_logits, dim=-1), 0)
         output = {"coords": coords, "sequence_logits": sequence_logits, "residue_type": residue_type}
         if self.atom_presence_linear is not None:
             output["atom_presence_logits"] = self.atom_presence_linear(single)

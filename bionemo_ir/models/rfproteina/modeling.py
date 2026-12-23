@@ -187,6 +187,9 @@ _DECODE_BATCH_KEYS = frozenset(
         "supports_local_latent",
         "coord_cond_mask",
         "token_type",
+        "can_be_encoded",
+        "ae_attention_mask",
+        FLOW_BACKBONE_MASK,
         conditions.SEQUENCE,
     }
 )
@@ -270,6 +273,24 @@ def _drop_undecodable_tokens(
     return can_be_encoded
 
 
+def _resolve_ae_attention_mask(
+    static_features: Mapping[str, torch.Tensor],
+    padding_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Resolve the autoencoder attention mask (``P & ~C``) when present in features or arguments."""
+    if attention_mask is not None:
+        return _normalize_token_mask("attention_mask", attention_mask, padding_mask)
+    if "ae_attention_mask" in static_features:
+        return _normalize_token_mask("ae_attention_mask", static_features["ae_attention_mask"], padding_mask)
+    if "is_in_context_conditioning" in static_features:
+        in_ctx = _normalize_token_mask(
+            "is_in_context_conditioning", static_features["is_in_context_conditioning"], padding_mask
+        )
+        return padding_mask & ~in_ctx
+    return None
+
+
 def _resolve_runtime_masks(
     static_features: Mapping[str, torch.Tensor],
     padding_mask: torch.Tensor,
@@ -279,11 +300,21 @@ def _resolve_runtime_masks(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Resolve sampler masks from an already-tensorized feature batch."""
     padding_mask = padding_mask.to(torch.bool)
-    can_be_encoded = _normalize_token_mask(
-        "can_be_encoded",
-        static_features.get("can_be_encoded", padding_mask) if can_be_encoded is None else can_be_encoded,
-        padding_mask,
-    )
+    if can_be_encoded is not None:
+        can_be_encoded = _normalize_token_mask("can_be_encoded", can_be_encoded, padding_mask)
+    elif "can_be_encoded" in static_features:
+        can_be_encoded = _normalize_token_mask("can_be_encoded", static_features["can_be_encoded"], padding_mask)
+    else:
+        can_be_encoded = padding_mask.clone()
+        if "is_in_context_conditioning" in static_features:
+            in_ctx = _normalize_token_mask(
+                "is_in_context_conditioning", static_features["is_in_context_conditioning"], padding_mask
+            )
+            can_be_encoded = can_be_encoded & ~in_ctx
+        if "supports_local_latent" in static_features:
+            can_be_encoded = can_be_encoded & _normalize_token_mask(
+                "supports_local_latent", static_features["supports_local_latent"], padding_mask
+            )
     has_known_index = static_features.get("has_known_index")
     if has_known_index is None and conditions.INDEX_MASK in static_features:
         index_mask = static_features[conditions.INDEX_MASK]
@@ -295,14 +326,16 @@ def _resolve_runtime_masks(
         else:
             has_known_index = index_mask
     if has_known_index is not None:
-        can_be_encoded &= _normalize_token_mask(
+        can_be_encoded = can_be_encoded & _normalize_token_mask(
             "has_known_index",
             has_known_index,
             padding_mask,
         )
     if FLOW_BACKBONE_MASK in static_features:
         # Local latents are emitted only where the backbone is.
-        can_be_encoded &= _normalize_token_mask(FLOW_BACKBONE_MASK, static_features[FLOW_BACKBONE_MASK], padding_mask)
+        can_be_encoded = can_be_encoded & _normalize_token_mask(
+            FLOW_BACKBONE_MASK, static_features[FLOW_BACKBONE_MASK], padding_mask
+        )
     token_type = static_features.get("token_type")
     if token_type is not None:
         can_be_encoded = _drop_undecodable_tokens(can_be_encoded, token_type, padding_mask, decoder_num_residue_types)
@@ -836,6 +869,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         can_be_encoded: torch.Tensor | None = None,
         generator: torch.Generator | None = None,
         sample_latent: bool = True,
+        attention_mask: torch.Tensor | None = None,
     ) -> RFProteinaCleanStateEncoding:
         """Encode an existing atom37 protein into a clean product-space state.
 
@@ -853,10 +887,6 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             atom_mask = static_features.get("atom37_mask")
         if atom_mask is None:
             raise ValueError("atom_mask or static_features['atom37_mask'] is required for encoding")
-        if residue_type is None:
-            residue_type = static_features.get("residue_type")
-        if residue_type is None:
-            raise ValueError("residue_type or static_features['residue_type'] is required for encoding")
 
         padding_mask = static_features["padding_mask"].to(device=coordinates.device, dtype=torch.bool)
         can_be_encoded, _ = _resolve_runtime_masks(
@@ -867,8 +897,20 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             decoder_num_residue_types=self.decoder.num_residue_types,
         )
         encoder = self._ensure_encoder(coordinates.device)
-        encoder_residue_type = residue_type.to(device=coordinates.device)
-        if encoder.num_residue_types == LEGACY_RESIDUE_TYPES:
+        if residue_type is None:
+            residue_type = static_features.get("residue_type")
+        if residue_type is None and encoder.config.input_schema != "unified":
+            raise ValueError("residue_type or static_features['residue_type'] is required for encoding")
+
+        encoder_attention_mask = None
+        if encoder.config.input_schema == "unified":
+            encoder_attention_mask = _resolve_ae_attention_mask(static_features, padding_mask, attention_mask)
+            if encoder_attention_mask is None:
+                encoder_attention_mask = padding_mask
+            can_be_encoded = can_be_encoded & encoder_attention_mask
+
+        encoder_residue_type = None if residue_type is None else residue_type.to(device=coordinates.device)
+        if encoder_residue_type is not None and encoder.num_residue_types == LEGACY_RESIDUE_TYPES:
             # Model inputs use the pipeline's unified residue space
             # (<M>=0, ALA=1, ..., TYR=20), while the released protein-only
             # autoencoder was trained on ALA=0, ..., TYR=19.
@@ -883,6 +925,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             residue_type=encoder_residue_type,
             mask=padding_mask,
             can_be_encoded=can_be_encoded,
+            attention_mask=encoder_attention_mask,
             token_type=(
                 None
                 if "token_type" not in static_features
@@ -918,9 +961,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             generator=generator,
             sample=sample_latent,
         )
-        valid = padding_mask.unsqueeze(-1).to(self.state_dtype)
         clean_state = {
-            "bb_ca": coordinates[:, :, 1].to(self.state_dtype) * valid,
+            "bb_ca": torch.where(padding_mask.unsqueeze(-1), coordinates[:, :, 1].to(self.state_dtype), 0.0),
             "local_latents": output["z_latent"].to(self.state_dtype),
         }
         return RFProteinaCleanStateEncoding(
@@ -1207,6 +1249,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         can_be_encoded: torch.Tensor | None = None,
         conditional_residue_type: torch.Tensor | None = None,
         conditional_residue_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> RFProteinaDecodedOutput:
         """Return numerical decoder predictions in the original token layout.
 
@@ -1216,8 +1259,11 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         Coordinates are [B, N, 37, 3] in nm; sequence and optional atom-presence
         logits are returned without atom selection or coordinate restoration.
         Undecoded tokens have zero coordinates, residue ID -1 and presence -inf.
+        When ``attention_mask`` is supplied, decoder attention runs over
+        ``attention_mask`` while outputs are emitted on ``can_be_encoded & attention_mask``.
         """
         padding_mask = padding_mask.to(device=state["bb_ca"].device, dtype=torch.bool)
+        explicit_emit = can_be_encoded is not None
         if can_be_encoded is None:
             can_be_encoded = padding_mask
         else:
@@ -1227,6 +1273,15 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 can_be_encoded, token_type, padding_mask, self.decoder.num_residue_types
             )
             token_type = token_type.to(device=padding_mask.device)
+        if attention_mask is not None:
+            decoder_mask = _normalize_token_mask("attention_mask", attention_mask, padding_mask)
+            can_be_encoded = can_be_encoded & decoder_mask
+            if self.config.decoder.input_schema != "unified":
+                decoder_mask = can_be_encoded
+        elif not explicit_emit and self.config.decoder.input_schema == "unified":
+            decoder_mask = padding_mask
+        else:
+            decoder_mask = can_be_encoded
         if (conditional_residue_type is None) != (conditional_residue_mask is None):
             raise ValueError("conditional_residue_type and conditional_residue_mask must be supplied together")
         if conditional_residue_type is not None:
@@ -1237,70 +1292,32 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             ):
                 raise ValueError("conditional residue tensors must have the same shape as padding_mask")
             conditional_residue_type = conditional_residue_type.to(device=padding_mask.device)
-            conditional_residue_mask = conditional_residue_mask.to(device=padding_mask.device)
-        if torch.equal(can_be_encoded, padding_mask):
-            decoded = self.decoder(
-                backbone_ca=state["bb_ca"],
-                local_latents=state["local_latents"],
-                mask=padding_mask,
-                token_type=token_type,
-                conditional_residue_type=conditional_residue_type,
-                conditional_residue_mask=conditional_residue_mask,
+            conditional_residue_mask = (
+                conditional_residue_mask.to(device=padding_mask.device, dtype=torch.bool) & decoder_mask
             )
-            if "atom_presence_logits" in decoded:
-                decoded["atom_presence_logits"] = decoded["atom_presence_logits"].masked_fill(
-                    ~padding_mask.unsqueeze(-1), -torch.inf
-                )
-            decoded["coords"] = decoded["coords"].masked_fill(~padding_mask[..., None, None], 0)
-            decoded["residue_type"] = decoded["residue_type"].masked_fill(~padding_mask, -1)
-            return decoded
-
-        batch, tokens = padding_mask.shape
-        coordinates = torch.zeros(batch, tokens, ATOM37_SIZE, 3, device=padding_mask.device, dtype=self.decoder.dtype)
-        sequence_logits = torch.zeros(
-            batch, tokens, self.decoder.num_residue_types, device=padding_mask.device, dtype=self.decoder.dtype
+        # Legacy checkpoints previously compacted emitted tokens before decoding; cumulative
+        # 1-based positions preserve those compacted sequence separations in one batched call.
+        token_index = (
+            can_be_encoded.to(torch.long).cumsum(dim=-1) if self.config.decoder.input_schema != "unified" else None
         )
-        residue_types = torch.full((batch, tokens), -1, device=padding_mask.device, dtype=torch.long)
-        presence = (
-            torch.full(
-                (*padding_mask.shape, ATOM37_SIZE), -torch.inf, device=padding_mask.device, dtype=self.decoder.dtype
+        decoded = self.decoder(
+            backbone_ca=state["bb_ca"],
+            local_latents=state["local_latents"],
+            mask=decoder_mask,
+            token_index=token_index,
+            token_type=token_type,
+            conditional_residue_type=conditional_residue_type,
+            conditional_residue_mask=conditional_residue_mask,
+            emit_mask=can_be_encoded,
+        )
+        if "atom_presence_logits" in decoded:
+            decoded["atom_presence_logits"] = decoded["atom_presence_logits"].masked_fill(
+                ~can_be_encoded.unsqueeze(-1), -torch.inf
             )
-            if self.config.decoder.use_atom_presence
-            else None
-        )
-        for batch_index in range(batch):
-            encoded = can_be_encoded[batch_index]
-            if torch.any(encoded):
-                encoded_count = int(encoded.sum())
-                decoded = self.decoder(
-                    backbone_ca=state["bb_ca"][batch_index, encoded].unsqueeze(0),
-                    local_latents=state["local_latents"][batch_index, encoded].unsqueeze(0),
-                    mask=torch.ones(1, encoded_count, device=padding_mask.device, dtype=torch.bool),
-                    token_type=(None if token_type is None else token_type[batch_index, encoded].unsqueeze(0)),
-                    conditional_residue_type=(
-                        None
-                        if conditional_residue_type is None
-                        else conditional_residue_type[batch_index, encoded].unsqueeze(0)
-                    ),
-                    conditional_residue_mask=(
-                        None
-                        if conditional_residue_mask is None
-                        else conditional_residue_mask[batch_index, encoded].unsqueeze(0)
-                    ),
-                )
-                coordinates[batch_index, encoded] = decoded["coords"][0]
-                sequence_logits[batch_index, encoded] = decoded["sequence_logits"][0]
-                residue_types[batch_index, encoded] = decoded["residue_type"][0]
-                if presence is not None:
-                    presence[batch_index, encoded] = decoded["atom_presence_logits"][0]
-        output: RFProteinaDecodedOutput = {
-            "coords": coordinates,
-            "sequence_logits": sequence_logits,
-            "residue_type": residue_types,
-        }
-        if presence is not None:
-            output["atom_presence_logits"] = presence
-        return output
+        decoded["coords"] = decoded["coords"].masked_fill(~can_be_encoded[..., None, None], 0)
+        decoded["sequence_logits"] = decoded["sequence_logits"].masked_fill(~can_be_encoded.unsqueeze(-1), 0)
+        decoded["residue_type"] = decoded["residue_type"].masked_fill(~can_be_encoded, -1)
+        return decoded
 
     @property
     def sampler(self) -> SamplerSpec:
@@ -1607,8 +1624,12 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         if keys is None and "coords_nm" not in features and "coords" in features:
             features["coords_nm"] = features["coords"] / 10.0
         bb_mask, emit, _ = _compute_masks(features)
+        if "token_type" in features:
+            emit = _drop_undecodable_tokens(
+                emit, features["token_type"], features["padding_mask"].to(torch.bool), self.decoder.num_residue_types
+            )
         features.setdefault("can_be_encoded", emit)
-        features.setdefault("ae_attention_mask", features["padding_mask"].to(torch.bool))
+        features.setdefault("ae_attention_mask", bb_mask)
         features.setdefault("flow_backbone_mask", bb_mask)
         if batch_size is not None:
             features = expand_batch_features(features, batch_size)
@@ -1791,11 +1812,15 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         """Run :meth:`decode` on a feature mapping and normalize outputs onto CPU."""
         batch_size = int(state["bb_ca"].shape[0])
         features = self._prepare_batch(raw_features, batch_size=batch_size, keys=_DECODE_BATCH_KEYS)
-        emit = features["can_be_encoded"]
+        padding_mask = features["padding_mask"].to(torch.bool)
+        ae_attention = _normalize_token_mask("ae_attention_mask", features["ae_attention_mask"], padding_mask)
+        emit = _normalize_token_mask("can_be_encoded", features["can_be_encoded"], padding_mask) & ae_attention
+        if "token_type" in features:
+            emit = _drop_undecodable_tokens(emit, features["token_type"], padding_mask, self.decoder.num_residue_types)
         dev = self.device
         state_dev = {mode: state[mode].to(device=dev, dtype=self.state_dtype) for mode in PRODUCT_SPACE_MODALITIES}
         cond_seq = features.get(conditions.SEQUENCE)
-        cond_mask = None if cond_seq is None else (cond_seq != _MASK_CLASS_INDEX)
+        cond_mask = None if cond_seq is None else (cond_seq != _MASK_CLASS_INDEX) & ae_attention
         with torch.autocast(device_type=dev.type, enabled=False):
             decoded = self.decode(
                 state_dev,
@@ -1804,6 +1829,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 can_be_encoded=emit,
                 conditional_residue_type=cond_seq,
                 conditional_residue_mask=cond_mask,
+                attention_mask=ae_attention,
             )
         if "atom_presence_logits" not in decoded:
             raise RuntimeError("RFProteina.decode() must emit atom_presence_logits for design decoding")

@@ -1305,7 +1305,6 @@ def test_rfproteina_heads_get_the_masks_the_sampler_integrates_with() -> None:
 
 
 def test_rfproteina_reference_state_centers_over_the_generated_tokens_only() -> None:
-
     config = RFProteinaSimulationConfig()
     config.bb_ca.reference.zero_com_noise = True
     config.bb_ca.reference.stochastic_centering_mode = "none"  # the offset would move the centre on purpose
@@ -1956,3 +1955,204 @@ def test_predict_step_matches_partial_simulation_cuda_graphs_and_dynamic_conditi
         inf_out2 = model.predict_step(inf_batch, x, t, recycle_depth=2)
         assert not model._predict_step_cache
         assert not torch.allclose(inf_out2["bb_ca"]["v"], inf_out1["bb_ca"]["v"])
+
+
+def test_prepare_batch_sets_ae_attention_mask_to_non_context_tokens() -> None:
+    """``prepare_batch`` sets ``ae_attention_mask`` to ``padding_mask & ~is_in_context_conditioning``."""
+    model = _small_model()
+    batch = {
+        "padding_mask": torch.tensor([[True, True, True, True, False]]),
+        "is_in_context_conditioning": torch.tensor([[False, False, True, False, False]]),
+        "token_type": torch.tensor([[0, ATOMIZED_TOKEN_TYPE, 0, 0, 0]]),
+    }
+    prepared = model.prepare_batch(batch)
+    expected_attn = torch.tensor([[True, True, False, True, False]])
+    expected_emit = torch.tensor([[True, False, False, True, False]])
+    torch.testing.assert_close(prepared["ae_attention_mask"], expected_attn)
+    torch.testing.assert_close(prepared["flow_backbone_mask"], expected_attn)
+    torch.testing.assert_close(prepared["can_be_encoded"], expected_emit)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_decode_runs_batched_and_separates_attention_and_emit_masks() -> None:
+    """``decode`` executes a single batched decoder call, supports empty rows, and honours ``attention_mask``."""
+    model, _ = _encoder_setup(chemistry=False)
+    # Replace fixed-shape test stubs with real linear heads matching [B, N].
+    model.decoder.logit_linear = torch.nn.Linear(model.decoder.config.token_dim, 33, bias=False).cuda()
+    model.decoder.atom_presence_linear = torch.nn.Linear(model.decoder.config.token_dim, 37, bias=False).cuda()
+    init_module_weights(model.decoder)
+
+    torch.manual_seed(31)
+    padding_mask = torch.tensor([[True, True, True, True], [True, True, False, False]], device="cuda")
+    attention_mask = torch.tensor([[True, True, True, False], [False, False, False, False]], device="cuda")
+    can_be_encoded = torch.tensor([[True, False, True, False], [False, False, False, False]], device="cuda")
+    token_type = torch.tensor([[0, ATOMIZED_TOKEN_TYPE, 0, 0], [0, 0, 0, 0]], device="cuda")
+    state = {
+        "bb_ca": torch.randn(2, 4, 3, device="cuda"),
+        "local_latents": torch.randn(2, 4, model.config.trunk.latent_dim, device="cuda"),
+    }
+
+    with patch.object(model.decoder, "forward", wraps=model.decoder.forward) as forward:
+        decoded = model.decode(
+            state,
+            padding_mask,
+            token_type=token_type,
+            can_be_encoded=can_be_encoded,
+            attention_mask=attention_mask,
+        )
+        assert forward.call_count == 1
+
+    # Perturbing the non-context atomized token's backbone_ca changes emitted tokens via attention_mask.
+    moved_state = {"bb_ca": state["bb_ca"].clone(), "local_latents": state["local_latents"].clone()}
+    moved_state["bb_ca"][0, 1] += 5.0
+    moved = model.decode(
+        moved_state,
+        padding_mask,
+        token_type=token_type,
+        can_be_encoded=can_be_encoded,
+        attention_mask=attention_mask,
+    )
+    assert not torch.allclose(decoded["sequence_logits"][0, 0], moved["sequence_logits"][0, 0])
+
+    # Non-emitted tokens obey RFProteina.decode()'s masking contract, including all-False rows.
+    assert not decoded["coords"][~can_be_encoded].any()
+    assert not decoded["sequence_logits"][~can_be_encoded].any()
+    assert (decoded["residue_type"][~can_be_encoded] == -1).all()
+    assert torch.isneginf(decoded["atom_presence_logits"][~can_be_encoded]).all()
+    assert torch.isfinite(decoded["coords"]).all()
+    assert torch.isfinite(decoded["sequence_logits"]).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_rfproteina_encode_unified_accepts_omitted_or_147_residue_type_and_ae_attention_mask() -> None:
+    """Unified ``encode`` handles omitted or vocab-147 residue types and separates attention from emit masks."""
+    model, static_features = _encoder_setup(chemistry=True)
+    # Token 1 is non-context atomized; token 3 is in-context conditioning (excluded from AE attention).
+    features = {
+        "padding_mask": torch.tensor([[True, True, True, True]], device="cuda"),
+        "is_in_context_conditioning": torch.tensor([[False, False, False, True]], device="cuda"),
+        "token_type": torch.tensor([[0, ATOMIZED_TOKEN_TYPE, 0, 0]], device="cuda"),
+        "coords_nm": static_features["coords_nm"].clone(),
+        "atom37_mask": static_features["atom37_mask"].clone(),
+    }
+    encoded_no_res = model.encode(features, sample_latent=False)
+    encoded_vocab147 = model.encode(
+        {**features, "residue_type": torch.full((1, 4), 120, dtype=torch.long, device="cuda")},
+        sample_latent=False,
+    )
+
+    expected_emit = torch.tensor([[True, False, True, False]], device="cuda")
+    torch.testing.assert_close(encoded_no_res.encoding_mask, expected_emit)
+    torch.testing.assert_close(encoded_no_res.mean, encoded_vocab147.mean, atol=0, rtol=0)
+    assert not encoded_no_res.clean_state["local_latents"][~expected_emit].any()
+
+    # Non-context atomized token participates in encoder attention; in-context token does not.
+    moved_atomized = {**features, "coords_nm": features["coords_nm"].clone()}
+    moved_atomized["coords_nm"][0, 1] += 5.0
+    assert not torch.allclose(model.encode(moved_atomized, sample_latent=False).mean[0, 0], encoded_no_res.mean[0, 0])
+
+    moved_in_context = {**features, "coords_nm": features["coords_nm"].clone()}
+    moved_in_context["coords_nm"][0, 3] += 5.0
+    torch.testing.assert_close(
+        model.encode(moved_in_context, sample_latent=False).mean, encoded_no_res.mean, atol=0, rtol=0
+    )
+
+    # Raw batches with supports_local_latent or flow_backbone_mask match prepare_batch() without pre-preparation.
+    raw_with_supports = {
+        **features,
+        "token_type": torch.zeros(1, 4, dtype=torch.long, device="cuda"),
+        "supports_local_latent": torch.tensor([[True, False, True, False]], device="cuda"),
+    }
+    encoded_raw = model.encode(raw_with_supports, sample_latent=False)
+    encoded_prepared = model.encode(model.prepare_batch(raw_with_supports), sample_latent=False)
+    torch.testing.assert_close(encoded_raw.encoding_mask, expected_emit)
+    torch.testing.assert_close(encoded_raw.encoding_mask, encoded_prepared.encoding_mask)
+    torch.testing.assert_close(encoded_raw.mean, encoded_prepared.mean, atol=0, rtol=0)
+
+    raw_flow_only = {
+        "padding_mask": torch.tensor([[True, True, True, True]], device="cuda"),
+        "flow_backbone_mask": torch.tensor([[True, False, True, True]], device="cuda"),
+        "coords_nm": static_features["coords_nm"].clone(),
+        "atom37_mask": static_features["atom37_mask"].clone(),
+    }
+    encoded_flow_raw = model.encode(raw_flow_only, sample_latent=False)
+    encoded_flow_prepared = model.encode(model.prepare_batch(raw_flow_only), sample_latent=False)
+    torch.testing.assert_close(encoded_flow_raw.encoding_mask, encoded_flow_prepared.encoding_mask)
+    torch.testing.assert_close(encoded_flow_raw.mean, encoded_flow_prepared.mean, atol=0, rtol=0)
+
+    # Raw batches with explicit can_be_encoded and no ae_attention_mask/in-context mask also match prepare_batch().
+    raw_explicit_emit = {
+        "padding_mask": torch.tensor([[True, True, True, True]], device="cuda"),
+        "can_be_encoded": torch.tensor([[True, False, True, True]], device="cuda"),
+        "coords_nm": static_features["coords_nm"].clone(),
+        "atom37_mask": static_features["atom37_mask"].clone(),
+    }
+    encoded_emit_raw = model.encode(raw_explicit_emit, sample_latent=False)
+    encoded_emit_prepared = model.encode(model.prepare_batch(raw_explicit_emit), sample_latent=False)
+    torch.testing.assert_close(encoded_emit_raw.encoding_mask, encoded_emit_prepared.encoding_mask)
+    torch.testing.assert_close(encoded_emit_raw.mean, encoded_emit_prepared.mean, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_decode_batch_preserves_caller_ae_attention_and_emit_masks() -> None:
+    """``decode_batch`` preserves caller-supplied ``ae_attention_mask`` and ``can_be_encoded``."""
+    model, _ = _encoder_setup(chemistry=False)
+    model.decoder.logit_linear = torch.nn.Linear(model.decoder.config.token_dim, 33, bias=False).cuda()
+    model.decoder.atom_presence_linear = torch.nn.Linear(model.decoder.config.token_dim, 37, bias=False).cuda()
+    init_module_weights(model.decoder)
+
+    torch.manual_seed(41)
+    padding_mask = torch.tensor([[True, True, True, True]])
+    ae_attention_mask = torch.tensor([[True, False, True, True]])
+    can_be_encoded = torch.tensor([[True, True, False, True]])
+    raw_features = {
+        "padding_mask": padding_mask,
+        "ae_attention_mask": ae_attention_mask,
+        "can_be_encoded": can_be_encoded,
+        "token_type": torch.tensor([[0, 0, 0, 0]]),
+    }
+    state = {
+        "bb_ca": torch.randn(1, 4, 3),
+        "local_latents": torch.randn(1, 4, model.config.trunk.latent_dim),
+    }
+
+    batch_out = model.decode_batch(raw_features, state)
+    expected_emit = ae_attention_mask & can_be_encoded
+    torch.testing.assert_close(batch_out["emit_mask"], expected_emit)
+
+    direct_out = model.decode(
+        {mode: value.cuda() for mode, value in state.items()},
+        padding_mask.cuda(),
+        token_type=raw_features["token_type"].cuda(),
+        can_be_encoded=can_be_encoded.cuda(),
+        attention_mask=ae_attention_mask.cuda(),
+    )
+    torch.testing.assert_close(batch_out["coors_nm"], direct_out["coords"].cpu().float(), atol=0, rtol=0)
+    torch.testing.assert_close(
+        batch_out["atom_presence_logits"], direct_out["atom_presence_logits"].cpu(), atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_decode_legacy_holed_mask_preserves_compacted_separations() -> None:
+    """Legacy ``decode`` preserves compacted sequence-separation indices across interior mask holes."""
+    device = torch.device("cuda")
+    model = _small_model().to(device).eval()
+    init_module_weights(model)
+    assert model.config.decoder.input_schema != "unified"
+
+    torch.manual_seed(73)
+    padding_mask = torch.tensor([[True, True, True]], device=device)
+    can_be_encoded = torch.tensor([[True, False, True]], device=device)
+    state = {
+        "bb_ca": torch.randn(1, 3, 3, device=device),
+        "local_latents": torch.randn(1, 3, model.config.trunk.latent_dim, device=device),
+    }
+    holed = model.decode(state, padding_mask, can_be_encoded=can_be_encoded)
+    compacted_state = {mode: tensor[:, [0, 2]] for mode, tensor in state.items()}
+    compacted = model.decode(compacted_state, torch.tensor([[True, True]], device=device))
+
+    torch.testing.assert_close(holed["coords"][:, [0, 2]], compacted["coords"], atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(holed["sequence_logits"][:, [0, 2]], compacted["sequence_logits"], atol=1e-5, rtol=1e-5)
+    assert not holed["coords"][:, 1].any()
+    assert int(holed["residue_type"][0, 1]) == -1

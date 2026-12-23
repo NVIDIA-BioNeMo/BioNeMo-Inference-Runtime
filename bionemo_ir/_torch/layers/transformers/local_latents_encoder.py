@@ -441,7 +441,8 @@ class RFProteinaLatentEncoder(nn.Module):
             to the single representation ``[B, N, token_dim]``.
         """
         slots = (*expected_tokens, ATOM37_SIZE)
-        valid = atom_mask.to(device=device, dtype=torch.bool)
+        token_mask = token_valid.to(device=device, dtype=torch.bool)
+        valid = atom_mask.to(device=device, dtype=torch.bool) & token_mask.unsqueeze(-1)
 
         def checked(value: torch.Tensor | None, name: str, trailing: tuple[int, ...] = ()) -> torch.Tensor:
             expected = slots + trailing
@@ -452,7 +453,7 @@ class RFProteinaLatentEncoder(nn.Module):
             return value.to(device=device)
 
         counts = checked(bond_counts, "incident_bond_type_counts", (self.config.incident_bond_type_bins,))
-        counts = counts.to(self.dtype) * valid.unsqueeze(-1)
+        counts = torch.where(valid.unsqueeze(-1), counts.to(self.dtype), 0.0)
 
         elements = checked(element, "atom37_element").long().masked_fill(~valid, 0)
         if torch.any((elements < 0) | (elements >= self.config.num_elements)):
@@ -462,8 +463,7 @@ class RFProteinaLatentEncoder(nn.Module):
         charges = (charges + self.config.atom_charge_offset).clamp(0, self.config.num_atom_charges - 1)
         charges = charges.masked_fill(~valid, 0)
 
-        weights = (valid & token_valid.to(device=device, dtype=torch.bool).unsqueeze(-1)).to(self.dtype)
-        weights = weights.reshape(-1, ATOM37_SIZE)
+        weights = valid.to(self.dtype).reshape(-1, ATOM37_SIZE)
         slot = torch.arange(ATOM37_SIZE, device=device)
         element_rows = (elements + slot * self.config.num_elements).reshape(-1, ATOM37_SIZE)
         charge_rows = (charges + slot * self.config.num_atom_charges).reshape(-1, ATOM37_SIZE)
@@ -471,11 +471,11 @@ class RFProteinaLatentEncoder(nn.Module):
         chemistry += self.atom_charge_embedding(charge_rows, per_sample_weights=weights)
         return counts.flatten(start_dim=-2), chemistry.reshape(*expected_tokens, -1)
 
-    def build_representations(
+    def _build_representations_with_masks(
         self,
         coordinates: torch.Tensor,
         atom_mask: torch.Tensor,
-        residue_type: torch.Tensor,
+        residue_type: torch.Tensor | None,
         mask: torch.Tensor,
         can_be_encoded: torch.Tensor | None = None,
         token_type: torch.Tensor | None = None,
@@ -486,24 +486,40 @@ class RFProteinaLatentEncoder(nn.Module):
         atom37_element: torch.Tensor | None = None,
         atom37_charge: torch.Tensor | None = None,
         incident_bond_type_counts: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
-        """Build projected single/pair tracks and the effective encoder mask."""
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        """Build projected single/pair tracks along with separate attention and emit masks."""
         if coordinates.ndim != 4 or coordinates.shape[-2:] != (37, 3):
             raise ValueError(f"coordinates must have shape [B, N, 37, 3], got {tuple(coordinates.shape)}")
         batch, num_tokens = coordinates.shape[:2]
         expected_tokens = (batch, num_tokens)
-        for name, value in (("atom_mask", atom_mask), ("residue_type", residue_type), ("mask", mask)):
+        for name, value in (("atom_mask", atom_mask), ("mask", mask)):
             expected = expected_tokens + ((37,) if name == "atom_mask" else ())
             if value.shape != expected:
                 raise ValueError(f"{name} must have shape {expected}, got {tuple(value.shape)}")
+        if residue_type is not None and residue_type.shape != expected_tokens:
+            raise ValueError(f"residue_type must have shape {expected_tokens}, got {tuple(residue_type.shape)}")
 
-        encoding_mask = self._encoding_mask(mask, can_be_encoded, token_type)
-        invalid_residue = encoding_mask & ((residue_type < 0) | (residue_type >= self.num_residue_types))
-        if torch.any(invalid_residue):
-            values = torch.unique(residue_type[invalid_residue]).detach().cpu().tolist()
-            raise ValueError(
-                f"encodable residue_type values must be in [0, {self.num_residue_types - 1}], got {values}"
-            )
+        if attention_mask is not None:
+            if attention_mask.shape != expected_tokens:
+                raise ValueError(f"attention_mask must have shape {expected_tokens}, got {tuple(attention_mask.shape)}")
+            attn_mask = mask.to(torch.bool) & attention_mask.to(device=mask.device, dtype=torch.bool)
+            encoding_mask = self._encoding_mask(attn_mask, can_be_encoded, token_type)
+            if self.config.input_schema != "unified":
+                attn_mask = encoding_mask
+        else:
+            encoding_mask = self._encoding_mask(mask, can_be_encoded, token_type)
+            attn_mask = encoding_mask
+
+        if self.config.input_schema != "unified":
+            if residue_type is None:
+                raise ValueError("residue_type is required for legacy encoder")
+            invalid_residue = encoding_mask & ((residue_type < 0) | (residue_type >= self.num_residue_types))
+            if torch.any(invalid_residue):
+                values = torch.unique(residue_type[invalid_residue]).detach().cpu().tolist()
+                raise ValueError(
+                    f"encodable residue_type values must be in [0, {self.num_residue_types - 1}], got {values}"
+                )
         if token_index is None:
             token_index = torch.arange(1, num_tokens + 1, device=coordinates.device, dtype=torch.long)
             token_index = token_index.unsqueeze(0).expand(batch, -1)
@@ -525,20 +541,21 @@ class RFProteinaLatentEncoder(nn.Module):
             elif token_type.shape != expected_tokens:
                 raise ValueError(f"token_type must have shape {expected_tokens}, got {tuple(token_type.shape)}")
             token_type = token_type.to(device=coordinates.device, dtype=torch.long)
-            if torch.any((token_type < 0) | (token_type >= self.token_type_embedding.num_embeddings)):
+            if torch.any(attn_mask & ((token_type < 0) | (token_type >= self.token_type_embedding.num_embeddings))):
                 raise ValueError("token_type contains an unsupported unified token kind")
             if chain_iid is None:
                 chain_iid = torch.zeros(expected_tokens, device=coordinates.device, dtype=self.dtype)
             elif chain_iid.shape != expected_tokens:
                 raise ValueError(f"chain_iid must have shape {expected_tokens}, got {tuple(chain_iid.shape)}")
-            coordinate_mask = atom_mask.to(dtype=coordinates.dtype)
-            masked_coordinates = coordinates * coordinate_mask.unsqueeze(-1)
+            valid_atoms = atom_mask.to(device=coordinates.device, dtype=torch.bool) & attn_mask.unsqueeze(-1)
+            coordinate_mask = valid_atoms.to(dtype=coordinates.dtype)
+            masked_coordinates = torch.where(valid_atoms.unsqueeze(-1), coordinates, 0.0)
             absolute = torch.cat((masked_coordinates.flatten(start_dim=-2), coordinate_mask), dim=-1)
             ca_coordinates = masked_coordinates[:, :, 1]
             relative_coordinates = (masked_coordinates - ca_coordinates.unsqueeze(-2)) * coordinate_mask.unsqueeze(-1)
             relative = torch.cat((relative_coordinates.flatten(start_dim=-2), coordinate_mask), dim=-1)
             parts = [
-                self.token_type_embedding(token_type),
+                self.token_type_embedding(token_type.masked_fill(~attn_mask, 0)),
                 absolute,
                 relative,
                 chain_iid.to(device=coordinates.device, dtype=self.dtype).unsqueeze(-1),
@@ -551,11 +568,12 @@ class RFProteinaLatentEncoder(nn.Module):
                     incident_bond_type_counts,
                     expected_tokens,
                     coordinates.device,
-                    encoding_mask,
+                    attn_mask,
                 )
                 parts.append(counts)
             features = torch.cat(parts, dim=-1)
         else:
+            assert residue_type is not None
             features = _single_features(
                 coordinates,
                 atom_mask,
@@ -565,14 +583,50 @@ class RFProteinaLatentEncoder(nn.Module):
                 chain_breaks,
                 self.num_residue_types,
             )
-        valid = encoding_mask.unsqueeze(-1).to(self.dtype)
+        valid = attn_mask.unsqueeze(-1).to(self.dtype)
         single = self.init_repr_factory(features.to(self.dtype), valid)
         if chemistry is not None:
             single = single + chemistry
         pair = (
-            self._project_pair_features(coordinates, atom_mask, token_index, encoding_mask)
+            self._project_pair_features(coordinates, atom_mask, token_index, attn_mask)
             if self.config.use_pair_bias
             else None
+        )
+        return single, pair, attn_mask, encoding_mask
+
+    def build_representations(
+        self,
+        coordinates: torch.Tensor,
+        atom_mask: torch.Tensor,
+        residue_type: torch.Tensor | None,
+        mask: torch.Tensor,
+        can_be_encoded: torch.Tensor | None = None,
+        token_type: torch.Tensor | None = None,
+        token_index: torch.Tensor | None = None,
+        residue_index: torch.Tensor | None = None,
+        chain_breaks: torch.Tensor | None = None,
+        chain_iid: torch.Tensor | None = None,
+        atom37_element: torch.Tensor | None = None,
+        atom37_charge: torch.Tensor | None = None,
+        incident_bond_type_counts: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Build projected single/pair tracks and the effective encoder emit mask."""
+        single, pair, _attn_mask, encoding_mask = self._build_representations_with_masks(
+            coordinates,
+            atom_mask,
+            residue_type,
+            mask,
+            can_be_encoded=can_be_encoded,
+            token_type=token_type,
+            token_index=token_index,
+            residue_index=residue_index,
+            chain_breaks=chain_breaks,
+            chain_iid=chain_iid,
+            atom37_element=atom37_element,
+            atom37_charge=atom37_charge,
+            incident_bond_type_counts=incident_bond_type_counts,
+            attention_mask=attention_mask,
         )
         return single, pair, encoding_mask
 
@@ -591,7 +645,7 @@ class RFProteinaLatentEncoder(nn.Module):
         self,
         coordinates: torch.Tensor,
         atom_mask: torch.Tensor,
-        residue_type: torch.Tensor,
+        residue_type: torch.Tensor | None,
         mask: torch.Tensor,
         can_be_encoded: torch.Tensor | None = None,
         token_type: torch.Tensor | None = None,
@@ -606,13 +660,17 @@ class RFProteinaLatentEncoder(nn.Module):
         sample: bool = True,
         metadata: AttentionMetadata | None = None,
         buffers: PreallocatedBuffers | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Encode nanometre atom37 coordinates.
 
         ``z_latent`` is sampled from the encoder posterior by default. Pass a
         generator for reproducibility or ``sample=False`` to use its mean.
+        When ``attention_mask`` is supplied for a unified encoder, attention
+        runs over ``mask & attention_mask`` while latents are emitted only on
+        ``encoding_mask`` (``attention_mask & can_be_encoded``).
         """
-        single, pair, encoding_mask = self.build_representations(
+        single, pair, attn_mask, encoding_mask = self._build_representations_with_masks(
             coordinates,
             atom_mask,
             residue_type,
@@ -626,21 +684,23 @@ class RFProteinaLatentEncoder(nn.Module):
             atom37_element=atom37_element,
             atom37_charge=atom37_charge,
             incident_bond_type_counts=incident_bond_type_counts,
+            attention_mask=attention_mask,
         )
+        output_attn_mask = attn_mask
         output_encoding_mask = encoding_mask
         permutation = None
         if self.config.pairwise_attention_backend == "CuTeDSL" and pair is not None:
-            single, pair, encoding_mask, permutation = _left_align_transformer_tracks(single, pair, encoding_mask)
+            single, pair, attn_mask, permutation = _left_align_transformer_tracks(single, pair, attn_mask)
         precomputed_single_masks = precompute_single_masks(
             self.config.pairwise_attention_backend,
-            encoding_mask,
+            attn_mask,
             inf=self.config.mask_inf,
         )
         condition = torch.zeros(
-            *encoding_mask.shape, self.config.condition_dim, device=coordinates.device, dtype=self.dtype
+            *attn_mask.shape, self.config.condition_dim, device=coordinates.device, dtype=self.dtype
         )
-        condition = self.transition_c_1(condition, encoding_mask)
-        condition = self.transition_c_2(condition, encoding_mask)
+        condition = self.transition_c_1(condition, attn_mask)
+        condition = self.transition_c_2(condition, attn_mask)
         single = single.to(self.transformer_dtype)
         if pair is not None:
             pair = pair.to(self.transformer_dtype)
@@ -658,7 +718,7 @@ class RFProteinaLatentEncoder(nn.Module):
                         single,
                         biases[index],
                         condition,
-                        encoding_mask,
+                        attn_mask,
                         metadata=metadata,
                         buffers=buffers,
                         precomputed_single_masks=precomputed_single_masks,
@@ -672,24 +732,22 @@ class RFProteinaLatentEncoder(nn.Module):
                     single,
                     pair,
                     condition,
-                    encoding_mask,
+                    attn_mask,
                     metadata=metadata,
                     buffers=buffers,
                     precomputed_single_masks=precomputed_single_masks,
                 )
 
-        transformer_valid = encoding_mask.unsqueeze(-1).to(self.dtype)
-        flat = self.latent_decoder_mean_n_log_scale(single.to(self.dtype)) * transformer_valid
-        flat = _restore_token_order(flat, permutation)
-        valid = output_encoding_mask.unsqueeze(-1).to(self.dtype)
-        flat = flat * valid
+        single = _restore_token_order(single, permutation)
+        single = torch.where(output_attn_mask.unsqueeze(-1), single.to(self.dtype), 0.0)
+        flat = torch.where(output_encoding_mask.unsqueeze(-1), self.latent_decoder_mean_n_log_scale(single), 0.0)
         mean, log_scale = torch.chunk(flat, chunks=2, dim=-1)
         if sample:
             noise = randn(log_scale.shape, device=log_scale.device, dtype=log_scale.dtype, generator=generator)
             latent_pre_mask = mean + noise * torch.exp(log_scale)
         else:
             latent_pre_mask = mean
-        latent = latent_pre_mask * valid
+        latent = torch.where(output_encoding_mask.unsqueeze(-1), latent_pre_mask, 0.0)
         return {
             "mean": mean,
             "log_scale": log_scale,

@@ -1081,8 +1081,8 @@ def test_c512_epilogue_matches_unfused_and_dispatches_sm100(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenDDE v2 C=512 (H=8,D=64 and H=16,D=32) dispatches SM80 and SM100 anchors across all (bias, output_gate) combos."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 C=512 AttnEpilogue runtime check")
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 C=512 AttnEpilogue runtime check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
     heads, head_dim, channels = shape
@@ -1131,13 +1131,15 @@ def test_c512_epilogue_replays_from_a_cuda_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenDDE v2 C=512 SM80/SM100 epilogues replay bitwise-identically under CUDA Graph capture."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 C=512 AttnEpilogue CUDA-Graph check")
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 C=512 AttnEpilogue CUDA-Graph check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
     heads, head_dim, channels = shape
     op = get_attn_epilogue_op(torch.bfloat16, heads, head_dim, channels, has_bias=True, has_output_gate=has_output_gate)
     assert type(op) is AttnEpilogue
+    tunings = tuned_configs(SM_VERSION, channels // SLAB, SLAB, channels)
+    assert op._anchors == [tuning.rows for tuning in tunings]
     selected_tuning = op._backends[nearest_anchor(op._anchors, rows * columns)]._tuning()
     assert selected_tuning is not None and selected_tuning.kernel_abi == expected_abi
     mha_o, gate, weight, residual = _operands(shape, rows, columns, transposed=False)
@@ -1154,15 +1156,15 @@ def test_c512_epilogue_replays_from_a_cuda_graph(
 
 @requires_source
 def test_diffusion_h16_d48_c768_dispatches_to_h12_d64_c768_sm100_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Diffusion H=16, D=48, C=768 dispatches directly to the H12_D64_C768_sm100.json token anchors."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 diffusion H=16, D=48, C=768 dispatch check")
+    """Diffusion H=16, D=48, C=768 dispatches directly to the H12_D64_C768_sm{100,103}.json token anchors."""
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 diffusion H=16, D=48, C=768 dispatch check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueTokenCuTe, "_compiled_cache", {})
     op = get_attn_epilogue_op(torch.bfloat16, 16, 48, 768, has_bias=True, has_output_gate=True)
     assert type(op) is AttnEpilogueToken
     expected_tunings = tuned_configs(SM_VERSION, 12, 64, 768)
-    assert set(op._anchors) <= {tuning.rows for tuning in expected_tunings}
+    assert op._anchors == [tuning.rows for tuning in expected_tunings[:-1]]
     assert op._anchors and expected_tunings[-1].kernel_abi == "sm100_token"
     *operands, logits = _token_operands(504, 1, shape=(16, 48, 768))
     bias = _bias(768)

@@ -1,0 +1,9 @@
+{
+  "kernel_abi": "sm100",
+  "configs": {
+    "S=128": {"kernel_variant": "K1_B0", "bnc": 64, "epi_n": 16, "ctas": 2, "w_slots": 4, "s_stages": 2, "store_warps": 1, "epi_groups": 2},
+    "S=384": {"kernel_variant": "K1_B0", "bnc": 64, "epi_n": 16, "ctas": 2, "w_slots": 4, "s_stages": 2, "store_warps": 1, "epi_groups": 2, "ab_layout": "pad_n_mod_64_56"},
+    "S=1032": {"kernel_variant": "K1_B0", "bnc": 64, "epi_n": 16, "ctas": 2, "w_slots": 4, "s_stages": 2, "store_warps": 1, "epi_groups": 2, "ab_layout": "pad_n_mod_64_56"},
+    "S=1536": {"kernel_variant": "K1_B0", "bnc": 64, "epi_n": 16, "ctas": 2, "w_slots": 4, "s_stages": 2, "store_warps": 1, "epi_groups": 2, "ab_layout": "pad_n_mod_16_8"}
+  }
+}

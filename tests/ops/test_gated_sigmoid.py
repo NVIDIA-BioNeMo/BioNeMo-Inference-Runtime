@@ -1150,6 +1150,37 @@ def test_gated_sigmoid_c512_sm90_cuda_graph_replay(K, N, rows, no_fallback, monk
         torch.testing.assert_close(static_out, eager, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("sm", [100, 103])
+@pytest.mark.parametrize(("k", "n"), [(512, 512), (512, 768)], ids=["K512_N512", "K512_N768"])
+def test_gated_sigmoid_c512_sm100_family_configs_cover_every_bucket(
+    sm: int, k: int, n: int, source_free_selection: None
+) -> None:
+    """Every M-bucket of SM100 and SM103 K512_N512 / K512_N768 resolves to a tuned sm100 tile (no sm80 fallback).
+
+    Args:
+        sm: Target CUDA compute capability (100 or 103).
+        k: Input hidden dimension of the gated sigmoid projection.
+        n: Output hidden dimension of the gated sigmoid projection.
+        source_free_selection: Fixture ensuring config selection does not import private kernel sources.
+    """
+    del source_free_selection
+    for rows in (1, 127, 256, 257, 504, 768, 769, 1000, 1024, 1025, 1536, 2048, 2049, 4096):
+        assert gated_config.get_kernel_abi(sm, k, n, rows) == "sm100", (sm, k, n, rows)
+        cfg = gated_config.get_kernel_config(sm, k, n, rows)
+        assert cfg.kernel_abi == "sm100", (sm, k, n, rows)
+        if sm == 103:
+            if rows > 2048:
+                expected_n, expected_stages = 128, 4
+            elif rows <= (1024 if n == 512 else 768):
+                expected_n, expected_stages = 32, 6
+            else:
+                expected_n, expected_stages = 64, 6
+            assert cfg.tile_params["m_block_size"] == 128
+            assert cfg.tile_params["n_block_size"] == expected_n
+            assert cfg.tile_params["k_block_size"] == 64
+            assert cfg.tile_params["num_stages"] == expected_stages
+
+
 @_FROM_SOURCE
 @pytest.mark.parametrize(("K", "N"), [(512, 512), (512, 768)], ids=["K512_N512", "K512_N768"])
 @pytest.mark.parametrize("rows", [127, 256, 504, 769, 1000, 1536, 2561])
@@ -1166,10 +1197,10 @@ def test_gated_sigmoid_c512_sm100_runtime_and_buckets(
     no_fallback: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """OpenDDE v2 SM100 K512_N512 and K512_N768 configs dispatch SM100 across all M buckets and match fp32."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 K512_N512 / K512_N768 runtime check")
-    assert gated_config.get_kernel_abi(100, K, N, rows) == "sm100"
+    """OpenDDE v2 SM100/SM103 K512_N512 and K512_N768 configs dispatch SM100 across all M buckets and match fp32."""
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 K512_N512 / K512_N768 runtime check")
+    assert gated_config.get_kernel_abi(SM_VERSION, K, N, rows) == "sm100"
     problem = _broadcast_problem(
         torch.bfloat16, K, N, 1, 1, rows, has_bias=has_bias, has_residual=has_residual, has_mask=has_mask, seed=rows
     )
@@ -1193,9 +1224,10 @@ def test_gated_sigmoid_c512_sm100_runtime_and_buckets(
 def test_gated_sigmoid_c512_sm100_cuda_graph_replay(
     K: int, N: int, rows: int, no_fallback: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Captured SM100 K512_N512 and K512_N768 launches replay bitwise-identically to eager across M buckets."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 K512_N512 / K512_N768 CUDA-Graph replay check")
+    """Captured SM100/SM103 K512_N512 and K512_N768 launches replay bitwise-identically to eager across M buckets."""
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 K512_N512 / K512_N768 CUDA-Graph replay check")
+    assert gated_config.get_kernel_abi(SM_VERSION, K, N, rows) == "sm100"
     problem = _broadcast_problem(torch.bfloat16, K, N, 1, 1, rows, has_bias=True, has_residual=True, has_mask=True)
     op = GatedSigmoidCuTe()
     static_s = problem["s"].clone()

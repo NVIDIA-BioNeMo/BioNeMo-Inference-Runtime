@@ -244,9 +244,9 @@ _SM100_E4M3_SHAPES = {(384, 256)}
 
 def test_sm100_and_sm103_ship_one_bundle_per_shape():
     """Every shared shape ships on both SMs from ``sm100`` bundles with the same anchors, equal except SM103's
-    retuned ones; SM100 also ships ``(512, 512)`` for OpenDDE v2 before SM103 (BNMTRT-1219)."""
+    retuned ones; both SM100 and SM103 also ship ``(512, 512)`` for OpenDDE v2 (with SM103 retuned on B300)."""
     assert k1_config.shipped_shapes(100) == set(_SHAPES) | {(512, 512)}
-    assert k1_config.shipped_shapes(103) == set(_SHAPES)
+    assert k1_config.shipped_shapes(103) == set(_SHAPES) | {(512, 512)}
     assert k1_config.KERNEL_ABIS[100] == k1_config.KERNEL_ABIS[103] == "sm100"
     for C, D in _SHAPES:
         sm100, sm103 = (json.loads((k1_config.CONFIGS_DIR / f"C{C}_D{D}_sm{sm}.json").read_text()) for sm in _B200_B300)
@@ -261,12 +261,13 @@ def test_sm100_and_sm103_ship_one_bundle_per_shape():
             }
             assert dtypes == expected, (sm, C, D)
         assert k1_config.anchors(100, C, D) == k1_config.anchors(103, C, D)
-    c512 = json.loads((k1_config.CONFIGS_DIR / "C512_D512_sm100.json").read_text())
-    assert c512["kernel_abi"] == "sm100"
-    for n in range(8, 2049, 8):
-        sel = k1_config.select(100, 512, 512, n)
-        assert sel.kernel_variant == "K1_B0" and sel.tile is not None
-        assert not sel.interleaved and not sel.writes_stats
+    for sm in _B200_B300:
+        c512 = json.loads((k1_config.CONFIGS_DIR / f"C512_D512_sm{sm}.json").read_text())
+        assert c512["kernel_abi"] == "sm100", sm
+        for n in range(8, 2049, 8):
+            sel = k1_config.select(sm, 512, 512, n)
+            assert sel.kernel_variant == "K1_B0" and sel.tile is not None, (sm, n)
+            assert not sel.interleaved and not sel.writes_stats, (sm, n)
 
 
 @pytest.mark.parametrize("sm", _B200_B300)

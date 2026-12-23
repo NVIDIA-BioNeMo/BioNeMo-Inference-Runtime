@@ -570,19 +570,19 @@ def test_chain_matches_reference(mode, case, monkeypatch):
         pytest.skip(f"SM{SM_VERSION} does not ship TriMul KF ({C}, {D})")
     _skip_without_room(B, N, C, D)
     caches = _use_mode(mode, monkeypatch)
-    if mode == "cubin" and SM_VERSION == 120 and (C, D) == (512, 512):
+    if mode == "cubin" and SM_VERSION in (103, 120) and (C, D) == (512, 512):
         if (
             k1.get_trimul_kf_k1_op(torch.bfloat16, C, D) is None
             or k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing) is None
             or k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, residual) is None
         ):
-            pytest.skip(f"SM120 CUBIN pack does not yet ship ({C}, {D}) N={N}")
+            pytest.skip(f"CUBIN pack lacks SM{SM_VERSION} image for ({C}, {D}) N={N}")
     problem = _problem(B, N, C, has_bias, lengths, D=D)
     try:
         out = _run_chain(problem, outgoing, residual)
     except CuTeDSLKernelVariantUnavailable as exc:
-        if mode == "cubin" and SM_VERSION == 120 and (C, D) == (512, 512):
-            pytest.skip(f"SM120 CUBIN pack does not yet ship ({C}, {D}) N={N}: {exc}")
+        if mode == "cubin" and SM_VERSION in (103, 120) and (C, D) == (512, 512):
+            pytest.skip(f"CUBIN pack lacks SM{SM_VERSION} image for ({C}, {D}) N={N}: {exc}")
         raise
     _assert_dispatched(caches, mode)
     assert out.shape == problem["x"].shape and out.dtype == torch.bfloat16
@@ -996,23 +996,30 @@ def test_c512_graph_replay_and_anchor_dispatch(N: int, monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize(
-    ("N", "expected_layout"),
-    [(264, "dense"), (760, "padded"), (1000, "padded")],
-    ids=["N264_dense", "N760_pad64", "N1000_pad16"],
+    ("N", "expected_layouts"),
+    [
+        (264, {100: "dense", 103: "dense"}),
+        (760, {100: "padded", 103: "padded"}),
+        (1000, {100: "padded", 103: "dense"}),
+        (1288, {100: "padded", 103: "padded"}),
+    ],
+    ids=["N264_dense", "N760_pad64", "N1000_s1032", "N1288_pad16"],
 )
 def test_c512_sm100_graph_replay_and_anchor_dispatch(
-    N: int, expected_layout: str, monkeypatch: pytest.MonkeyPatch
+    N: int, expected_layouts: dict[int, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """OpenDDE v2 (512, 512) chain dispatches tuned SM100 anchors (dense and padded) and replays identically under CUDA Graph."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 (512, 512) TriMul KF graph replay check")
+    """OpenDDE v2 (512, 512) chain dispatches tuned SM100/SM103 anchors (dense and padded) and replays identically under CUDA Graph."""
+    if SM_VERSION not in (100, 103):
+        pytest.skip("SM100/SM103 (512, 512) TriMul KF graph replay check")
     if "source" not in _CUTEDSL_MODES:
         pytest.skip("compiles (512, 512) TriMul KF from source")
     _skip_without_room(1, N, 512, 512, outputs=2, reference=False)
     caches = _use_mode("source", monkeypatch)
     C = D = 512
-    assert k1_config.select(100, C, D, N).ab_layout == expected_layout
-    assert k3_config.select(100, C, D, N).kernel_variant == "K3_B2"
+    assert k1_config.select(SM_VERSION, C, D, N).ab_layout == expected_layouts[SM_VERSION]
+    for outgoing in (True, False):
+        assert isinstance(k2_config.select(SM_VERSION, D, N, outgoing)[1], k2_config.TrimulKFK2Sm100Tile)
+    assert k3_config.select(SM_VERSION, C, D, N).kernel_variant == "K3_B2"
 
     problem = _problem(1, N, C, True, "tail", D=D)
     op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, D)
@@ -1272,6 +1279,8 @@ def test_shipped_shapes() -> None:
     assert k2_config.shipped_widths(90) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(100) == c512_shapes == k3_config.shipped_shapes(100)
     assert k2_config.shipped_widths(100) == {32, 64, 128, 256, 512}
+    assert k1_config.shipped_shapes(103) == c512_shapes == k3_config.shipped_shapes(103)
+    assert k2_config.shipped_widths(103) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(120) == c512_shapes == k3_config.shipped_shapes(120)
     assert k2_config.shipped_widths(120) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(80) == frozenset()

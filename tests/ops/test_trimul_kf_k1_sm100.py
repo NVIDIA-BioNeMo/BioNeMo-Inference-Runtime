@@ -304,12 +304,12 @@ def test_sm100_selection_follows_the_measured_dispatch(sm, shape):
 
 
 def test_sm107_ships_its_own_vera_rubin_bundles() -> None:
-    """SM107 runs the ``sm100`` kernels from bundles tuned on Vera Rubin: K1_B1 at C = 32 and a K1_B0 tile elsewhere,
-    separate folds and no statistics, and the a/b planes padded only where N % 16 == 8, which every shape does
-    from 1024 tokens."""
+    """SM107 runs the ``sm100`` kernels from bundles tuned on Vera Rubin: K1_B1 at C = 32 and a K1_B0 tile elsewhere
+    (including ``(512, 512)`` for OpenDDE v2), separate folds and no statistics, and the a/b planes padded only where
+    N % 16 == 8, which every shape does from 1024 tokens."""
     assert k1_config.KERNEL_ABIS[107] == "sm100"
-    assert k1_config.shipped_shapes(107) == set(_SHAPES)
-    for C, D in _SHAPES:
+    assert k1_config.shipped_shapes(107) == set(_SHAPES) | {(512, 512)}
+    for C, D in [*_SHAPES, (512, 512)]:
         bundle = json.loads((k1_config.CONFIGS_DIR / f"C{C}_D{D}_sm107.json").read_text())
         assert bundle["kernel_abi"] == "sm100", (C, D)
         for n in range(8, 4097, 8):

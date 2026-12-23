@@ -1081,8 +1081,8 @@ def test_c512_epilogue_matches_unfused_and_dispatches_sm100(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenDDE v2 C=512 (H=8,D=64 and H=16,D=32) dispatches SM80 and SM100 anchors across all (bias, output_gate) combos."""
-    if SM_VERSION not in (100, 103):
-        pytest.skip("SM100/SM103 C=512 AttnEpilogue runtime check")
+    if SM_VERSION not in (100, 103, 107):
+        pytest.skip("SM100/SM103/SM107 C=512 AttnEpilogue runtime check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
     heads, head_dim, channels = shape
@@ -1131,8 +1131,8 @@ def test_c512_epilogue_replays_from_a_cuda_graph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """OpenDDE v2 C=512 SM80/SM100 epilogues replay bitwise-identically under CUDA Graph capture."""
-    if SM_VERSION not in (100, 103):
-        pytest.skip("SM100/SM103 C=512 AttnEpilogue CUDA-Graph check")
+    if SM_VERSION not in (100, 103, 107):
+        pytest.skip("SM100/SM103/SM107 C=512 AttnEpilogue CUDA-Graph check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueCuTe, "_compiled_cache", {})
     heads, head_dim, channels = shape
@@ -1156,9 +1156,9 @@ def test_c512_epilogue_replays_from_a_cuda_graph(
 
 @requires_source
 def test_diffusion_h16_d48_c768_dispatches_to_h12_d64_c768_sm100_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Diffusion H=16, D=48, C=768 dispatches directly to the H12_D64_C768_sm{100,103}.json token anchors."""
-    if SM_VERSION not in (100, 103):
-        pytest.skip("SM100/SM103 diffusion H=16, D=48, C=768 dispatch check")
+    """Diffusion H=16, D=48, C=768 dispatches directly to the H12_D64_C768_sm{100,103,107}.json token anchors."""
+    if SM_VERSION not in (100, 103, 107):
+        pytest.skip("SM100/SM103/SM107 diffusion H=16, D=48, C=768 dispatch check")
     monkeypatch.delenv(FORCE_CUBIN_ENV, raising=False)
     monkeypatch.setattr(epilogue_cutedsl.AttnEpilogueTokenCuTe, "_compiled_cache", {})
     op = get_attn_epilogue_op(torch.bfloat16, 16, 48, 768, has_bias=True, has_output_gate=True)
@@ -1173,3 +1173,17 @@ def test_diffusion_h16_d48_c768_dispatches_to_h12_d64_c768_sm100_config(monkeypa
         actual = op(*operands, bias=bias, output_gate=logits)
     assert actual is not None
     _assert_matches(actual, expected)
+
+
+def test_c512_sm107_native_crossover_anchor() -> None:
+    """Vera Rubin C=512 epilogue selects SM80 tiled up to 6,784 rows (212-SM 1-wave boundary) and SM100 native above."""
+    tunings = tuned_configs(107, 8, 64, 512)
+    anchors = [tuning.rows for tuning in tunings]
+    by_anchor = {tuning.rows: tuning.kernel_abi for tuning in tunings}
+    assert anchors == [512, 2560, 5120, 8448]
+    assert by_anchor[nearest_anchor(anchors, 256)] == "sm80"
+    assert by_anchor[nearest_anchor(anchors, 6144)] == "sm80"
+    assert by_anchor[nearest_anchor(anchors, 6784)] == "sm80"
+    assert by_anchor[nearest_anchor(anchors, 6785)] == "sm100"
+    assert by_anchor[nearest_anchor(anchors, 6912)] == "sm100"
+    assert by_anchor[nearest_anchor(anchors, 2359296)] == "sm100"

@@ -217,24 +217,24 @@ and `bionemo_ir._torch.custom_ops`). Layers wrap the same ops:
 `PairWeightedAveraging`, `OuterProductMean`, `AdaLN`, `LNProjMoveaxisPad`,
 `Transition`, `ConditionedTransitionBlock`, `PairTransition`, `MSATransition`.
 
-| Kernel                              | Used for                                                                                                                  | Implementation                                                  | SM (optimized)                                          | Calling interface                                                                                                                                                                           |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Triangle attention                  | Pairformer / Evoformer triangle attn                                                                                      | Heuristic → ClaudeKit CUDA / CuTeDSL CUBIN; else CUEQUIV / SDPA | 80, 86, 89, 90, 100, 103, 107, 120                      | [`create_attention`](../../bionemo_ir/_torch/attention_backend/utils.py) (`AttentionType.TRIANGLE`)                                                                                         |
-| Pairwise attention                  | Token / atom attention with pair bias                                                                                     | CuTeDSL source (when present) / CUBIN; else SDPA                | 80, 86, 89, 90, 100, 103, 107, 120                      | [`create_attention`](../../bionemo_ir/_torch/attention_backend/utils.py) (`AttentionType.PAIRWISE`)                                                                                         |
-| Windowed atom attention             | Diffusion atom encoder / decoder attention                                                                                | CuTeDSL → CUBIN; else SDPA                                      | 80, 86, 89, 90, 100, 103, 107, 120                      | [`auto_select_window_attention_backend`](../../bionemo_ir/_torch/attention_backend/utils.py) → [`create_window_attention`](../../bionemo_ir/_torch/attention_backend/utils.py)              |
-| Dual-GEMM `x_x`                     | Triangle multiplication; SwiGLU projection                                                                                | CuTeDSL → CUBIN; else CUEQUIV / PyTorch                         | 80, 86, 89, 90, 100, 103, 107, 120; CUEQUIV on 121      | [`get_dual_gemm_x_x_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x_x/ops.py) / [`get_cute_dual_gemm_x_x_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x_x/ops.py)                  |
-| Dual-GEMM `x0_x1`                   | Triangle multiplication                                                                                                   | CuTeDSL → CUBIN; else CUEQUIV                                   | 80, 86, 89, 90, 100, 103, 107, 120; CUEQUIV on 121      | [`get_dual_gemm_x0_x1_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x0_x1/ops.py)                                                                                                       |
-| TriMul KF chain                     | Triangle multiplication on padded tokens                                                                                  | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107, 120                                  | [`get_trimul_kf_k1_op`](../../bionemo_ir/_torch/custom_ops/trimul_kf_k1/ops.py) → `get_trimul_kf_k2_op` → `get_trimul_kf_k3_op`                                                             |
-| Pair-weighted averaging (PWA)       | Pair → single update                                                                                                      | CuTeDSL → CUBIN                                                 | 80, 90, 100, 103, 107, 120, 121                         | [`get_pair_weighted_averaging_op`](../../bionemo_ir/_torch/custom_ops/pair_weighted_averaging/ops.py)                                                                                       |
-| Outer-product mean (OPM)            | Single → pair update                                                                                                      | CuTeDSL → CUBIN on native SMs (90: bf16); else Triton / PyTorch | 80, 86, 89, 90, 100, 103, 107, 120; Triton on other 80+ | [`get_outer_product_mean_op`](../../bionemo_ir/_torch/custom_ops/outer_product_mean/ops.py)                                                                                                 |
-| Gated sigmoid                       | Attention output gate                                                                                                     | CuTeDSL → CUBIN                                                 | 80, 86, 89, 90, 100, 103, 107, 120, 121                 | [`get_gated_sigmoid_op`](../../bionemo_ir/_torch/custom_ops/gated_sigmoid/ops.py)                                                                                                           |
-| Attention epilogue                  | Attention gate + output projection + residual                                                                             | CuTeDSL → CUBIN (bf16)                                          | 80, 86, 89, 90, 100, 103, 107, 120                      | [`get_attn_epilogue_op`](../../bionemo_ir/_torch/custom_ops/attn_epilogue/ops.py)                                                                                                           |
-| AdaLN (LayerNorm/RMSNorm + sigmoid) | Diffusion adaptive normalization                                                                                          | CuTeDSL → CUBIN                                                 | 80, 86, 89, 90, 100, 103, 107, 120, 121                 | [`get_adaln_layernorm_sigmoid_op`](../../bionemo_ir/_torch/custom_ops/adaln_layernorm_sigmoid/ops.py)                                                                                       |
-| Fused LN + proj + moveaxis/pad      | Pair-bias LayerNorm + linear + layout                                                                                     | Triton                                                          | all CUDA                                                | [`LNProjMoveaxisPad`](../../bionemo_ir/_torch/custom_ops/fused_ln_proj_moveaxis_pad.py) / [`fused_ln_proj_moveaxis_pad`](../../bionemo_ir/dsl_kernels/triton/fused_ln_proj_moveaxis_pad.py) |
-| Transition MLP                      | SwiGLU / ReLU transition, hidden kept on chip                                                                             | CuTeDSL → CUBIN (bf16)                                          | 80, 86, 89, 90, 100, 103, 107, 120                      | [`get_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp/ops.py)                                                                                                         |
-| Transition with LayerNorm           | ReLU (C 64–384) and SwiGLU (SM90, SM100: C 64–512; SM103, SM120: C 64–256 in wheels, C 64–512 in source; SM107: C 64–256) | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107, 120                                  | [`get_transition_mlp_w_norm_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp_w_norm/ops.py)                                                                                           |
-| Conditioned transition MLP          | Atom/token AdaLN + 2-/3-way SwiGLU + gate                                                                                 | CuTeDSL → CUBIN (bf16); else AdaLN + transition MLP             | 100, 103, 107, 120                                      | [`get_conditioned_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/conditioned_transition_mlp/ops.py)                                                                                 |
-| Fused SwiGLU                        | Transition / FFN                                                                                                          | Triton                                                          | all CUDA                                                | [`FusedSwiGLU`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py) / [`fused_swiglu`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py)                                                |
+| Kernel                              | Used for                                                                                                        | Implementation                                                  | SM (optimized)                                          | Calling interface                                                                                                                                                                           |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Triangle attention                  | Pairformer / Evoformer triangle attn                                                                            | Heuristic → ClaudeKit CUDA / CuTeDSL CUBIN; else CUEQUIV / SDPA | 80, 86, 89, 90, 100, 103, 107, 120                      | [`create_attention`](../../bionemo_ir/_torch/attention_backend/utils.py) (`AttentionType.TRIANGLE`)                                                                                         |
+| Pairwise attention                  | Token / atom attention with pair bias                                                                           | CuTeDSL source (when present) / CUBIN; else SDPA                | 80, 86, 89, 90, 100, 103, 107, 120                      | [`create_attention`](../../bionemo_ir/_torch/attention_backend/utils.py) (`AttentionType.PAIRWISE`)                                                                                         |
+| Windowed atom attention             | Diffusion atom encoder / decoder attention                                                                      | CuTeDSL → CUBIN; else SDPA                                      | 80, 86, 89, 90, 100, 103, 107, 120                      | [`auto_select_window_attention_backend`](../../bionemo_ir/_torch/attention_backend/utils.py) → [`create_window_attention`](../../bionemo_ir/_torch/attention_backend/utils.py)              |
+| Dual-GEMM `x_x`                     | Triangle multiplication; SwiGLU projection                                                                      | CuTeDSL → CUBIN; else CUEQUIV / PyTorch                         | 80, 86, 89, 90, 100, 103, 107, 120; CUEQUIV on 121      | [`get_dual_gemm_x_x_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x_x/ops.py) / [`get_cute_dual_gemm_x_x_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x_x/ops.py)                  |
+| Dual-GEMM `x0_x1`                   | Triangle multiplication                                                                                         | CuTeDSL → CUBIN; else CUEQUIV                                   | 80, 86, 89, 90, 100, 103, 107, 120; CUEQUIV on 121      | [`get_dual_gemm_x0_x1_op`](../../bionemo_ir/_torch/custom_ops/dual_gemm_x0_x1/ops.py)                                                                                                       |
+| TriMul KF chain                     | Triangle multiplication on padded tokens                                                                        | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107, 120                                  | [`get_trimul_kf_k1_op`](../../bionemo_ir/_torch/custom_ops/trimul_kf_k1/ops.py) → `get_trimul_kf_k2_op` → `get_trimul_kf_k3_op`                                                             |
+| Pair-weighted averaging (PWA)       | Pair → single update                                                                                            | CuTeDSL → CUBIN                                                 | 80, 90, 100, 103, 107, 120, 121                         | [`get_pair_weighted_averaging_op`](../../bionemo_ir/_torch/custom_ops/pair_weighted_averaging/ops.py)                                                                                       |
+| Outer-product mean (OPM)            | Single → pair update                                                                                            | CuTeDSL → CUBIN on native SMs (90: bf16); else Triton / PyTorch | 80, 86, 89, 90, 100, 103, 107, 120; Triton on other 80+ | [`get_outer_product_mean_op`](../../bionemo_ir/_torch/custom_ops/outer_product_mean/ops.py)                                                                                                 |
+| Gated sigmoid                       | Attention output gate                                                                                           | CuTeDSL → CUBIN                                                 | 80, 86, 89, 90, 100, 103, 107, 120, 121                 | [`get_gated_sigmoid_op`](../../bionemo_ir/_torch/custom_ops/gated_sigmoid/ops.py)                                                                                                           |
+| Attention epilogue                  | Attention gate + output projection + residual                                                                   | CuTeDSL → CUBIN (bf16)                                          | 80, 86, 89, 90, 100, 103, 107, 120                      | [`get_attn_epilogue_op`](../../bionemo_ir/_torch/custom_ops/attn_epilogue/ops.py)                                                                                                           |
+| AdaLN (LayerNorm/RMSNorm + sigmoid) | Diffusion adaptive normalization                                                                                | CuTeDSL → CUBIN                                                 | 80, 86, 89, 90, 100, 103, 107, 120, 121                 | [`get_adaln_layernorm_sigmoid_op`](../../bionemo_ir/_torch/custom_ops/adaln_layernorm_sigmoid/ops.py)                                                                                       |
+| Fused LN + proj + moveaxis/pad      | Pair-bias LayerNorm + linear + layout                                                                           | Triton                                                          | all CUDA                                                | [`LNProjMoveaxisPad`](../../bionemo_ir/_torch/custom_ops/fused_ln_proj_moveaxis_pad.py) / [`fused_ln_proj_moveaxis_pad`](../../bionemo_ir/dsl_kernels/triton/fused_ln_proj_moveaxis_pad.py) |
+| Transition MLP                      | SwiGLU / ReLU transition, hidden kept on chip                                                                   | CuTeDSL → CUBIN (bf16)                                          | 80, 86, 89, 90, 100, 103, 107, 120                      | [`get_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp/ops.py)                                                                                                         |
+| Transition with LayerNorm           | ReLU (C 64–384) and SwiGLU (SM90, SM100: C 64–512; SM103, SM107, SM120: C 64–256 in wheels, C 64–512 in source) | CuTeDSL → CUBIN (bf16)                                          | 90, 100, 103, 107, 120                                  | [`get_transition_mlp_w_norm_op`](../../bionemo_ir/_torch/custom_ops/transition_mlp_w_norm/ops.py)                                                                                           |
+| Conditioned transition MLP          | Atom/token AdaLN + 2-/3-way SwiGLU + gate                                                                       | CuTeDSL → CUBIN (bf16); else AdaLN + transition MLP             | 100, 103, 107, 120                                      | [`get_conditioned_transition_mlp_op`](../../bionemo_ir/_torch/custom_ops/conditioned_transition_mlp/ops.py)                                                                                 |
+| Fused SwiGLU                        | Transition / FFN                                                                                                | Triton                                                          | all CUDA                                                | [`FusedSwiGLU`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py) / [`fused_swiglu`](../../bionemo_ir/dsl_kernels/triton/fused_swiglu.py)                                                |
 
 On SM100, SM103, and SM107, the attention epilogue runs two native kernels at
 any head split. In public wheels, a 2-SM kernel serves `(H·D, C)` of 128/128 and
@@ -243,17 +243,19 @@ and MSA attentions use it (at 128/128 it also takes an output gate), plus
 512/512 on SM100 (streaming two 256-column weight halves from HBM, with residual
 and optional bias and output gate). A second kernel serves token transformers at
 768/768 with a residual, an output gate, and an optional output-projection bias,
-as in the diffusion token transformer and RFProteína's trunk. On SM103, source
-mode also adds 512/512 support until the matching kernel pack is published. Both
-kernels carry fixed launch cost on small calls, so small calls take the Ampere
-kernel instead. On SM100 and SM103 (tuned on B200; 512/512 tuned on both B200
-and B300), the crossover sits at 19,200 pair rows for 128/128 (N = 138 for
-triangle attention), 9,792 for 256/256 (N = 98), 5,120 for 512/512 (between
-`R = 2048` and `R = 8192` anchors), and 752 for 768/768 (150 tokens of 5
-samples). On SM107 (Vera Rubin), the tables keep
-SM103's tiles with higher native anchors measured on Rubin: 43,808 rows for
-128/128, 17,288 for 256/256, and 1,616 for 768/768 (switching above 1,120 rows
-at the token width). Other layers on these SMs take PyTorch.
+as in the diffusion token transformer and RFProteína's trunk. On SM103 and
+SM107, source mode also adds 512/512 support until the matching kernel packs are
+published. Both kernels carry fixed launch cost on small calls, so small calls
+take the Ampere kernel instead. On SM100 and SM103 (tuned on B200; 512/512 tuned
+on both B200 and B300), the crossover sits at 19,200 pair rows for 128/128 (N =
+138 for triangle attention), 9,792 for 256/256 (N = 98), 5,120 for 512/512
+(between `R = 2048` and `R = 8192` anchors), and 752 for 768/768 (150 tokens of
+5 samples). On SM107 (Vera Rubin), the tables keep SM103's tiles for 128/128,
+256/256, and 768/768 with higher native anchors measured on Rubin — 43,808 rows
+for 128/128, 17,288 for 256/256, and 1,616 for 768/768 (switching above 1,120
+rows at the token width) — and add Rubin-tuned 512/512 tiles switching to the
+native streamed kernel above 6,784 rows (between `R = 5120` and `R = 8448`
+anchors). Other layers on these SMs take PyTorch.
 
 On SM120, public wheels ship `sm_120a` images for five attention epilogue shapes
 (`(H·D, C)` of `(128, 128)`, `(256, 128)`, `(512, 128)`, `(256, 256)`, and
@@ -309,25 +311,25 @@ when it is built, and again after `load_weights` or `load_state_dict`.
 
 In public wheels, SM100, SM103, and SM107 ship every SM90 shape and activation
 up to `C = 384` (SwiGLU up to `C = 256`) plus ReLU at 256 → 512, and SM100 also
-ships `C = 512` SwiGLU (`512 → 1024` and `512 → 2048`); on SM103, source mode
-also adds `C = 512` SwiGLU until the matching kernel pack is published. SM103
-runs SM100's configs up to `C = 384` until tuned on a B300 (with `C = 512`
-tuned on B300), and SM107 ships its own tables. At `C = 384` ReLU, the
-Blackwell and Rubin path overlaps tile boundaries and runs the second GEMM in
-fp16 when a weight-derived range bound guarantees no saturation; SwiGLU images
-from `C = 128` up run a runtime MMA loop to avoid register spills. When a call
-is too small to fill the GPU, the kernel splits each row tile's hidden width
-across two to eight CTA pairs, which sum their partial outputs in a fixed order
-so every call size can run fused. Only ReLU at 384 → 768 below about 2,560 rows
-(N ≤ 50) runs slower than the unfused path would. Other shapes, other GPUs, and
-inputs the op declines (such as strided ones) take the LayerNorm followed by the
-transition MLP where it ships for the call, else by the layer's own linears. On
-SM90, the transition MLP ships only for ReLU at 256 → 512 and for SwiGLU at 128
-→ 256 without the residual. On SM120, public wheels support seven `(C, H)`
-widths (ReLU up to `C = 384` and SwiGLU up to `C = 256`) when the installed
-wheel includes the `sm_120a` images, and source mode adds `C = 512` SwiGLU
-(`H = 1024` and `H = 2048`) until the matching kernel pack is published; a wheel
-without those images falls back.
+ships `C = 512` SwiGLU (`512 → 1024` and `512 → 2048`); on SM103 and SM107,
+source mode also adds `C = 512` SwiGLU until the matching kernel packs are
+published. SM103 runs SM100's configs up to `C = 384` until tuned on a B300
+(with `C = 512` tuned on B300), and SM107 ships its own Rubin-tuned tables. At
+`C = 384` ReLU, the Blackwell and Rubin path overlaps tile boundaries and runs
+the second GEMM in fp16 when a weight-derived range bound guarantees no
+saturation; SwiGLU images from `C = 128` up run a runtime MMA loop to avoid
+register spills. When a call is too small to fill the GPU, the kernel splits
+each row tile's hidden width across two to eight CTA pairs, which sum their
+partial outputs in a fixed order so every call size can run fused. Only ReLU at
+384 → 768 below about 2,560 rows (N ≤ 50) runs slower than the unfused path
+would. Other shapes, other GPUs, and inputs the op declines (such as strided
+ones) take the LayerNorm followed by the transition MLP where it ships for the
+call, else by the layer's own linears. On SM90, the transition MLP ships only
+for ReLU at 256 → 512 and for SwiGLU at 128 → 256 without the residual. On
+SM120, public wheels support seven `(C, H)` widths (ReLU up to `C = 384` and
+SwiGLU up to `C = 256`) when the installed wheel includes the `sm_120a` images,
+and source mode adds `C = 512` SwiGLU (`H = 1024` and `H = 2048`) until the
+matching kernel pack is published; a wheel without those images falls back.
 
 SM107 (Vera Rubin) ships precompiled `sm_107a` CUBINs for both dual GEMMs on
 the SM100 tcgen05 kernels. Its tables keep SM103's anchors, gates, and
@@ -349,20 +351,20 @@ the Triton fused SwiGLU path below 2,305 rows (samples × tokens).
 `TriangleMultiplicationNode` runs the TriMul KF chain when its model pads tokens
 (`enable_token_pad`, on by default) and the node is bf16 with a
 `(dim, hidden_dim)` of 32/32, 64/64, 128/128, 256/256, 384/256, or 512/512
-(SM90, SM100, and, in source mode until their kernel packs are published, SM103
-and SM120), without `trimul_high_precision` or `trimul_mean_normalization`. K1
-applies the input LayerNorm and gated projections, K2 the triangle contraction,
-and K3 the output LayerNorm, projection, gate, and masked residual. The Boltz,
-Protenix, OpenDDE, and OpenFold3 trunks run it in their MSA, template, and
-pairformer stacks; OpenFold2 in its Evoformer and extra-MSA stacks; RFProteína
-in its velocity-network pair updates. Confidence heads, OpenFold2 templates, and
-calls whose token counts are not multiples of 8 take the dual-GEMM path. SM107
-(Vera Rubin) ships precompiled `sm_107a` CUBINs for the SM100 K1, K2, and K3
-kernels and selects their tiles and variants from its own Rubin-tuned tables.
-SM120 uses dense intermediate planes. For a source-free build, the kernel-pack
-refresh must provide K1, K2, and K3 for the selected shape. A wheel with an
-older or incomplete corpus uses the regular path; a config file alone does not
-enable KF.
+(SM90, SM100, and, in source mode until their kernel packs are published, SM103,
+SM107, and SM120), without `trimul_high_precision` or
+`trimul_mean_normalization`. K1 applies the input LayerNorm and gated
+projections, K2 the triangle contraction, and K3 the output LayerNorm,
+projection, gate, and masked residual. The Boltz, Protenix, OpenDDE, and
+OpenFold3 trunks run it in their MSA, template, and pairformer stacks; OpenFold2
+in its Evoformer and extra-MSA stacks; RFProteína in its velocity-network pair
+updates. Confidence heads, OpenFold2 templates, and calls whose token counts are
+not multiples of 8 take the dual-GEMM path. SM107 (Vera Rubin) ships precompiled
+`sm_107a` CUBINs for the SM100 K1, K2, and K3 kernels and selects their tiles
+and variants from its own Rubin-tuned tables. SM120 uses dense intermediate
+planes. For a source-free build, the kernel-pack refresh must provide K1, K2,
+and K3 for the selected shape. A wheel with an older or incomplete corpus uses
+the regular path; a config file alone does not enable KF.
 
 Override backends on a config if you need a reference path, for example
 `config.trunk.set_triangle_attention_backend("SDPA")`.

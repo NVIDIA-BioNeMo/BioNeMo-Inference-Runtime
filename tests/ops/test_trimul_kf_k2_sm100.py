@@ -156,11 +156,13 @@ def test_sm107_ships_its_own_vera_rubin_bundles_for_every_width() -> None:
     """SM107 runs the ``sm100`` kernels from bundles tuned on Vera Rubin, separate from SM100's and SM103's: every
     token count of either direction resolves to an SM100 tile, and each anchor names a tile the kernels accept."""
     assert k2_config.KERNEL_ABIS[107] == "sm100"
-    assert k2_config.shipped_widths(107) == frozenset(_WIDTHS)
-    for D in _WIDTHS:
+    assert k2_config.shipped_widths(107) == frozenset(_WIDTHS) | {512}
+    for D in (*_WIDTHS, 512):
         bundle = json.loads((k2_config.CONFIGS_DIR / f"D{D}_sm107.json").read_text())
         assert bundle["kernel_abi"] == "sm100"
         assert bundle != json.loads((k2_config.CONFIGS_DIR / f"D{D}_sm103.json").read_text())
+        if D == 512:
+            assert bundle != json.loads((k2_config.CONFIGS_DIR / "D512_sm100.json").read_text())
         for outgoing in (True, False):
             assert all(isinstance(tile, _T) for tile in _shipped(107, D, outgoing))
             for tiles in k2_config.anchors(107, D, outgoing).values():

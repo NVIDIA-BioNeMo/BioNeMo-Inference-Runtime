@@ -334,7 +334,7 @@ def test_cubin_launcher_rejects_an_output_overlapping_x(monkeypatch):
 @pytest.mark.parametrize("sm", [100, 103, 107])
 def test_sm100_configs_select_the_tuned_variant_for_every_token_count(sm):
     assert k3_config.KERNEL_ABIS[sm] == "sm100"
-    expected_shapes = set(_VARIANTS) | ({(512, 512)} if sm in (100, 103) else set())
+    expected_shapes = set(_VARIANTS) | {(512, 512)}
     assert k3_config.shipped_shapes(sm) == expected_shapes
     small_n_variants = _SM107_SMALL_N_VARIANTS if sm == 107 else _SMALL_N_VARIANTS
     for (C, D), variant in _VARIANTS.items():
@@ -345,11 +345,10 @@ def test_sm100_configs_select_the_tuned_variant_for_every_token_count(sm):
             selection = k3_config.select(sm, C, D, n)
             expected = small_variant if n <= small_n else variant
             assert selection.kernel_variant == expected and not selection.reads_stats, n
-    if sm in (100, 103):
-        assert (512, 512) in k3_config.SM100_VARIANT_SHAPES["K3_B2"]
-        for n in range(8, 4097, 8):
-            selection = k3_config.select(sm, 512, 512, n)
-            assert selection.kernel_variant == "K3_B2" and not selection.reads_stats, n
+    assert (512, 512) in k3_config.SM100_VARIANT_SHAPES["K3_B2"]
+    for n in range(8, 4097, 8):
+        selection = k3_config.select(sm, 512, 512, n)
+        assert selection.kernel_variant == "K3_B2" and not selection.reads_stats, n
 
 
 def test_sm100_and_sm103_bundles_are_identical():

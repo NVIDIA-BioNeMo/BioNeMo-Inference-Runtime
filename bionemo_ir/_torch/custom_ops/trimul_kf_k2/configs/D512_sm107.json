@@ -1,0 +1,88 @@
+{
+  "kernel_abi": "sm100",
+  "configs": {
+    "S=64": {"kernel_variant": "K2_B0", "tile_m": 128, "tile_n": 64},
+    "S=128": {"kernel_variant": "K2_B0", "tile_m": 128, "tile_n": 64},
+    "S=192": {"kernel_variant": "K2_B0", "tile_m": 256, "tile_n": 256},
+    "S=256": {"kernel_variant": "K2_B0", "tile_m": 256, "tile_n": 256},
+    "S=264": {
+      "out": {"kernel_variant": "K2_B0", "tile_m": 128, "tile_n": 160, "cluster_n": 2},
+      "in": {"kernel_variant": "K2_B2", "tail_w": 32}
+    },
+    "S=320": {"kernel_variant": "K2_B0", "tile_m": 128, "tile_n": 160, "cluster_n": 2},
+    "S=384": {"kernel_variant": "K2_B1", "tile_n": 192, "cluster_n": 1, "clc": true},
+    "S=448": {
+      "out": {"kernel_variant": "K2_B1", "tile_n": 224, "cluster_n": 2, "clc": true},
+      "in": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": true}
+    },
+    "S=504": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 2, "clc": true},
+    "S=512": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 2, "clc": true},
+    "S=576": [
+      {"kernel_variant": "K2_B1", "tile_n": 192, "cluster_n": 1, "clc": true},
+      {"kernel_variant": "K2_B2", "tail_w": 64}
+    ],
+    "S=640": [
+      {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": true},
+      {"kernel_variant": "K2_B2", "tail_w": 128}
+    ],
+    "S=768": [
+      {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": true},
+      {"kernel_variant": "K2_B2", "tail_w": 32}
+    ],
+    "S=832": {
+      "out": {"kernel_variant": "K2_B1", "tile_n": 224, "cluster_n": 1, "clc": false},
+      "in": [
+        {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 32}
+      ]
+    },
+    "S=896": {
+      "out": {"kernel_variant": "K2_B1", "tile_n": 224, "cluster_n": 1, "clc": false},
+      "in": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false}
+    },
+    "S=960": {
+      "out": {"kernel_variant": "K2_B1", "tile_n": 192, "cluster_n": 1, "clc": false},
+      "in": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false}
+    },
+    "S=1024": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+    "S=1088": {
+      "out": [
+        {"kernel_variant": "K2_B1", "tile_n": 224, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 64}
+      ],
+      "in": [
+        {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 64},
+        {"kernel_variant": "K2_B2", "tail_w": 128}
+      ]
+    },
+    "S=1152": {
+      "out": [
+        {"kernel_variant": "K2_B1", "tile_n": 192, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 128}
+      ],
+      "in": [
+        {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 128}
+      ]
+    },
+    "S=1280": {
+      "out": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+      "in": [
+        {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": true},
+        {"kernel_variant": "K2_B2", "tail_w": 32}
+      ]
+    },
+    "S=1408": {
+      "out": [
+        {"kernel_variant": "K2_B1", "tile_n": 192, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 128}
+      ],
+      "in": [
+        {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": false},
+        {"kernel_variant": "K2_B2", "tail_w": 128}
+      ]
+    },
+    "S=1536": {"kernel_variant": "K2_B1", "tile_n": 256, "cluster_n": 1, "clc": true}
+  }
+}

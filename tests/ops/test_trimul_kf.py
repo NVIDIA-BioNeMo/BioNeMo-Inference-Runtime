@@ -570,12 +570,19 @@ def test_chain_matches_reference(mode, case, monkeypatch):
         pytest.skip(f"SM{SM_VERSION} does not ship TriMul KF ({C}, {D})")
     _skip_without_room(B, N, C, D)
     caches = _use_mode(mode, monkeypatch)
+    if mode == "cubin" and SM_VERSION == 120 and (C, D) == (512, 512):
+        if (
+            k1.get_trimul_kf_k1_op(torch.bfloat16, C, D) is None
+            or k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing) is None
+            or k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, residual) is None
+        ):
+            pytest.skip(f"SM120 CUBIN pack does not yet ship ({C}, {D}) N={N}")
     problem = _problem(B, N, C, has_bias, lengths, D=D)
     try:
         out = _run_chain(problem, outgoing, residual)
     except CuTeDSLKernelVariantUnavailable as exc:
-        if mode == "cubin" and (C, D) == (512, 512):
-            pytest.skip(f"CUBIN pack lacks SM{SM_VERSION} image for ({C}, {D}) N={N}: {exc}")
+        if mode == "cubin" and SM_VERSION == 120 and (C, D) == (512, 512):
+            pytest.skip(f"SM120 CUBIN pack does not yet ship ({C}, {D}) N={N}: {exc}")
         raise
     _assert_dispatched(caches, mode)
     assert out.shape == problem["x"].shape and out.dtype == torch.bfloat16
@@ -930,7 +937,9 @@ def test_c512_graph_replay_and_anchor_dispatch(N: int, monkeypatch: pytest.Monke
     _skip_without_room(1, N, 512, 512, outputs=2, reference=False)
     caches = _use_mode("source", monkeypatch)
     C = D = 512
-    assert k1_config.select(90, C, D, N).ab_layout == ("padded" if N >= 496 else "dense")
+    from .test_trimul_kf_variants import _K1_PAD_FROM
+
+    assert k1_config.select(90, C, D, N).ab_layout == ("padded" if N >= _K1_PAD_FROM[(C, D)] else "dense")
     assert k3_config.select(90, C, D, N).kernel_variant == "K3_1"
     assert not k3_config.select(90, C, D, N).reads_pitch
 
@@ -1049,6 +1058,89 @@ def test_c512_sm100_graph_replay_and_anchor_dispatch(
     with torch.cuda.graph(graph, stream=stream):
         out = out_then_in(static, sync=False)
     _assert_dispatched(caches, "source")
+    for seed in (1, 2):
+        x = _problem(1, N, C, True, "tail", seed=seed, D=D)["x"]
+        static.copy_(x)
+        graph.replay()
+        torch.testing.assert_close(out, out_then_in(x.clone(), sync=True), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("N", "expected_k2_tile_n"),
+    [
+        (264, {True: 128, False: 64}),
+        (504, {True: 128, False: 128}),
+        (776, {True: 128, False: 128}),
+        (1000, {True: 128, False: 128}),
+    ],
+    ids=["N264_out128_in64", "N504_tile128", "N776_tile128", "N1000_tile128"],
+)
+def test_c512_sm120_graph_replay_and_anchor_dispatch(
+    N: int, expected_k2_tile_n: dict[bool, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OpenDDE v2 (512, 512) chain dispatches tuned SM120 anchors and replays identically under CUDA Graph."""
+    if SM_VERSION != 120:
+        pytest.skip("SM120 (512, 512) TriMul KF check")
+    if "source" not in _CUTEDSL_MODES:
+        pytest.skip("compiles (512, 512) TriMul KF from source")
+    _skip_without_room(1, N, 512, 512, outputs=2, reference=False)
+    caches = _use_mode("source", monkeypatch)
+    C = D = 512
+    assert k1_config.select(120, C, D, N).kernel_variant == "K1_S1"
+    assert k1_config.select(120, C, D, N).ab_layout == "dense"
+    for outgoing in (True, False):
+        _, tile = k2_config.select(120, D, N, outgoing)
+        assert tile.tile_n == expected_k2_tile_n[outgoing]
+    assert k3_config.select(120, C, D, N).kernel_variant == "K3_S1"
+    assert not k3_config.select(120, C, D, N).reads_pitch
+
+    problem = _problem(1, N, C, True, "tail", D=D)
+    op1 = k1.get_trimul_kf_k1_op(torch.bfloat16, C, D)
+    op2 = {outgoing: k2.get_trimul_kf_k2_op(torch.bfloat16, D, outgoing) for outgoing in (True, False)}
+    op3 = k3.get_trimul_kf_k3_op(torch.bfloat16, C, D, True)
+    assert op1 is not None and op3 is not None and all(op is not None for op in op2.values())
+    fold_in = k1.fold_input_weights(
+        problem["norm_in_weight"],
+        problem["norm_in_bias"],
+        problem["p_in_weight"],
+        problem["g_in_weight"],
+        problem["p_in_bias"],
+        problem["g_in_bias"],
+        centred=op1.centred,
+    )
+    fold_out = k3.fold_output_weights(
+        problem["norm_out_weight"],
+        problem["norm_out_bias"],
+        problem["norm_in_weight"],
+        problem["norm_in_bias"],
+        problem["p_out_weight"],
+        problem["g_out_weight"],
+        problem["p_out_bias"],
+        problem["g_out_bias"],
+    )
+
+    def out_then_in(x: torch.Tensor, sync: bool) -> torch.Tensor:
+        buf = torch.empty_like(x)
+        for outgoing in (True, False):
+            a, b, stats = op1(x, problem["seqlen"], fold_in, _EPS)
+            prod = op2[outgoing](a, b, pitched=False)
+            op3(prod, x, fold_out, stats, _EPS, residual=True, actual_seqlen=problem["out_seqlen"], out=buf)
+            x, buf = buf, x
+            if sync:
+                torch.cuda.synchronize()
+        return x
+
+    static = problem["x"].clone()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        out_then_in(static, sync=False)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        out = out_then_in(static, sync=False)
+    _assert_dispatched(caches, "source")
+    assert out.data_ptr() == static.data_ptr()
     for seed in (1, 2):
         x = _problem(1, N, C, True, "tail", seed=seed, D=D)["x"]
         static.copy_(x)
@@ -1180,11 +1272,11 @@ def test_shipped_shapes() -> None:
     assert k2_config.shipped_widths(90) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(100) == c512_shapes == k3_config.shipped_shapes(100)
     assert k2_config.shipped_widths(100) == {32, 64, 128, 256, 512}
-    assert k1_config.shipped_shapes(120) == shapes == k3_config.shipped_shapes(120)
-    assert k2_config.shipped_widths(120) == {32, 64, 128, 256}
+    assert k1_config.shipped_shapes(120) == c512_shapes == k3_config.shipped_shapes(120)
+    assert k2_config.shipped_widths(120) == {32, 64, 128, 256, 512}
     assert k1_config.shipped_shapes(80) == frozenset()
     assert {(C, D) for C, D in c512_shapes if k1_config.select(90, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
-    assert {(C, D) for C, D in shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
+    assert {(C, D) for C, D in c512_shapes if k1_config.select(120, C, D, 512).ab_dtype == "e4m3"} == {(384, 256)}
 
 
 @pytest.mark.parametrize(("sm", "min_k1", "uses_k1_gemm_e4m3"), [(100, 96, True), (103, 96, True), (107, 184, False)])

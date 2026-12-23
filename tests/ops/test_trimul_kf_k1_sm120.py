@@ -26,13 +26,22 @@ import torch
 from bionemo_ir._torch.custom_ops import trimul_kf_k1 as k1
 from bionemo_ir._torch.custom_ops.trimul_kf_k1 import _config as k1_config
 from bionemo_ir._torch.custom_ops.trimul_kf_k1 import cutedsl as k1_cutedsl
+from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryExecutable
 from tests._torch import SM_VERSION, source_module_available
 
-from .test_trimul_kf import _ATOL, _EPS, _k1_reference, _problem
+from .test_trimul_kf import _ATOL, _CUTEDSL_MODES, _EPS, _k1_reference, _problem, _use_mode, library_carries
 
 _SOURCE = "bionemo_ir._torch.custom_ops.trimul_kf_k1._source"
 _SHAPES = [(32, 32), (64, 64), (128, 128), (256, 256), (384, 256)]
-_VARIANTS = {(32, 32): "K1_S0", (64, 64): "K1_S0", (128, 128): "K1_S1", (256, 256): "K1_S1", (384, 256): "K1_S1"}
+_SHIPPED_SHAPES = [*_SHAPES, (512, 512)]
+_VARIANTS = {
+    (32, 32): "K1_S0",
+    (64, 64): "K1_S0",
+    (128, 128): "K1_S1",
+    (256, 256): "K1_S1",
+    (384, 256): "K1_S1",
+    (512, 512): "K1_S1",
+}
 _Case = tuple[int, int, int, int, bool, str]
 
 # Tiny N and partial-tile shapes across all five (C, D) widths.
@@ -91,13 +100,13 @@ def _op(C: int, D: int) -> k1.TrimulKFK1Op:
 
 
 def test_sm120_k1_configs_and_selection() -> None:
-    """SM120 ships all five (C, D) bundles under the ``sm120`` ABI with dense a/b planes."""
+    """SM120 ships all six (C, D) bundles under the ``sm120`` ABI with dense a/b planes."""
     assert k1_config.KERNEL_ABIS[120] == "sm120"
-    assert k1_config.shipped_shapes(120) == frozenset(_SHAPES)
+    assert k1_config.shipped_shapes(120) == frozenset(_SHIPPED_SHAPES)
     backend = k1_cutedsl.TrimulKFK1CuTe(120)
     assert backend.kernel_abi == "sm120"
     assert not backend.chunks_batches
-    for C, D in _SHAPES:
+    for C, D in _SHIPPED_SHAPES:
         bundle = json.loads((k1_config.CONFIGS_DIR / f"C{C}_D{D}_sm120.json").read_text())
         assert bundle["kernel_abi"] == "sm120"
         expected_variant = _VARIANTS[(C, D)]
@@ -216,6 +225,80 @@ def test_sm120_k1_graph_replay_matches_eager(B: int, N: int, C: int, D: int) -> 
             seqlen.fill_(N if seed == 1 else 0)
         else:
             seqlen.copy_(other["seqlen"])
+        graph.replay()
+        a_eager, b_eager, _ = op(other["x"], seqlen, fold, _EPS)
+        torch.testing.assert_close(a, a_eager, atol=0, rtol=0)
+        torch.testing.assert_close(b, b_eager, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", _CUTEDSL_MODES)
+@pytest.mark.parametrize(
+    ("B", "N", "has_bias", "lengths"),
+    [
+        (1, 8, True, "random"),
+        (1, 264, True, "tail"),
+        (1, 504, False, "random"),
+        (1, 776, True, "tail"),
+        (1, 1000, True, "tail"),
+    ],
+)
+def test_sm120_k1_c512_matches_reference(
+    mode: str, B: int, N: int, has_bias: bool, lengths: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SM120 K1 at (512, 512) dispatches K1_S1 dense planes across tail lengths and matches fp32."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120, got SM{SM_VERSION}")
+    if mode == "cubin" and not library_carries("trimul_kf_k1", SM_VERSION):
+        pytest.skip("this library carries no SM120 K1 images")
+    _use_mode(mode, monkeypatch)
+    cache = k1_cutedsl.TrimulKFK1CuTe._compiled_cache
+    op = k1.get_trimul_kf_k1_op(torch.bfloat16, 512, 512)
+    if mode == "cubin" and op is None:
+        pytest.skip("SM120 K1 CUBIN pack does not yet ship (512, 512)")
+    assert op is not None and op.select(N).kernel_variant == "K1_S1"
+    problem = _problem(B, N, 512, has_bias, lengths, seed=N + 512, D=512)
+    a, b, stats = op(problem["x"], problem["seqlen"], _fold(problem), _EPS)
+    assert cache and all(isinstance(v, CuTeDSLKernelLibraryExecutable) == (mode == "cubin") for v in cache.values())
+    assert stats is None
+    assert a.shape == b.shape == (B, 512, N, N) and a.dtype == b.dtype == torch.bfloat16
+    a_ref, b_ref = _k1_reference(problem)
+    torch.testing.assert_close(a.float(), a_ref, atol=_ATOL, rtol=1e-2)
+    torch.testing.assert_close(b.float(), b_ref, atol=_ATOL, rtol=1e-2)
+    masked = ~(torch.arange(N, device=a.device) < problem["seqlen"].reshape(B, N, 1))
+    assert not a.permute(0, 2, 3, 1)[masked].any() and not b.permute(0, 2, 3, 1)[masked].any()
+
+
+@pytest.mark.parametrize("mode", _CUTEDSL_MODES)
+def test_sm120_k1_c512_graph_replay_matches_eager(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM120 K1 (512, 512) CUDA-Graph replay matches eager bitwise across changed activations and lengths."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120, got SM{SM_VERSION}")
+    if mode == "cubin" and not library_carries("trimul_kf_k1", SM_VERSION):
+        pytest.skip("this library carries no SM120 K1 images")
+    _use_mode(mode, monkeypatch)
+    cache = k1_cutedsl.TrimulKFK1CuTe._compiled_cache
+    op = k1.get_trimul_kf_k1_op(torch.bfloat16, 512, 512)
+    if mode == "cubin" and op is None:
+        pytest.skip("SM120 K1 CUBIN pack does not yet ship (512, 512)")
+    assert op is not None
+    N = 264
+    problem = _problem(1, N, 512, True, "random", D=512)
+    fold = _fold(problem)
+    static_x = problem["x"].clone()
+    seqlen = problem["seqlen"]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        op(static_x, seqlen, fold, _EPS)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert cache and all(isinstance(v, CuTeDSLKernelLibraryExecutable) == (mode == "cubin") for v in cache.values())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        a, b, _ = op(static_x, seqlen, fold, _EPS)
+    for seed in (1, 2):
+        other = _problem(1, N, 512, True, "random", seed=seed, D=512)
+        static_x.copy_(other["x"])
+        seqlen.copy_(other["seqlen"])
         graph.replay()
         a_eager, b_eager, _ = op(other["x"], seqlen, fold, _EPS)
         torch.testing.assert_close(a, a_eager, atol=0, rtol=0)

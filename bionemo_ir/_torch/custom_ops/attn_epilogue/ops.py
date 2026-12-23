@@ -456,17 +456,21 @@ def get_attn_epilogue_op(
 ) -> AttnEpilogue | None:
     """Return the fused epilogue for a layer, or ``None`` when it cannot serve it.
 
-    The kernels take bf16 layers on SM80, SM86, SM89, SM90 and SM120 whose
-    ``H*D`` is 128, 256 or 512 with ``D`` of 32, 64 or 128, projecting to 128
-    channels, and need a tuning for the exact shape and device. An output gate
-    needs ``H*D`` of 128 or 256. Layers whose ``H*D`` and channels are both 256
-    or both 768, such as Protenix's triangle attention and the diffusion token
-    transformers, take any head split, output gate included. Each call takes
-    the tuning whose ``R=<rows>`` anchor is nearest its folded rows. SM90
-    uses the streamed kernel and SM120 uses the native TMA warp-MMA kernel,
-    except at small anchors that select the channel-tiled SM80 kernel. On
-    SM120 only the 768-channel ``R=160`` anchor does so. SM80, SM86 and SM89
-    use the channel-tiled kernel throughout.
+    On SM80, SM86, SM89, SM90 and SM120 the kernels take bf16 layers in two
+    regimes, each requiring a tuning for the shape and device:
+
+    - ``C == 128``: ``H*D`` in ``WIDTHS`` (128, 256, 512) with ``D`` in
+      ``HEAD_DIMS`` (32, 64, 128). An output gate requires ``H*D`` in
+      ``OUTPUT_GATE_WIDTHS`` (128 or 256).
+    - Streamed channels ``C`` in ``STREAMED_CHANNELS`` (256, 512, 768): any
+      head split with ``H*D`` in ``STREAMED_WIDTHS`` (256, 512, 768), with or
+      without an output gate (no 128/256 restriction on ``H*D``).
+
+    Each call takes the tuning whose ``R=<rows>`` anchor is nearest its folded
+    rows. SM90 uses the streamed kernel and SM120 uses the native TMA warp-MMA
+    kernel, except at small anchors that select the channel-tiled SM80 kernel
+    (on SM120, only the 768-channel ``R=160`` anchor does so). SM80, SM86 and
+    SM89 use the channel-tiled kernel throughout.
 
     SM100, SM103 and SM107 run their own kernels, at any head split: a 2-SM kernel
     for the residual epilogues whose ``H*D`` equals ``C`` of 128 or 256, with

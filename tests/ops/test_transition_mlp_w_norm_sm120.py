@@ -43,11 +43,15 @@ _ALL_SHAPES = (
     (128, 512, "silu_gate"),
     (256, 512, "silu_gate"),
     (256, 1024, "silu_gate"),
+    (512, 1024, "silu_gate"),
+    (512, 2048, "silu_gate"),
 )
 _DUAL_IMAGE_SHAPES = (
     (128, 512, "silu_gate"),
     (256, 1024, "silu_gate"),
     (384, 768, "relu"),
+    (512, 1024, "silu_gate"),
+    (512, 2048, "silu_gate"),
 )
 
 
@@ -88,6 +92,8 @@ def test_sm120_all_shapes_match_fp32_reference(
 
     def operation() -> None:
         op = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, width, hidden, activation=activation)
+        if mode == "cubin" and width == 512 and op is None:
+            pytest.skip(f"SM120 CUBIN pack does not yet ship C={width} H={hidden} {activation}")
         assert op is not None and op.backend.sm_version == 120
         params = _make_params(width, hidden, activation, seed=100 + width + hidden)
         pack = w_norm.pack_weights(*params, activation=activation)
@@ -98,6 +104,8 @@ def test_sm120_all_shapes_match_fp32_reference(
             (37, True, "binary", True, False),
             (131, False, "zeros", False, False),
             (131, True, "ones", False, True),
+            (264, True, "binary", False, False),
+            (1000, True, "fractional", True, False),
             (2700, True, "fractional", True, False),
         ):
             if constant:
@@ -143,8 +151,17 @@ def test_sm120_explicit_layouts_and_cuda_graph(
 
     def operation() -> None:
         op = w_norm.get_transition_mlp_w_norm_op(torch.bfloat16, width, hidden, activation=activation)
+        if mode == "cubin" and width == 512 and op is None:
+            pytest.skip(f"SM120 CUBIN pack does not yet ship C={width} H={hidden} {activation}")
         assert op is not None
         assert set(op.layouts()) == {(2, 1), (1, 1)}
+        if width == 512:
+            device_index = torch.cuda.current_device()
+            num_sms = torch.cuda.get_device_properties(device_index).multi_processor_count
+            small_rows = num_sms * 32
+            large_rows = (num_sms + 1) * 32
+            assert op.backend.launch_layout(width, hidden, activation, small_rows, device_index) == (1, 1)
+            assert op.backend.launch_layout(width, hidden, activation, large_rows, device_index) == (2, 1)
         params = _make_params(width, hidden, activation, seed=900 + width)
         pack = w_norm.pack_weights(*params, activation=activation)
 
@@ -188,6 +205,19 @@ def test_sm120_transition_layers_dispatch_fused(mode: str, monkeypatch: pytest.M
         require_cubin_family("transition_mlp_w_norm")
     from bionemo_ir._torch.layers.transition import PairTransition, Transition
 
+    def _init_layer(layer: torch.nn.Module, seed: int) -> None:
+        g = torch.Generator().manual_seed(seed)
+        state = {}
+        for name, value in layer.state_dict().items():
+            if value.ndim == 2:
+                sample = value.shape[1] ** -0.5 * torch.randn(value.shape, generator=g)
+            elif name.endswith("norm.weight"):
+                sample = 1 + 0.1 * torch.randn(value.shape, generator=g)
+            else:
+                sample = 0.1 * torch.randn(value.shape, generator=g)
+            state[name] = sample.to(value.dtype)
+        layer.load_state_dict(state)
+
     def operation() -> None:
         with torch.no_grad():
             called_ops: list[w_norm.TransitionMlpWNormOp] = []
@@ -201,6 +231,7 @@ def test_sm120_transition_layers_dispatch_fused(mode: str, monkeypatch: pytest.M
                 patch.setattr(w_norm.TransitionMlpWNormOp, "launch", track_launch)
 
                 pair = PairTransition(128, 4, dtype=torch.bfloat16).cuda().eval()
+                _init_layer(pair, seed=101)
                 assert pair._w_norm_op is not None and pair._w_norm_op.backend.sm_version == 120
                 x_pair = torch.randn(1, 16, 16, 128, device="cuda", dtype=torch.bfloat16)
                 m_pair = torch.ones(1, 16, 16, device="cuda", dtype=torch.bfloat16)
@@ -223,6 +254,7 @@ def test_sm120_transition_layers_dispatch_fused(mode: str, monkeypatch: pytest.M
 
                 called_ops.clear()
                 swiglu = Transition(128, 512, dtype=torch.bfloat16).cuda().eval()
+                _init_layer(swiglu, seed=102)
                 assert swiglu._w_norm_op is not None and swiglu._w_norm_op.backend.sm_version == 120
                 x_sw = torch.randn(1, 256, 128, device="cuda", dtype=torch.bfloat16)
                 out_sw = swiglu(x_sw)

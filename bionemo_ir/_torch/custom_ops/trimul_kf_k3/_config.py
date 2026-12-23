@@ -84,7 +84,7 @@ SM100_VARIANT_SHAPES = {
 #: The ``(C, D)`` pairs each SM120 variant is built and validated for.
 SM120_VARIANT_SHAPES = {
     "K3_S0": frozenset({(32, 32), (64, 64), (128, 128)}),
-    "K3_S1": frozenset({(256, 256), (384, 256)}),
+    "K3_S1": frozenset({(256, 256), (384, 256), (512, 512)}),
 }
 _FILE_RE = re.compile(r"^C(?P<C>\d+)_D(?P<D>\d+)_sm(?P<sm>\d+)\.json$")
 _KEY_RE = re.compile(r"^S=(?P<bucket>[1-9]\d*)$")

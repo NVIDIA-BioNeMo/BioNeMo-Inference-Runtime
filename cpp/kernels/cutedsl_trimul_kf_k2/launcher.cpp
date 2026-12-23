@@ -137,7 +137,7 @@ void validate_image(KernelConfig const& config)
       || (spec.blocks_per_sm != 1 && spec.blocks_per_sm != 2) || spec.group_m == 0 || spec.num_threads > 1024
       || spec.num_threads != 32 * (spec.warp_m * spec.warp_n + static_cast<std::uint32_t>(spec.kernel_variant))
       || spec.cluster_m != 1 || spec.cluster_n != 1 || spec.dynamic || spec.clc || spec.tail_w != 0
-      || spec.defer_kmin != 0 || spec.split_epi || spec.ab_e4m3)
+      || spec.defer_kmin != 0 || spec.split_epi)
       throw std::invalid_argument("trimul KF K2 CUBIN has an invalid SM120 tile");
     if (
       metadata.block_dims[0] != spec.num_threads || metadata.block_dims[1] != 1 || metadata.block_dims[2] != 1

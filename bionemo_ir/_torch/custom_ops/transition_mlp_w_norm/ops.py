@@ -55,6 +55,8 @@ A_REGS_WIDTH = {"relu": 128}
 #: Per activation, the widths the SM100 kernel takes. Its image is W1' and then W2, both row-major: it loads them
 #: by tensor maps, which swizzle them into shared memory.
 SM100_WIDTHS = {"relu": (64, 128, 256, 384), "silu_gate": (64, 128, 256, 512)}
+#: Per activation, the widths the SM120 kernel takes (row-major W1' followed by W2 via TMA).
+SM120_WIDTHS = {"relu": (64, 128, 256, 384), "silu_gate": (64, 128, 256, 512)}
 # The kernel bulk-copies z and the weight image and stores the output 16 bytes at a time.
 _ALIGNMENT_BYTES = 16
 # fp16's largest finite value, where an fp16 GEMM2's hidden activations and released updates saturate.
@@ -305,7 +307,7 @@ def pack_weights(
     width, hidden = w2.shape
     if kernel_abi is None:
         kernel_abi = _config.KERNEL_ABIS.get(_device_sm(w1.device), "sm90") if w1.is_cuda else "sm90"
-    widths = SM100_WIDTHS if kernel_abi in ("sm100", "sm120") else IMAGE_LAYOUT
+    widths = SM120_WIDTHS if kernel_abi == "sm120" else (SM100_WIDTHS if kernel_abi == "sm100" else IMAGE_LAYOUT)
     if (
         kernel_abi not in _config.KERNEL_ABIS.values()
         or activation not in widths

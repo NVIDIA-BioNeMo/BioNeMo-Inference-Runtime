@@ -75,7 +75,7 @@ KERNEL_VARIANTS = tuple(variant for variants in ABI_VARIANTS.values() for varian
 # These variants specialize their row tiles for the input and projection widths.
 SM120_VARIANT_SHAPES = {
     "K1_S0": frozenset({(32, 32), (64, 64)}),
-    "K1_S1": frozenset({(128, 128), (256, 256), (384, 256)}),
+    "K1_S1": frozenset({(128, 128), (256, 256), (384, 256), (512, 512)}),
 }
 #: Variants reading the interleaved ``[4D, C]`` weight fold instead of separate projection and gate folds.
 INTERLEAVED_VARIANTS = frozenset({"K1_1", "K1_2"})

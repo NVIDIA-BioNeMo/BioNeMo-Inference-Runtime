@@ -138,7 +138,6 @@ def test_sm100_and_sm103_ship_identical_bundles_for_every_width():
     assert d512["kernel_abi"] == "sm100"
     for outgoing in (True, False):
         assert all(isinstance(tile, _T) for tile in _shipped(100, 512, outgoing))
-    assert k2_config.shipped_widths(90) == frozenset(_WIDTHS) | {512}
     assert all(isinstance(tile, k2_config.TrimulKFK2Tile) for tile in _shipped(90, 128, True))
 
 

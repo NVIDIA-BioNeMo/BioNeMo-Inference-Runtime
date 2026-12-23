@@ -234,6 +234,12 @@ def test_pack_folds_both_halves_and_holds_every_weight_once(width, hidden):
         k1, k2 = width // w1_slots, chunk // w2_slots
         for p in range(w1_slots):
             assert same(slots[j, p], rows[:, k1 * p : k1 * (p + 1)]), (j, p)
+        if width == 512:
+            half = chunk // 2
+            ordered_rows = torch.cat([value[units][:half], gate[units][:half], value[units][half:], gate[units][half:]])
+            for p in range(w1_slots):
+                expected_slot = w_norm.ops._kmajor_slabs(ordered_rows[:, k1 * p : k1 * (p + 1)])
+                assert torch.equal(slots[j, p], expected_slot), (j, p)
         for p in range(w2_slots):
             assert same(slots[j, w1_slots + p], w2[:, units][:, k2 * p : k2 * (p + 1)]), (j, p)
 

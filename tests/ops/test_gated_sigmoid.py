@@ -617,6 +617,10 @@ def test_get_gated_sigmoid_op_selector():
     assert get_gated_sigmoid_op(torch.bfloat16, N=128, K=64) is _invoke_vanilla_gated_sigmoid
     # A 768-wide output gated from a 256-wide input ships tuned tiles.
     assert get_gated_sigmoid_op(torch.bfloat16, N=768, K=256) is op_bf16
+    # The OpenDDE v2 C=512 shapes use the fused op on each supported SM.
+    if SM_VERSION in _SUPPORTED_SMS:
+        assert isinstance(get_gated_sigmoid_op(torch.bfloat16, N=512, K=512), GatedSigmoidCuTe)
+        assert isinstance(get_gated_sigmoid_op(torch.bfloat16, N=768, K=512), GatedSigmoidCuTe)
 
 
 def test_get_gated_sigmoid_op_runs():
@@ -1058,7 +1062,7 @@ def test_gated_sigmoid_unaligned_and_padded_non_div8_fallback(dtype):
 
 @_FROM_SOURCE
 @pytest.mark.parametrize(("K", "N"), [(512, 512), (512, 768)], ids=["K512_N512", "K512_N768"])
-@pytest.mark.parametrize("rows", [127, 256, 504, 769, 1000, 1536, 2561])
+@pytest.mark.parametrize("rows", [127, 256, 264, 504, 769, 1000, 1536, 2561])
 @pytest.mark.parametrize("has_bias", [False, True], ids=["nobias", "bias"])
 @pytest.mark.parametrize("has_mask", [False, True], ids=["nomask", "mask"])
 @pytest.mark.parametrize("has_residual", [False, True], ids=["nores", "res"])
@@ -1070,8 +1074,9 @@ def test_gated_sigmoid_c512_sm90_runtime_and_buckets(
         pytest.skip("SM90 K512_N512 / K512_N768 runtime check")
     expected_abi = "sm80" if (K, N) == (512, 512) and rows <= 256 else "sm90"
     assert gated_config.get_kernel_abi(90, K, N, rows) == expected_abi
+    mult = 2 if rows == 264 else 1
     problem = _broadcast_problem(
-        torch.bfloat16, K, N, 1, 1, rows, has_bias=has_bias, has_residual=has_residual, has_mask=has_mask, seed=rows
+        torch.bfloat16, K, N, 1, mult, rows, has_bias=has_bias, has_residual=has_residual, has_mask=has_mask, seed=rows
     )
     op = GatedSigmoidCuTe()
     result = run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, lambda: op(**problem))
@@ -1118,6 +1123,8 @@ def test_gated_sigmoid_c512_sm90_cuda_graph_replay(K, N, rows, no_fallback, monk
     with torch.cuda.stream(stream):
         run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, invoke)
     torch.cuda.current_stream().wait_stream(stream)
+    expected_abi = "sm80" if (K, N) == (512, 512) and rows <= 256 else "sm90"
+    assert {abi for _, abi in op._launches.values()} == {expected_abi}
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         invoke()
@@ -1214,6 +1221,123 @@ def test_gated_sigmoid_c512_sm100_cuda_graph_replay(
         run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, invoke)
     torch.cuda.current_stream().wait_stream(stream)
     assert {abi for _, abi in op._launches.values()} == {"sm100"}
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        invoke()
+
+    for seed in (1, 2):
+        fresh = _broadcast_problem(
+            torch.bfloat16, K, N, 1, 1, rows, has_bias=True, has_residual=True, has_mask=True, seed=seed
+        )
+        static_s.copy_(fresh["s"])
+        static_mha.copy_(fresh["mha_out"])
+        static_res.copy_(fresh["residual"])
+        static_mask.copy_(fresh["mask"])
+        graph.replay()
+        eager = op(
+            fresh["s"],
+            problem["weight"],
+            fresh["mha_out"],
+            problem["bias"],
+            output=torch.empty_like(fresh["residual"]),
+            residual=fresh["residual"],
+            mask=fresh["mask"],
+        )
+        torch.testing.assert_close(static_out, eager, rtol=0, atol=0)
+
+
+@_FROM_SOURCE
+@pytest.mark.parametrize(("K", "N"), [(512, 512), (512, 768)], ids=["K512_N512", "K512_N768"])
+@pytest.mark.parametrize("rows", [127, 256, 264, 504, 769, 1000, 1536, 2561])
+@pytest.mark.parametrize("has_bias", [False, True], ids=["nobias", "bias"])
+@pytest.mark.parametrize("has_mask", [False, True], ids=["nomask", "mask"])
+@pytest.mark.parametrize("has_residual", [False, True], ids=["nores", "res"])
+def test_gated_sigmoid_c512_sm120_runtime_and_buckets(
+    K: int,
+    N: int,
+    rows: int,
+    has_bias: bool,
+    has_mask: bool,
+    has_residual: bool,
+    no_fallback: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenDDE v2 SM120 K512_N512 and K512_N768 configs dispatch native SM120 across all 5 M buckets."""
+    del no_fallback
+    if SM_VERSION != 120:
+        pytest.skip("SM120 K512_N512 / K512_N768 runtime check")
+    assert gated_config.get_kernel_abi(120, K, N, rows) == "sm120"
+    selected = get_gated_sigmoid_op(torch.bfloat16, N=N, K=K)
+    assert isinstance(selected, GatedSigmoidCuTe)
+    mult = 2 if rows == 264 else 1
+    problem = _broadcast_problem(
+        torch.bfloat16, K, N, 1, mult, rows, has_bias=has_bias, has_residual=has_residual, has_mask=has_mask, seed=rows
+    )
+    op = GatedSigmoidCuTe()
+    result = run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, lambda: op(**problem))
+    assert {abi for _, abi in op._launches.values()} == {"sm120"}
+    _assert_matches_pytorch(result, problem)
+    if has_residual:
+        inplace_res = problem["residual"].clone()
+        inplace_out = op(**{**problem, "residual": inplace_res}, output=inplace_res)
+        assert inplace_out.data_ptr() == inplace_res.data_ptr()
+        torch.testing.assert_close(inplace_out, result, rtol=0, atol=0)
+
+
+@_FROM_SOURCE
+@pytest.mark.parametrize(
+    ("K", "N", "rows"),
+    [
+        (512, 512, 256),
+        (512, 512, 504),
+        (512, 512, 1536),
+        (512, 512, 2560),
+        (512, 768, 264),
+        (512, 768, 1000),
+        (512, 768, 2560),
+    ],
+    ids=[
+        "K512_N512_M256",
+        "K512_N512_M504",
+        "K512_N512_M1536",
+        "K512_N512_M2560",
+        "K512_N768_M264",
+        "K512_N768_M1000",
+        "K512_N768_M2560",
+    ],
+)
+def test_gated_sigmoid_c512_sm120_cuda_graph_replay(
+    K: int, N: int, rows: int, no_fallback: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Captured SM120 K512_N512 and K512_N768 launches replay bitwise-identically to eager across all buckets."""
+    del no_fallback
+    if SM_VERSION != 120:
+        pytest.skip("SM120 K512_N512 / K512_N768 CUDA-Graph replay check")
+    problem = _broadcast_problem(torch.bfloat16, K, N, 1, 1, rows, has_bias=True, has_residual=True, has_mask=True)
+    op = GatedSigmoidCuTe()
+    static_s = problem["s"].clone()
+    static_mha = problem["mha_out"].clone()
+    static_res = problem["residual"].clone()
+    static_mask = problem["mask"].clone()
+    static_out = torch.empty_like(static_res)
+
+    def invoke() -> torch.Tensor:
+        return op(
+            static_s,
+            problem["weight"],
+            static_mha,
+            problem["bias"],
+            output=static_out,
+            residual=static_res,
+            mask=static_mask,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run_cutedsl_test_mode("source", monkeypatch, GatedSigmoidCuTe, gated_cutedsl, invoke)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert {abi for _, abi in op._launches.values()} == {"sm120"}
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph, stream=stream):
         invoke()

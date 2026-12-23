@@ -24,12 +24,25 @@ import torch
 
 from bionemo_ir._torch.custom_ops import trimul_kf_k3 as k3
 from bionemo_ir._torch.custom_ops.trimul_kf_k3 import _config as k3_config
+from bionemo_ir._torch.custom_ops.trimul_kf_k3 import cutedsl as k3_cutedsl
+from bionemo_ir._torch.utils.kernel import CuTeDSLKernelLibraryExecutable
 from tests._torch import SM_VERSION, source_module_available
 
-from .test_trimul_kf import _ATOL, _EPS, _k1_reference, _k2_reference, _k3_reference, _problem
+from .test_trimul_kf import (
+    _ATOL,
+    _CUTEDSL_MODES,
+    _EPS,
+    _k1_reference,
+    _k2_reference,
+    _k3_reference,
+    _problem,
+    _use_mode,
+    library_carries,
+)
 
 _SOURCE = "bionemo_ir._torch.custom_ops.trimul_kf_k3._source"
 _VARIANTS = {(32, 32): "K3_S0", (64, 64): "K3_S0", (128, 128): "K3_S0", (256, 256): "K3_S1", (384, 256): "K3_S1"}
+_SHIPPED_VARIANTS = _VARIANTS | {(512, 512): "K3_S1"}
 
 _TINY_CASES = [(B, N, C, D) for (C, D) in _VARIANTS for N in (8, 16, 24, 40, 64) for B in (1, 2)]
 _CASES = [
@@ -104,10 +117,10 @@ def _run(
 
 
 def test_sm120_k3_configs_and_selection() -> None:
-    """SM120 ships all five (C, D) bundles under the ``sm120`` ABI with dense-only product reads."""
+    """SM120 ships all six (C, D) bundles under the ``sm120`` ABI with dense-only product reads."""
     assert k3_config.KERNEL_ABIS[120] == "sm120"
-    assert k3_config.shipped_shapes(120) == frozenset(_VARIANTS)
-    for (C, D), expected_variant in _VARIANTS.items():
+    assert k3_config.shipped_shapes(120) == frozenset(_SHIPPED_VARIANTS)
+    for (C, D), expected_variant in _SHIPPED_VARIANTS.items():
         bundle = json.loads((k3_config.CONFIGS_DIR / f"C{C}_D{D}_sm120.json").read_text())
         assert bundle["kernel_abi"] == "sm120"
         assert k3_config.supports(expected_variant, C, D)
@@ -216,4 +229,89 @@ def test_sm120_k3_graph_replay_matches_eager(B: int, N: int, C: int, D: int, res
                 problem["out_seqlen"].copy_(p2["out_seqlen"])
         graph.replay()
         eager = _run(op, prod2, problem | {"x": p2["x"]}, fold, residual)
+        torch.testing.assert_close(out_buf, eager, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", _CUTEDSL_MODES)
+@pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
+@pytest.mark.parametrize(
+    ("B", "N", "lengths", "has_bias"),
+    [
+        (1, 8, "random", True),
+        (1, 264, "tail", True),
+        (1, 504, "random", False),
+        (1, 776, "tail", True),
+        (1, 1000, "tail", True),
+    ],
+)
+def test_sm120_k3_c512_matches_reference(
+    mode: str,
+    B: int,
+    N: int,
+    lengths: str,
+    has_bias: bool,
+    residual: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SM120 K3 at (512, 512) dispatches K3_S1 dense across tail lengths and matches fp32."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120, got SM{SM_VERSION}")
+    if mode == "cubin" and not library_carries("trimul_kf_k3", SM_VERSION):
+        pytest.skip("this library carries no SM120 K3 images")
+    _use_mode(mode, monkeypatch)
+    cache = k3_cutedsl.TrimulKFK3CuTe._compiled_cache
+    op = k3.get_trimul_kf_k3_op(torch.bfloat16, 512, 512, residual)
+    if mode == "cubin" and op is None:
+        pytest.skip(f"SM120 K3 CUBIN pack does not yet ship (512, 512) residual={residual}")
+    assert op is not None and op.select(N).kernel_variant == "K3_S1"
+    problem, prod, fold = _k3_problem(B, N, 512, 512, lengths, has_bias, seed=N + 512)
+    out = _run(op, prod, problem, fold, residual)
+    assert cache and all(isinstance(v, CuTeDSLKernelLibraryExecutable) == (mode == "cubin") for v in cache.values())
+    assert out.shape == problem["x"].shape and out.dtype == torch.bfloat16
+    torch.testing.assert_close(out.float(), _k3_reference(prod, problem, residual), atol=_ATOL, rtol=0)
+    if residual:
+        masked = ~(torch.arange(N, device=out.device) < problem["out_seqlen"].reshape(B, N, 1))
+        assert not out[masked].any()
+
+
+@pytest.mark.parametrize("mode", _CUTEDSL_MODES)
+@pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
+def test_sm120_k3_c512_graph_replay_matches_eager(mode: str, residual: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SM120 K3 (512, 512) CUDA-Graph replay matches eager bitwise for both residual modes."""
+    if SM_VERSION != 120:
+        pytest.skip(f"requires SM120, got SM{SM_VERSION}")
+    if mode == "cubin" and not library_carries("trimul_kf_k3", SM_VERSION):
+        pytest.skip("this library carries no SM120 K3 images")
+    _use_mode(mode, monkeypatch)
+    cache = k3_cutedsl.TrimulKFK3CuTe._compiled_cache
+    op = k3.get_trimul_kf_k3_op(torch.bfloat16, 512, 512, residual)
+    if mode == "cubin" and op is None:
+        pytest.skip(f"SM120 K3 CUBIN pack does not yet ship (512, 512) residual={residual}")
+    assert op is not None
+    N = 264
+    problem, prod0, fold = _k3_problem(1, N, 512, 512, "random", True, seed=0)
+    sp, sx = prod0.clone(), problem["x"].clone()
+    out_buf = torch.empty_like(sx)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        _run(op, sp, problem | {"x": sx}, fold, residual, out=out_buf)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert cache and all(isinstance(v, CuTeDSLKernelLibraryExecutable) == (mode == "cubin") for v in cache.values())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        _run(op, sp, problem | {"x": sx}, fold, residual, out=out_buf)
+    for seed in (1, 2, 3):
+        p2, prod2, _ = _k3_problem(1, N, 512, 512, "random", True, seed=seed)
+        sp.copy_(prod2)
+        sx.copy_(p2["x"])
+        if residual:
+            if seed == 1:
+                problem["out_seqlen"].fill_(N)
+            elif seed == 2:
+                problem["out_seqlen"].zero_()
+            else:
+                problem["out_seqlen"].copy_(p2["out_seqlen"])
+        graph.replay()
+        eager = _run(op, prod2, problem | {"x": p2["x"].clone()}, fold, residual)
         torch.testing.assert_close(out_buf, eager, atol=0, rtol=0)

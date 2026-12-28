@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from bionemo_ir._torch.attention_backend.interface import AttentionMetadata
 from bionemo_ir._torch.attention_backend.utils import precompute_single_masks
 from bionemo_ir._torch.layers.transformers.diffusion_transformer import (
+    _PairBiasMegaCacheMixin,
     build_bias_mega_offset,
     build_bias_mega_weight,
     precompute_pair_biases,
@@ -280,7 +281,7 @@ def _restore_token_order(value: torch.Tensor, permutation: torch.Tensor | None) 
     return torch.empty_like(value).scatter_(1, index.expand_as(value), value)
 
 
-class RFProteinaLatentEncoder(nn.Module):
+class RFProteinaLatentEncoder(_PairBiasMegaCacheMixin, nn.Module):
     """Encode atom37 protein structures into RFProteína local latents."""
 
     def __init__(self, config: BaseConfig) -> None:
@@ -349,6 +350,7 @@ class RFProteinaLatentEncoder(nn.Module):
         self._num_heads = config.num_heads
         self._norm_epsilon = config.norm_epsilon
         self._bias_pad_multiple = 8 if config.pairwise_attention_backend == "CuTeDSL" else -1
+        self._init_bias_mega_cache()
 
     def _encoding_mask(
         self,
@@ -630,15 +632,24 @@ class RFProteinaLatentEncoder(nn.Module):
         )
         return single, pair, encoding_mask
 
+    def _folded_bias_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self._get_or_build_bias_mega_weights(
+            self.transformer_layers,
+            attn_attr="mha",
+            build_weight=build_bias_mega_weight,
+            build_offset=build_bias_mega_offset,
+        )
+
     def _precompute_all_biases(self, pair: torch.Tensor) -> list[torch.Tensor]:
+        w_mega, bias_offset = self._folded_bias_weights()
         return precompute_pair_biases(
             pair.to(self.transformer_dtype),
-            build_bias_mega_weight(self.transformer_layers, attn_attr="mha"),
+            w_mega,
             len(self.transformer_layers),
             self._num_heads,
             self._norm_epsilon,
             self._bias_pad_multiple,
-            bias_offset=build_bias_mega_offset(self.transformer_layers, attn_attr="mha"),
+            bias_offset=bias_offset,
         )
 
     def forward(

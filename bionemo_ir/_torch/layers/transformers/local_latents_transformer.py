@@ -15,7 +15,8 @@
 
 import dataclasses
 import os
-from collections.abc import Mapping
+import threading
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
 import torch
@@ -38,7 +39,17 @@ from bionemo_ir._torch.layers.token_padding import (
     unpad_trunk_tokens,
 )
 from bionemo_ir._torch.layers.transformers.blocks import ConditionedTransformerBlock, PairUpdateBlock
-from bionemo_ir._torch.layers.transformers.diffusion_transformer import build_bias_mega_weight
+from bionemo_ir._torch.layers.transformers.diffusion_transformer import (
+    _bias_projection_params,
+    _invalidate_folded_weights_hook,
+    _is_device_stream_capturing,
+    _ParamCacheKey,
+    _params_cache_key,
+    _params_cache_matches,
+    _record_cuda_cache_ready,
+    _sync_cuda_cache_consumer,
+    build_bias_mega_weight,
+)
 from bionemo_ir._torch.layers.transition import Transition
 from bionemo_ir._torch.layers.triangle_nodes import (
     TriangleMultiplicationMetadata,
@@ -300,6 +311,58 @@ class LocalLatentsTransformer(nn.Module):
         )
         set_trimul_token_padding(self, self.enable_token_pad)
         self.trunk_graph = GraphRegion(self, "trunk_step", config.graph_optimization_config)
+        self._folded_weights_lock = threading.Lock()
+        self._folded_weights_gen = 0
+        self._shared_pair_bias_cache: (
+            tuple[
+                _ParamCacheKey,
+                dict[int, tuple[tuple[int, ...], torch.Tensor, torch.Tensor]],
+                tuple[torch.Tensor, torch.Tensor],
+                tuple[torch.cuda.Stream, torch.cuda.Event] | None,
+            ]
+            | None
+        ) = None
+        self._z_cycle_weight_cache: (
+            tuple[
+                tuple[torch.dtype, _ParamCacheKey],
+                torch.Tensor,
+                tuple[torch.cuda.Stream, torch.cuda.Event] | None,
+            ]
+            | None
+        ) = None
+        self.register_load_state_dict_post_hook(_invalidate_folded_weights_hook)
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(super().__getstate__())
+        state.pop("_folded_weights_lock", None)
+        state["_shared_pair_bias_cache"] = None
+        state["_z_cycle_weight_cache"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        super().__setstate__(state)
+        self._folded_weights_lock = threading.Lock()
+        self._folded_weights_gen = getattr(self, "_folded_weights_gen", 0)
+        self._shared_pair_bias_cache = None
+        self._z_cycle_weight_cache = None
+
+    def _invalidate_folded_weights(self) -> None:
+        with self._folded_weights_lock:
+            self._folded_weights_gen += 1
+            self._shared_pair_bias_cache = None
+            self._z_cycle_weight_cache = None
+
+    def post_load_weights(self) -> None:
+        """Drop cached folded weights so the next pass rebuilds them from loaded parameters.
+
+        Call this after out-of-band ``.data`` mutations that bypass PyTorch's
+        parameter version counter.
+        """
+        self._invalidate_folded_weights()
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "LocalLatentsTransformer":
+        self._invalidate_folded_weights()
+        return super()._apply(fn, recurse=recurse)
 
     def _init_heads(self, config: BaseConfig) -> None:
         """Released-checkpoint readouts for standalone use without caller-owned heads."""
@@ -404,6 +467,18 @@ class LocalLatentsTransformer(nn.Module):
         if not groups:
             return {}
         layers = [self.transformer_layers[i] for group in groups for i in group]
+        param = layers[0].mha.proj_z[-1].weight
+        capturing = _is_device_stream_capturing(param.device)
+        params = None if capturing or torch.is_grad_enabled() else _bias_projection_params(layers, attn_attr="mha")
+        cache_key = None if params is None else _params_cache_key(params)
+        gen = -1
+        if cache_key is not None and params is not None:
+            with self._folded_weights_lock:
+                gen = self._folded_weights_gen
+                cached = self._shared_pair_bias_cache
+                if cached is not None and _params_cache_matches(cached[0], cache_key[0], params):
+                    _sync_cuda_cache_consumer(cached[2], cached[3])
+                    return cached[1]
         folded = build_bias_mega_weight(layers, attn_attr="mha", dtype=torch.float32)  # [layers * heads, pair_dim]
         unit_gamma = torch.ones(folded.shape[-1], device=folded.device, dtype=torch.float32)
         shared, start = {}, 0
@@ -411,6 +486,12 @@ class LocalLatentsTransformer(nn.Module):
             rows = len(group) * self.config.num_heads
             shared[group[0]] = (group, folded[start : start + rows], unit_gamma)
             start += rows
+        if cache_key is not None:
+            tensors = (folded, unit_gamma)
+            ready = _record_cuda_cache_ready(tensors)
+            with self._folded_weights_lock:
+                if self._folded_weights_gen == gen:
+                    self._shared_pair_bias_cache = (cache_key, shared, tensors, ready)
         return shared
 
     def _project_shared_pair_biases(
@@ -477,8 +558,36 @@ class LocalLatentsTransformer(nn.Module):
         if pair_sumsq is None:
             update = self.z_cycle_proj(self.z_cycle_norm(pair))
             return (pair_init + update).contiguous() if out is None else torch.add(pair_init, update, out=out)
-        weight = (self.z_cycle_proj.weight * self.z_cycle_norm.weight).to(pair.dtype)
+        weight = self._folded_z_cycle_weight(pair.dtype)
         return rms_linear_add(pair_init, pair, weight, pair_sumsq, eps=self.z_cycle_norm.eps, out=out, active=active)
+
+    def _folded_z_cycle_weight(self, dtype: torch.dtype) -> torch.Tensor:
+        proj_w = self.z_cycle_proj.weight
+        norm_w = self.z_cycle_norm.weight
+        capturing = _is_device_stream_capturing(proj_w.device)
+        if capturing or torch.is_grad_enabled():
+            return (proj_w * norm_w).to(dtype)
+        params = (proj_w, norm_w)
+        cache_key = _params_cache_key(params)
+        gen = -1
+        if cache_key is not None:
+            with self._folded_weights_lock:
+                gen = self._folded_weights_gen
+                cached = self._z_cycle_weight_cache
+                if (
+                    cached is not None
+                    and cached[0][0] == dtype
+                    and _params_cache_matches(cached[0][1], cache_key[0], params)
+                ):
+                    _sync_cuda_cache_consumer((cached[1],), cached[2])
+                    return cached[1]
+        weight = (proj_w * norm_w).to(dtype)
+        if cache_key is not None:
+            ready = _record_cuda_cache_ready((weight,))
+            with self._folded_weights_lock:
+                if self._folded_weights_gen == gen:
+                    self._z_cycle_weight_cache = ((dtype, cache_key), weight, ready)
+        return weight
 
     def _attention_streams(
         self, single: torch.Tensor, metadata: AttentionMetadata | None

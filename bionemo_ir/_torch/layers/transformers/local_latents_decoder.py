@@ -24,6 +24,8 @@ relative sequence separation plus binned CA pair distances on the pair track,
 all derived here from the state itself.
 """
 
+import threading
+from collections.abc import Callable
 from functools import cache
 
 import torch
@@ -33,6 +35,14 @@ import torch.nn.functional as F
 from bionemo_ir._torch.attention_backend.interface import AttentionMetadata
 from bionemo_ir._torch.attention_backend.utils import precompute_single_masks
 from bionemo_ir._torch.layers.transformers.diffusion_transformer import (
+    _invalidate_folded_weights_hook,
+    _is_device_stream_capturing,
+    _PairBiasMegaCacheMixin,
+    _ParamCacheKey,
+    _params_cache_key,
+    _params_cache_matches,
+    _record_cuda_cache_ready,
+    _sync_cuda_cache_consumer,
     build_bias_mega_offset,
     build_bias_mega_weight,
     precompute_pair_biases,
@@ -169,7 +179,7 @@ def _restore_token_order(value: torch.Tensor, permutation: torch.Tensor | None) 
     return torch.empty_like(value).scatter_(1, index.expand_as(value), value)
 
 
-class RFProteinaLatentDecoder(nn.Module):
+class RFProteinaLatentDecoder(_PairBiasMegaCacheMixin, nn.Module):
     """Decode ``(bb_ca, local_latents)`` into atom37 coordinates and sequence.
 
     The trunk reuses :class:`RFProteinaTrunkLayer` in its ``layer_norm``
@@ -282,21 +292,27 @@ class RFProteinaLatentDecoder(nn.Module):
         self._norm_epsilon = config.norm_epsilon
         self._num_heads = config.num_heads
         self._bias_pad_multiple = 8 if config.pairwise_attention_backend == "CuTeDSL" else -1
+        self._init_bias_mega_cache()
+
+    def _folded_bias_weights(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return self._get_or_build_bias_mega_weights(
+            self.transformer_layers,
+            attn_attr="mha",
+            build_weight=build_bias_mega_weight,
+            build_offset=build_bias_mega_offset,
+        )
 
     def _precompute_all_biases(self, pair: torch.Tensor) -> list[torch.Tensor]:
-        """Project every layer's pair bias from the shared representation.
-
-        Rebuilt per call so weight loading and in-place edits are observed;
-        the fold is a few small matmuls against the projection weights.
-        """
+        """Project every layer's pair bias from the shared representation."""
+        w_mega, bias_offset = self._folded_bias_weights()
         return precompute_pair_biases(
             pair.to(self.transformer_dtype),
-            build_bias_mega_weight(self.transformer_layers, attn_attr="mha"),
+            w_mega,
             len(self.transformer_layers),
             self._num_heads,
             self._norm_epsilon,
             self._bias_pad_multiple,
-            bias_offset=build_bias_mega_offset(self.transformer_layers, attn_attr="mha"),
+            bias_offset=bias_offset,
         )
 
     def build_representations(
@@ -588,12 +604,86 @@ class _LinearFactory(nn.Module):
     def __init__(self, in_dim: int, out_dim: int, dtype: torch.dtype) -> None:
         super().__init__()
         self.linear_out = nn.Linear(in_dim, out_dim, bias=False, dtype=dtype)
+        self._table_lock = threading.Lock()
+        self._table_gen = 0
+        self._one_hot_table_cache: dict[
+            tuple[int, ...],
+            tuple[_ParamCacheKey, tuple[torch.Tensor, ...], tuple[torch.cuda.Stream, torch.cuda.Event] | None],
+        ] = {}
+        self._fused_table_cache: dict[
+            tuple[int, int],
+            tuple[_ParamCacheKey, torch.Tensor | None, tuple[torch.cuda.Stream, torch.cuda.Event] | None],
+        ] = {}
+        self.register_load_state_dict_post_hook(_invalidate_folded_weights_hook)
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(super().__getstate__())
+        state.pop("_table_lock", None)
+        state["_one_hot_table_cache"] = {}
+        state["_fused_table_cache"] = {}
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        super().__setstate__(state)
+        self._table_lock = threading.Lock()
+        self._table_gen = getattr(self, "_table_gen", 0)
+        self._one_hot_table_cache = {}
+        self._fused_table_cache = {}
+
+    def _invalidate_folded_weights(self) -> None:
+        self._invalidate_tables()
+
+    def _invalidate_tables(self) -> None:
+        with self._table_lock:
+            self._table_gen += 1
+            self._one_hot_table_cache.clear()
+            self._fused_table_cache.clear()
+
+    def post_load_weights(self) -> None:
+        """Drop cached one-hot gather tables so the next forward rebuilds them.
+
+        Call this after out-of-band ``.data`` mutations that bypass PyTorch's
+        parameter version counter.
+        """
+        self._invalidate_tables()
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "_LinearFactory":
+        self._invalidate_tables()
+        return super()._apply(fn, recurse=recurse)
+
+    def _weight_state(self) -> tuple[torch.Tensor, _ParamCacheKey] | None:
+        weight = self.linear_out.weight
+        if torch.is_grad_enabled() or _is_device_stream_capturing(weight.device):
+            return None
+        cache_key = _params_cache_key((weight,))
+        return None if cache_key is None else (weight, cache_key)
+
+    def _get_or_build_table(self, cache: dict, widths: tuple[int, ...], build: Callable[[], object]):
+        weight_state = self._weight_state()
+        gen = -1
+        if weight_state is not None:
+            weight_ref, cache_key = weight_state
+            with self._table_lock:
+                gen = self._table_gen
+                cached = cache.get(widths)
+                if cached is not None and _params_cache_matches(cached[0], cache_key[0], (weight_ref,)):
+                    tensors = cached[1] if isinstance(cached[1], tuple) else (cached[1],)
+                    _sync_cuda_cache_consumer(tensors, cached[2])
+                    return cached[1]
+        value = build()
+        if weight_state is not None:
+            tensors = value if isinstance(value, tuple) else (value,)
+            ready = _record_cuda_cache_ready(tensors)
+            with self._table_lock:
+                if self._table_gen == gen:
+                    cache[widths] = (weight_state[1], value, ready)
+        return value
 
     def forward(self, features: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         """Project ``features``, masked by ``valid`` broadcast over channels."""
         return self.linear_out(features * valid) * valid
 
-    def one_hot_tables(self, widths: tuple[int, ...]) -> list[torch.Tensor]:
+    def one_hot_tables(self, widths: tuple[int, ...]) -> tuple[torch.Tensor, ...]:
         """Lookup tables equivalent to projecting concatenated one-hot blocks.
 
         For a bias-free projection, ``Linear(one_hot(k)) == W[:, k]``, so each
@@ -604,13 +694,18 @@ class _LinearFactory(nn.Module):
 
         Slicing the live weight keeps checkpoint keys unchanged.
         """
-        weight = self.linear_out.weight  # [out_dim, sum(widths)]
-        tables, start = [], 0
-        for width in widths:
-            block = weight[:, start : start + width].t()  # [width, out_dim]
-            tables.append(torch.cat([block, block.new_zeros(1, block.shape[1])]).contiguous())
-            start += width
-        return tables
+
+        def _build() -> tuple[torch.Tensor, ...]:
+            weight = self.linear_out.weight  # [out_dim, sum(widths)]
+            tables: list[torch.Tensor] = []
+            start = 0
+            for width in widths:
+                block = weight[:, start : start + width].t()  # [width, out_dim]
+                tables.append(torch.cat([block, block.new_zeros(1, block.shape[1])]).contiguous())
+                start += width
+            return tuple(tables)
+
+        return self._get_or_build_table(self._one_hot_table_cache, widths, _build)
 
     def fused_one_hot_table(self, widths: tuple[int, int]) -> torch.Tensor | None:
         """Fuse two one-hot blocks into a single ``[w0 * w1 + 1, out_dim]``.
@@ -623,11 +718,15 @@ class _LinearFactory(nn.Module):
         Returns ``None`` when the product of the widths would make the table
         exceed :data:`_MAX_FUSED_TABLE_BYTES`.
         """
-        first, second = widths
-        weight = self.linear_out.weight
-        out_dim = weight.shape[0]
-        if (first * second + 1) * out_dim * weight.element_size() > _MAX_FUSED_TABLE_BYTES:
-            return None
-        a, b = self.one_hot_tables(widths)
-        fused = a[:first].unsqueeze(1) + b[:second].unsqueeze(0)
-        return torch.cat([fused.reshape(first * second, out_dim), fused.new_zeros(1, out_dim)]).contiguous()
+
+        def _build() -> torch.Tensor | None:
+            first, second = widths
+            weight = self.linear_out.weight
+            out_dim = weight.shape[0]
+            if (first * second + 1) * out_dim * weight.element_size() > _MAX_FUSED_TABLE_BYTES:
+                return None
+            a, b = self.one_hot_tables(widths)
+            fused = a[:first].unsqueeze(1) + b[:second].unsqueeze(0)
+            return torch.cat([fused.reshape(first * second, out_dim), fused.new_zeros(1, out_dim)]).contiguous()
+
+        return self._get_or_build_table(self._fused_table_cache, widths, _build)

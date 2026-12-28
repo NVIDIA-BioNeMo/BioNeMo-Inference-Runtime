@@ -14,7 +14,9 @@
 # limitations under the License.
 
 import contextlib
-from collections.abc import Iterator, Sequence
+import threading
+import weakref
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from typing import NamedTuple
 
 import torch
@@ -35,6 +37,217 @@ from bionemo_ir.dsl_kernels.triton.fused_token_cond import (
     prepare_transition_cond_builder,
 )
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
+
+
+def _invalidate_folded_weights_hook(module: nn.Module, *_args: object) -> None:
+    """Picklable ``load_state_dict`` post-hook that drops folded-weight caches."""
+    module._invalidate_folded_weights()  # type: ignore[operator]
+
+
+class _PairBiasMegaCacheMixin:
+    """Picklable per-module cache lifecycle for folded pair-bias mega-weights and offsets."""
+
+    def _init_bias_mega_cache(self) -> None:
+        self._bias_mega_lock = threading.Lock()
+        self._bias_mega_gen = 0
+        self._bias_mega_cache: (
+            tuple[
+                _ParamCacheKey,
+                torch.Tensor,
+                torch.Tensor | None,
+                tuple[torch.cuda.Stream, torch.cuda.Event] | None,
+            ]
+            | None
+        ) = None
+        self.register_load_state_dict_post_hook(_invalidate_folded_weights_hook)  # type: ignore[attr-defined]
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(super().__getstate__())  # type: ignore[misc]
+        state.pop("_bias_mega_lock", None)
+        state["_bias_mega_cache"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        super().__setstate__(state)  # type: ignore[misc]
+        self._bias_mega_lock = threading.Lock()
+        self._bias_mega_gen = getattr(self, "_bias_mega_gen", 0)
+        self._bias_mega_cache = None
+
+    def _invalidate_folded_weights(self) -> None:
+        with self._bias_mega_lock:
+            self._bias_mega_gen += 1
+            self._bias_mega_cache = None
+
+    def post_load_weights(self) -> None:
+        """Drop cached folded pair-bias weights so the next forward rebuilds them.
+
+        Call this after out-of-band ``.data`` mutations that bypass PyTorch's
+        parameter version counter.
+        """
+        self._invalidate_folded_weights()
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True):
+        self._invalidate_folded_weights()
+        return super()._apply(fn, recurse=recurse)  # type: ignore[misc]
+
+    def _get_or_build_bias_mega_weights(
+        self,
+        layers: Sequence[nn.Module],
+        *,
+        attn_attr: str,
+        build_weight: Callable[..., torch.Tensor],
+        build_offset: Callable[..., torch.Tensor | None],
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        param = getattr(layers[0], attn_attr).proj_z[-1].weight
+        capturing = _is_device_stream_capturing(param.device)
+        params = None if capturing or torch.is_grad_enabled() else _bias_projection_params(layers, attn_attr=attn_attr)
+        cache_key = None if params is None else _params_cache_key(params)
+        gen = -1
+        if cache_key is not None and params is not None:
+            with self._bias_mega_lock:
+                gen = self._bias_mega_gen
+                cached = self._bias_mega_cache
+                if cached is not None and _params_cache_matches(cached[0], cache_key[0], params):
+                    _sync_cuda_cache_consumer((cached[1], cached[2]), cached[3])
+                    return cached[1], cached[2]
+        with torch.autocast(device_type=param.device.type, enabled=False):
+            w_mega = build_weight(layers, attn_attr=attn_attr)
+            bias_offset = build_offset(layers, attn_attr=attn_attr)
+        if cache_key is not None:
+            ready = _record_cuda_cache_ready((w_mega, bias_offset))
+            with self._bias_mega_lock:
+                if self._bias_mega_gen == gen:
+                    self._bias_mega_cache = (cache_key, w_mega, bias_offset, ready)
+        return w_mega, bias_offset
+
+
+def _record_cuda_cache_ready(
+    tensors: Iterable[torch.Tensor | None],
+) -> tuple[torch.cuda.Stream, torch.cuda.Event] | None:
+    """Record a completion event on the producing CUDA stream for cached folded tensors."""
+    device = next((tensor.device for tensor in tensors if tensor is not None and tensor.is_cuda), None)
+    if device is None:
+        return None
+    stream = torch.cuda.current_stream(device)
+    event = torch.cuda.Event()
+    event.record(stream)
+    return stream, event
+
+
+def _sync_cuda_cache_consumer(
+    tensors: Iterable[torch.Tensor | None],
+    ready: tuple[torch.cuda.Stream, torch.cuda.Event] | None,
+) -> None:
+    """Synchronize cross-stream reads of cached CUDA tensors and extend allocator lifetime."""
+    if ready is None:
+        return
+    producer_stream, event = ready
+    device = next((tensor.device for tensor in tensors if tensor is not None and tensor.is_cuda), None)
+    if device is None:
+        return
+    consumer_stream = torch.cuda.current_stream(device)
+    if consumer_stream != producer_stream:
+        consumer_stream.wait_event(event)
+        for tensor in tensors:
+            if tensor is not None and tensor.is_cuda:
+                tensor.record_stream(consumer_stream)
+
+
+_ParamFingerprint = tuple[int, int, tuple[int, ...], tuple[int, ...], torch.dtype]
+_ParamCacheKey = tuple[tuple[_ParamFingerprint, ...], tuple[weakref.ref[torch.Tensor], ...]]
+
+
+def _is_device_stream_capturing(device: torch.device) -> bool:
+    """Return whether ``device``'s current CUDA stream is capturing a graph."""
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
+
+
+def _params_fingerprint(params: Sequence[torch.Tensor]) -> tuple[_ParamFingerprint, ...] | None:
+    """Return ``(data_ptr, _version, shape, stride, dtype)`` for each tracked parameter."""
+    try:
+        return tuple(
+            (param.data_ptr(), param._version, tuple(param.shape), tuple(param.stride()), param.dtype)
+            for param in params
+        )
+    except RuntimeError:
+        return None
+
+
+def _params_cache_key(params: Sequence[torch.Tensor]) -> _ParamCacheKey | None:
+    """Return metadata and weak identities for ``params``, or ``None`` if any parameter is untracked."""
+    meta = _params_fingerprint(params)
+    if meta is None:
+        return None
+    return meta, tuple(weakref.ref(param) for param in params)
+
+
+def _params_cache_matches(
+    cached_key: _ParamCacheKey,
+    live_meta: tuple[_ParamFingerprint, ...],
+    live_params: Sequence[torch.Tensor],
+) -> bool:
+    """Return whether ``live_params`` match ``cached_key`` by metadata and live object identity."""
+    cached_meta, cached_refs = cached_key
+    return (
+        cached_meta == live_meta
+        and len(cached_refs) == len(live_params)
+        and all(ref() is param for ref, param in zip(cached_refs, live_params, strict=True))
+    )
+
+
+def _bias_projection_params(
+    layers: Sequence[nn.Module], attn_attr: str = "pair_bias_attn"
+) -> tuple[torch.Tensor, ...] | None:
+    """Collect the LayerNorm and projection parameter tensors read by pair-bias folding."""
+    params: list[torch.Tensor] = []
+    try:
+        for layer in layers:
+            proj_z = layer._modules[attn_attr]._modules["proj_z"]
+            mods = proj_z._modules
+            if len(mods) > 1:
+                ln_params = mods["0"]._parameters
+                w_ln = ln_params.get("weight")
+                if w_ln is not None:
+                    params.append(w_ln)
+                beta = ln_params.get("bias")
+                if beta is not None:
+                    params.append(beta)
+                w_proj = mods[str(len(mods) - 1)]._parameters["weight"]
+            else:
+                w_proj = mods["0"]._parameters["weight"]
+            if w_proj is None:
+                return None
+            params.append(w_proj)
+    except KeyError:
+        return None
+    return tuple(params)
+
+
+def bias_projection_weight_state(
+    layers: Sequence[nn.Module], attn_attr: str = "pair_bias_attn"
+) -> tuple[_ParamFingerprint, ...] | None:
+    """Return ``(data_ptr, _version, shape, stride, dtype)`` for every parameter read by pair-bias folding.
+
+    Args:
+        layers: Transformer layers whose ``getattr(layer, attn_attr).proj_z``
+            module sequence holds either a single linear projection or a leading
+            LayerNorm followed by a linear projection.
+        attn_attr: Attribute name of the pairwise-bias attention module on each
+            layer (for example, ``"pair_bias_attn"`` or ``"mha"``).
+
+    Returns:
+        Tuple of ``(data_ptr, _version, shape, stride, dtype)`` entries for
+        each LayerNorm weight, optional LayerNorm bias, and projection weight
+        in ``layers``, or ``None`` when any parameter is untracked (such as an
+        inference tensor) or the expected module layout is absent. Direct
+        ``.data`` mutations bypass PyTorch's ``_version`` counter and require
+        calling ``post_load_weights()``.
+    """
+    params = _bias_projection_params(layers, attn_attr=attn_attr)
+    return None if params is None else _params_fingerprint(params)
 
 
 def build_bias_mega_weight(

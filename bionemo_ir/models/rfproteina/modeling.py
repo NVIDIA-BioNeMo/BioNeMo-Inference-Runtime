@@ -1073,6 +1073,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         pair_in_buffers: bool = False,
         masks: TrunkMasks | None = None,
         emit_masks: dict[str, torch.Tensor] | None = None,
+        *,
+        compute_insertion_logits: bool = True,
     ) -> dict[str, dict[str, torch.Tensor]]:
         """Run one velocity-network evaluation.
 
@@ -1087,12 +1089,14 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             pair_in_buffers: The pair is the trunk's first initial-pair buffer, and both buffers already hold it;
                 see ``LocalLatentsTransformer.initial_pair_buffers``.
             masks: The trunk's ``prepare_masks`` of ``padding_mask``, which a rollout builds once.
+            compute_insertion_logits: Whether to evaluate the ``[B, N, N]`` insertion head when enabled.
+                Ignored when caller-supplied ``heads`` replace the built-in readouts.
 
         Returns:
             Per-modality velocities, ``bb_ca.v`` ``[B, N, 3]`` and
             ``local_latents.v`` ``[B, N, latent_dim]``, plus
             ``insertion.logits`` ``[B, N, N]`` when the trunk has an insertion
-            head.
+            head and ``compute_insertion_logits`` is true.
         """
         condition = representations.condition
         if condition.ndim == 3 and recycle_depth <= 1 and self.config.representation.recycle_feature is not None:
@@ -1109,6 +1113,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             pair_in_buffers=pair_in_buffers,
             masks=masks,
             emit_masks=emit_masks,
+            compute_insertion_logits=compute_insertion_logits,
         )
 
     def _make_predict_fn(
@@ -1132,6 +1137,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self_conditioning: RFProteinaState,
         self_conditioning_active: bool,
         recycle_depth: int,
+        *,
+        compute_insertion_logits: bool = True,
     ) -> RFProteinaPrediction:
         """Evaluate a single step, preparing static tracks on first use."""
         padding_mask = batch.padding_mask
@@ -1164,6 +1171,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             pair_in_buffers=pair_out is not None,
             masks=batch.masks,
             emit_masks=batch.emit_masks,
+            compute_insertion_logits=compute_insertion_logits,
         )
 
     def _step_batch(self, batch: Mapping[str, torch.Tensor]) -> _PredictionBatch:
@@ -1292,6 +1300,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         recycle_depth: int = 1,
         context: SamplingContext | None = None,
         seed: int | None = None,
+        compute_insertion_logits: bool = True,
     ) -> RFProteinaPrediction:
         """Evaluate the denoiser without integrating or mutating the caller's state.
 
@@ -1312,6 +1321,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             recycle_depth: Trunk depth for this evaluation, as in :meth:`partial_simulation`.
             context: Caller-owned random stream. Takes precedence over ``seed``.
             seed: Seed for an isolated stream when ``context`` is absent.
+            compute_insertion_logits: Whether to evaluate the ``[B, N, N]`` insertion head when enabled.
+                Ignored when caller-supplied ``heads`` replace the built-in readouts.
 
         Returns:
             Per-modality velocities under ``"v"`` and optional readout logits.
@@ -1351,7 +1362,15 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             SamplingContext.resolve(device, context=context, seed=seed),
         ):
             step_batch = prepared if prepared is not None else self._step_batch(batch)
-            return self._predict(step_batch, state, times, clean, self_conditioning is not None, recycle_depth)
+            return self._predict(
+                step_batch,
+                state,
+                times,
+                clean,
+                self_conditioning is not None,
+                recycle_depth,
+                compute_insertion_logits=compute_insertion_logits,
+            )
 
     def _step_state(self, state: Mapping[str, torch.Tensor], name: str, device: torch.device) -> RFProteinaState:
         for mode in PRODUCT_SPACE_MODALITIES:

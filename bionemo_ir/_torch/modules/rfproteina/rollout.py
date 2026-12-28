@@ -78,11 +78,34 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
         self.padding_mask = padding_mask
         self.can_be_encoded = can_be_encoded
         self.save_trajectory_every = save_trajectory_every
+        state_dtype = next(iter(initial_value.values())).dtype
+        state_device = padding_mask.device
+        mask_bool = padding_mask.to(torch.bool)
+        self._all_valid = bool(mask_bool.all())
+        self._padding_mask_f = mask_bool.unsqueeze(-1).to(dtype=state_dtype)
+        self._inv_token_count = self._padding_mask_f.sum(dim=-2, keepdim=True).clamp_min_(1.0).reciprocal_()
+        if can_be_encoded is None:
+            self._can_be_encoded_f: torch.Tensor | None = None
+            self._latent_mask_f = self._padding_mask_f
+            self._all_latents_valid = self._all_valid
+        else:
+            can_be_encoded_bool = can_be_encoded.to(device=state_device, dtype=torch.bool)
+            self._all_latents_valid = self._all_valid and bool(can_be_encoded_bool.all())
+            self._can_be_encoded_f = can_be_encoded_bool.to(dtype=state_dtype).unsqueeze(-1)
+            self._latent_mask_f = self._padding_mask_f * self._can_be_encoded_f
+        self._backbone_offset_partitions: tuple[torch.Tensor, ...] | None = None
         if target_backbone is None:
             self.target_backbone = None
         else:
-            mask = padding_mask.to(device=target_backbone.device, dtype=torch.bool).unsqueeze(-1)
+            mask = mask_bool.to(device=target_backbone.device).unsqueeze(-1)
             self.target_backbone = torch.where(mask, target_backbone, torch.zeros_like(target_backbone))
+            if flow_matcher is not None:
+                raw_partitions = flow_matcher.resolve_offset_partitions(
+                    "bb_ca", mask_bool, coordinate_condition_mask, groups
+                )
+                self._backbone_offset_partitions = tuple(
+                    part.unsqueeze(-1).to(device=state_device, dtype=target_backbone.dtype) for part in raw_partitions
+                )
         self.flow_matcher = flow_matcher
         self.coordinate_condition_mask = coordinate_condition_mask
         self.groups = groups
@@ -104,13 +127,18 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
         self._num_steps = plan.num_steps
         self._plan = plan
         if self._resume_state is not None:
+            self._zero_clean = None
             return self._resume_state
         state = super().initialize(plan, context)
         if self.target_backbone is not None:
-            state.value["bb_ca"] = self._resample_backbone(plan.schedule["bb_ca"].times[0])
+            bb_schedule = plan.schedule["bb_ca"]
+            state.value["bb_ca"] = self._resample_backbone(
+                bb_schedule.times[0],
+                time_value=bb_schedule.host_times[0],
+            )
         return state
 
-    def _resample_backbone(self, time: torch.Tensor) -> torch.Tensor:
+    def _resample_backbone(self, time: torch.Tensor, *, time_value: float | None = None) -> torch.Tensor:
         """Draw the frozen target backbone from its forward marginal at ``time``."""
         if self.flow_matcher is None or self.target_backbone is None:
             raise RuntimeError("backbone resampling requires a flow matcher and target backbone")
@@ -122,14 +150,26 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
             generator=self._generator,
             coordinate_condition_mask=self.coordinate_condition_mask,
             groups=self.groups,
+            time_value=time_value,
+            offset_partitions=self._backbone_offset_partitions,
+            mask_value=self._padding_mask_f,
         )
 
     def attach_prediction(self, step: FlowMatchingStep, prediction: Mapping[str, torch.Tensor]) -> FlowMatchingStep:
         step.velocity = {modality: prediction[modality] for modality in step.state}
-        step.clean = {
-            modality: velocity_to_clean(step.state[modality], velocity, step.time[modality], self.padding_mask)
-            for modality, velocity in step.velocity.items()
-        }
+        plan_schedule = None if self._plan is None else self._plan.schedule
+        step.clean = {}
+        for modality, velocity in step.velocity.items():
+            schedule = None if plan_schedule is None else plan_schedule.get(modality)
+            step.clean[modality] = velocity_to_clean(
+                step.state[modality],
+                velocity,
+                step.time[modality],
+                self.padding_mask,
+                time_value=None if schedule is None else schedule.host_times[step.step_index],
+                mask_value=self._padding_mask_f,
+                skip_mask=self._all_valid,
+            )
         return step
 
     def complete_step(self, step: FlowMatchingStep) -> FlowMatchingState:
@@ -137,10 +177,20 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
             raise RuntimeError("flow-matching step is missing its velocity prediction")
 
         value: RFProteinaState = {}
+        plan_schedule = None if self._plan is None else self._plan.schedule
         for modality, state in step.state.items():
-            # VF-TSR picks its ODE window from this step's time. Taking it off
-            # the schedule's host copy keeps the update free of device reads.
-            schedule = None if self._plan is None else self._plan.schedule.get(modality)
+            # VF-TSR computes scalar step coefficients from the schedule's host copies,
+            # keeping the update free of device reads and intermediate [B, N, C] kernels.
+            schedule = None if plan_schedule is None else plan_schedule.get(modality)
+            step_config = self.modality_configs[modality].step
+            is_latents = modality == "local_latents"
+            skip_mask = self._all_latents_valid if is_latents else self._all_valid
+            fuse_latent_mask = (
+                is_latents
+                and not skip_mask
+                and self._can_be_encoded_f is not None
+                and not step_config.center_every_step
+            )
             value[modality] = velocity_flow_step(
                 state,
                 step.velocity[modality],
@@ -148,13 +198,21 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
                 step.delta_time[modality],
                 step.noise_rate[modality],
                 self.padding_mask,
-                self.modality_configs[modality].step,
+                step_config,
                 generator=self._generator,
                 time_value=None if schedule is None else schedule.host_times[step.step_index],
+                delta_time_value=None if schedule is None else schedule.host_delta_times[step.step_index],
+                noise_rate_value=None if schedule is None else schedule.host_noise_rates[step.step_index],
+                mask_value=self._latent_mask_f if fuse_latent_mask else self._padding_mask_f,
+                inv_count=self._inv_token_count,
+                skip_mask=skip_mask,
             )
-        if self.can_be_encoded is not None:
-            latents = value["local_latents"]
-            value["local_latents"] = latents * self.can_be_encoded.unsqueeze(-1).to(latents.dtype)
+            if is_latents and not skip_mask and self._can_be_encoded_f is not None and not fuse_latent_mask:
+                latents = value["local_latents"]
+                factor = self._can_be_encoded_f
+                if factor.dtype != latents.dtype or factor.device != latents.device:
+                    factor = factor.to(device=latents.device, dtype=latents.dtype)
+                value["local_latents"] = latents * factor if latents.requires_grad else latents.mul_(factor)
 
         clean = dict(step.clean)
         if self.target_backbone is not None:
@@ -167,7 +225,12 @@ class RFProteinaFlowMatchingIntegrator(FlowMatchingIntegrator):
             else:
                 if self._plan is None:
                     raise RuntimeError("inverse folding requires the rollout plan to resample the next backbone")
-                value["bb_ca"] = self._resample_backbone(self._plan.schedule["bb_ca"].times[step.step_index + 1])
+                bb_schedule = self._plan.schedule["bb_ca"]
+                next_index = step.step_index + 1
+                value["bb_ca"] = self._resample_backbone(
+                    bb_schedule.times[next_index],
+                    time_value=bb_schedule.host_times[next_index],
+                )
 
         self._record(step.step_index, value, clean)
         return FlowMatchingState(value=value, clean=clean)

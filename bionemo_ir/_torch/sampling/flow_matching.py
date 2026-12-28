@@ -65,6 +65,11 @@ class FlowMatchingSchedule:
 
     times: torch.Tensor
     noise_rate: torch.Tensor | None = None
+    _host_times: tuple[float, ...] = field(init=False, repr=False, compare=False)
+    _host_delta_times: tuple[float, ...] = field(init=False, repr=False, compare=False)
+    _host_noise_rates: tuple[float, ...] = field(init=False, repr=False, compare=False)
+    _delta_times: torch.Tensor = field(init=False, repr=False, compare=False)
+    _zero_noise_rate: torch.Tensor = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.times.ndim != 1 or self.times.numel() < 2:
@@ -80,10 +85,14 @@ class FlowMatchingSchedule:
         is_decreasing = bool((intervals < 0).all())
         if not (is_increasing or is_decreasing):
             raise ValueError("flow-matching times must be strictly monotonic")
-        if self.times.is_cuda:
-            object.__setattr__(self, "_host_times", tuple(times.to(torch.float64).tolist()))
+        object.__setattr__(self, "_host_times", tuple(times.to(torch.float64).tolist()))
+        object.__setattr__(self, "_host_delta_times", tuple(intervals.to(torch.float64).tolist()))
+        with torch.inference_mode(False), torch.no_grad():
+            object.__setattr__(self, "_delta_times", self.times[1:] - self.times[:-1])
+            object.__setattr__(self, "_zero_noise_rate", self.times.new_zeros(()))
 
         if self.noise_rate is None:
+            object.__setattr__(self, "_host_noise_rates", (0.0,) * self.num_steps)
             return
         if self.noise_rate.shape != (self.num_steps,):
             raise ValueError("noise_rate must contain one value per interval")
@@ -94,19 +103,36 @@ class FlowMatchingSchedule:
             raise ValueError("noise_rate must contain only finite values")
         if not bool((rate >= 0).all()):
             raise ValueError("noise_rate must be nonnegative")
+        object.__setattr__(self, "_host_noise_rates", tuple(rate.to(torch.float64).tolist()))
 
     @property
     def host_times(self) -> tuple[float, ...]:
         """The grid as host floats, read back once and reused.
 
-        CUDA schedule validation saves the host values so a rule such as
-        VF-TSR can choose its ODE window without waiting for the preceding prediction.
+        Schedule validation saves the host values so a rule such as VF-TSR can
+        compute step coefficients without waiting for the preceding prediction.
         """
-        cached = getattr(self, "_host_times", None)
-        if cached is None:
-            cached = tuple(self.times.detach().to("cpu", torch.float64).tolist())
-            object.__setattr__(self, "_host_times", cached)
-        return cached
+        return self._host_times
+
+    @property
+    def host_delta_times(self) -> tuple[float, ...]:
+        """Per-interval step sizes ``times[1:] - times[:-1]`` as host floats."""
+        return self._host_delta_times
+
+    @property
+    def host_noise_rates(self) -> tuple[float, ...]:
+        """Per-interval stochastic forcing rates as host floats (zeros when unset)."""
+        return self._host_noise_rates
+
+    @property
+    def delta_times(self) -> torch.Tensor:
+        """Per-interval step sizes on ``times.device``, computed once and reused."""
+        return self._delta_times
+
+    @property
+    def zero_noise_rate(self) -> torch.Tensor:
+        """Scalar zero tensor matching ``times``, allocated once and reused."""
+        return self._zero_noise_rate
 
     @property
     def num_steps(self) -> int:
@@ -279,6 +305,7 @@ class FlowMatchingIntegrator(
         self.segment_start_step = segment_start_step
         self._active_segment_start_step = segment_start_step
         self.carry_self_condition = carry_self_condition
+        self._zero_clean: dict[str, torch.Tensor] | None = None
 
     def num_steps(self, plan: FlowMatchingRolloutPlan) -> int:
         return plan.num_steps
@@ -286,6 +313,7 @@ class FlowMatchingIntegrator(
     def initialize(self, plan: FlowMatchingRolloutPlan, context: SamplingContext) -> FlowMatchingState:
         del plan, context
         self._active_segment_start_step = self.segment_start_step
+        self._zero_clean = None
         return FlowMatchingState.initial(self.initial_value)
 
     def prepare_denoise_step(
@@ -300,16 +328,29 @@ class FlowMatchingIntegrator(
         time, delta_time, noise_rate = {}, {}, {}
         for modality, schedule in plan.schedule.items():
             time[modality] = schedule.times[step_index].expand(batch)
-            delta_time[modality] = schedule.times[step_index + 1] - schedule.times[step_index]
+            delta_time[modality] = schedule.delta_times[step_index]
             noise_rate[modality] = (
-                schedule.times.new_zeros(()) if schedule.noise_rate is None else schedule.noise_rate[step_index]
+                schedule.zero_noise_rate if schedule.noise_rate is None else schedule.noise_rate[step_index]
             )
         use_self_conditioning = self._use_self_conditioning(step_index)
-        self_conditioning = (
-            dict(state.clean)
-            if use_self_conditioning
-            else {modality: torch.zeros_like(value) for modality, value in state.clean.items()}
-        )
+        if use_self_conditioning:
+            self_conditioning = dict(state.clean)
+        else:
+            cached = self._zero_clean
+            if (
+                cached is None
+                or cached.keys() != state.clean.keys()
+                or any(
+                    cached[modality].shape != value.shape
+                    or cached[modality].dtype != value.dtype
+                    or cached[modality].device != value.device
+                    for modality, value in state.clean.items()
+                )
+            ):
+                with torch.inference_mode(False):
+                    cached = {modality: torch.zeros_like(value) for modality, value in state.clean.items()}
+                self._zero_clean = cached
+            self_conditioning = dict(cached)
         return FlowMatchingStep(
             step_index=step_index,
             state=dict(state.value),

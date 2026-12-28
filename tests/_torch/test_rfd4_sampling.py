@@ -852,12 +852,25 @@ def test_rfproteina_latest_schema_consumes_na_secondary_structure_conditions() -
 def test_cuda_schedule_resolves_host_times_during_validation() -> None:
     times = torch.tensor([1.0, 0.5, 0.25], device="cuda")
     schedule = FlowMatchingSchedule(times=times, noise_rate=times[1:])
+    unset_noise = FlowMatchingSchedule(times=times, noise_rate=None)
+    with torch.inference_mode():
+        _ = schedule.delta_times
+        _ = unset_noise.zero_noise_rate
     previous = torch.cuda.get_sync_debug_mode()
     torch.cuda.set_sync_debug_mode("error")
     try:
         assert schedule.host_times == (1.0, 0.5, 0.25)
+        assert schedule.host_delta_times == (-0.5, -0.25)
+        assert schedule.host_noise_rates == (0.5, 0.25)
+        assert unset_noise.host_noise_rates == (0.0, 0.0)
+        assert schedule.delta_times.shape == (2,)
+        assert unset_noise.zero_noise_rate.shape == ()
     finally:
         torch.cuda.set_sync_debug_mode(previous)
+    # Cached tensors accessed under inference_mode remain usable with autograd.
+    x = torch.ones(2, device="cuda", requires_grad=True)
+    ((x * schedule.delta_times[0]) + unset_noise.zero_noise_rate).sum().backward()
+    assert x.grad is not None
     with pytest.raises(ValueError, match="nonnegative"):
         FlowMatchingSchedule(times=times, noise_rate=-times[1:])
 
@@ -2163,3 +2176,716 @@ def test_decode_legacy_holed_mask_preserves_compacted_separations() -> None:
     torch.testing.assert_close(holed["sequence_logits"][:, [0, 2]], compacted["sequence_logits"], atol=1e-5, rtol=1e-5)
     assert not holed["coords"][:, 1].any()
     assert int(holed["residue_type"][0, 1]) == -1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("num_steps", [1, 4])
+@pytest.mark.parametrize(
+    ("use_insertion_head", "use_sequence_readout"),
+    [(True, False), (True, True), (False, True)],
+    ids=["insertion-only", "insertion-and-sequence", "sequence-only"],
+)
+def test_rollout_defers_insertion_head_to_final_step_with_bit_exact_parity(
+    num_steps: int,
+    use_insertion_head: bool,
+    use_sequence_readout: bool,
+) -> None:
+    """Rollouts compute the [B, N, N] insertion head only on the final step with bit-exact parity.
+
+    Also verifies sequence readout still runs every step, segmented rollouts match full rollouts,
+    predict_step defaults to computing insertion logits, and legacy 5-arg predict callbacks keep working.
+    """
+    torch.manual_seed(17)
+    trunk = _small_trunk_config().model_copy(
+        update={
+            "dtype": "bfloat16",
+            "use_insertion_head": use_insertion_head,
+            "use_sequence_readout": use_sequence_readout,
+        }
+    )
+    rep = RFProteinaRepresentationConfig(
+        input_schema="legacy_self_conditioned",
+        token_dim=trunk.token_dim,
+        pair_dim=trunk.pair_dim,
+        condition_dim=trunk.condition_dim,
+        latent_dim=trunk.latent_dim,
+        dtype="bfloat16",
+    )
+    model = (
+        RFProteina(
+            RFProteinaConfig(
+                dtype="bfloat16",
+                trunk=trunk,
+                decoder=_small_decoder_config(dtype="bfloat16"),
+                representation=rep,
+                simulation=_deterministic_simulation_config(),
+            )
+        )
+        .cuda()
+        .eval()
+    )
+    init_module_weights(model)
+    device = torch.device("cuda")
+    mask = torch.tensor(
+        [
+            [True] * 14 + [False] * 2,
+            [True] * 11 + [False] * 5,
+        ],
+        device=device,
+    )
+    batch = model.prepare_batch({"features": _native_static_features(mask)})
+    initial_state = {
+        "bb_ca": torch.randn(2, 16, 3, device=device) * mask[..., None],
+        "local_latents": torch.randn(2, 16, trunk.latent_dim, device=device) * mask[..., None],
+    }
+    ts = {m: torch.linspace(0.0, 1.0, num_steps + 1, device=device) for m in ("bb_ca", "local_latents")}
+    gt = {m: torch.zeros(num_steps, device=device) for m in ("bb_ca", "local_latents")}
+    recycle_depths = [1] * num_steps
+
+    insertion_calls = 0
+    sequence_calls = 0
+    handles = []
+    if use_insertion_head:
+        handles.append(model.velocity_model.insertion_q_proj.register_forward_pre_hook(lambda _mod, _args: _inc("ins")))
+    if use_sequence_readout:
+        handles.append(model.velocity_model.sequence_readout.register_forward_pre_hook(lambda _mod, _args: _inc("seq")))
+
+    def _inc(kind: str) -> None:
+        nonlocal insertion_calls, sequence_calls
+        if kind == "ins":
+            insertion_calls += 1
+        else:
+            sequence_calls += 1
+
+    try:
+        deferred = model.partial_simulation(
+            batch,
+            initial_state,
+            start_step=0,
+            end_step=num_steps,
+            ts=ts,
+            gt=gt,
+            recycle_depths=recycle_depths,
+            save_trajectory_every=1,
+            seed=42,
+        )
+        deferred_ins_calls, deferred_seq_calls = insertion_calls, sequence_calls
+
+        # Reference: force compute_insertion_logits=True on every step via a 5-arg wrapper.
+        insertion_calls = sequence_calls = 0
+        predict_default = model._make_predict_fn(
+            static_features=batch,
+            padding_mask=mask,
+            emit_masks={"bb_ca": mask, "local_latents": mask},
+        )
+
+        def eager_five_arg_predict(
+            state: dict[str, torch.Tensor],
+            times: dict[str, torch.Tensor],
+            clean: dict[str, torch.Tensor],
+            active: bool,
+            depth: int,
+        ) -> dict[str, object]:
+            return predict_default(state, times, clean, active, depth)
+
+        schedules = {m: FlowMatchingSchedule(times=ts[m], noise_rate=gt[m]) for m in ("bb_ca", "local_latents")}
+        reference = model.simulator.partial_simulation(
+            predict=eager_five_arg_predict,
+            initial_state=initial_state,
+            padding_mask=mask,
+            dtype=model.state_dtype,
+            start_step=0,
+            end_step=num_steps,
+            carry_self_condition=False,
+            schedules=schedules,
+            recycle_depths=recycle_depths,
+            save_trajectory_every=1,
+            seed=42,
+        )
+        ref_ins_calls, ref_seq_calls = insertion_calls, sequence_calls
+
+        # Segmented rollout parity for multi-step runs.
+        if num_steps > 1:
+            insertion_calls = sequence_calls = 0
+            mid = num_steps // 2
+            seg1 = model.partial_simulation(
+                batch,
+                initial_state,
+                start_step=0,
+                end_step=mid,
+                ts=ts,
+                gt=gt,
+                recycle_depths=recycle_depths,
+                seed=42,
+            )
+            seg1_ins_calls = insertion_calls
+            insertion_calls = 0
+            seg2 = model.partial_simulation(
+                batch,
+                seg1.state,
+                initial_clean=seg1.clean_prediction,
+                start_step=mid,
+                end_step=num_steps,
+                ts=ts,
+                gt=gt,
+                recycle_depths=recycle_depths,
+                seed=42,
+            )
+            seg2_ins_calls = insertion_calls
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    assert deferred_ins_calls == (1 if use_insertion_head else 0)
+    assert ref_ins_calls == (num_steps if use_insertion_head else 0)
+    assert deferred_seq_calls == (num_steps if use_sequence_readout else 0)
+    assert ref_seq_calls == (num_steps if use_sequence_readout else 0)
+    for modality in ("bb_ca", "local_latents"):
+        torch.testing.assert_close(deferred.state[modality], reference.state[modality], atol=0, rtol=0)
+        torch.testing.assert_close(
+            deferred.clean_prediction[modality], reference.clean_prediction[modality], atol=0, rtol=0
+        )
+    if use_insertion_head:
+        assert deferred.insertion_logits is not None and reference.insertion_logits is not None
+        assert deferred.insertion_logits.shape == (2, 16, 16)
+        torch.testing.assert_close(deferred.insertion_logits, reference.insertion_logits, atol=0, rtol=0)
+    else:
+        assert deferred.insertion_logits is None
+    if use_sequence_readout:
+        assert deferred.trunk_sequence_logits is not None and reference.trunk_sequence_logits is not None
+        torch.testing.assert_close(deferred.trunk_sequence_logits, reference.trunk_sequence_logits, atol=0, rtol=0)
+        assert len(deferred.trajectory) == num_steps
+        for frame_d, frame_r in zip(deferred.trajectory, reference.trajectory, strict=True):
+            assert frame_d["sequence_logits"] is not None and frame_r["sequence_logits"] is not None
+            torch.testing.assert_close(frame_d["sequence_logits"], frame_r["sequence_logits"], atol=0, rtol=0)
+
+    if num_steps > 1 and use_insertion_head:
+        assert seg1_ins_calls == 1 and seg2_ins_calls == 1
+        assert seg2.insertion_logits is not None
+        torch.testing.assert_close(seg2.insertion_logits, reference.insertion_logits, atol=0, rtol=0)
+
+    # Single-step predict_step defaults to computing insertion logits and supports opting out.
+    t_one = {m: torch.tensor([0.25, 0.25], device=device) for m in ("bb_ca", "local_latents")}
+    step_with = model.predict_step(batch, initial_state, t_one)
+    step_without = model.predict_step(batch, initial_state, t_one, compute_insertion_logits=False)
+    assert ("insertion" in step_with) is use_insertion_head
+    assert "insertion" not in step_without
+    for modality in ("bb_ca", "local_latents"):
+        torch.testing.assert_close(step_without[modality]["v"], step_with[modality]["v"], atol=0, rtol=0)
+
+
+def test_supports_compute_insertion_logits_rejects_var_keyword_forwarding_wrappers() -> None:
+    """Only explicit named ``compute_insertion_logits`` parameters trigger deferred insertion kwargs."""
+    import functools
+
+    from bionemo_ir._torch.modules.rfproteina.simulator import _supports_compute_insertion_logits
+
+    def legacy_five_arg(
+        state: object, times: object, clean: object, active: object, depth: object
+    ) -> tuple[object, ...]:
+        return state, times, clean, active, depth
+
+    def forwarding_wrapper(*args: object, **kwargs: object) -> tuple[object, ...]:
+        return legacy_five_arg(*args, **kwargs)
+
+    def explicit_kw(
+        state: object,
+        times: object,
+        clean: object,
+        active: object,
+        depth: object,
+        *,
+        compute_insertion_logits: bool = True,
+    ) -> tuple[object, ...]:
+        return state, times, clean, active, depth, compute_insertion_logits
+
+    def positional_only(
+        state: object, times: object, clean: object, active: object, compute_insertion_logits: object, /
+    ) -> tuple[object, ...]:
+        return state, times, clean, active, compute_insertion_logits
+
+    def positional_fifth_named(
+        state: object, times: object, clean: object, active: object, compute_insertion_logits: object
+    ) -> tuple[object, ...]:
+        return state, times, clean, active, compute_insertion_logits
+
+    @functools.wraps(explicit_kw)
+    def decorated_five_arg(
+        state: object, times: object, clean: object, active: object, depth: object
+    ) -> tuple[object, ...]:
+        return explicit_kw(state, times, clean, active, depth)
+
+    @functools.wraps(decorated_five_arg)
+    def outer_forwarder_around_fixed(*args: object, **kwargs: object) -> tuple[object, ...]:
+        return decorated_five_arg(*args, **kwargs)
+
+    @functools.wraps(explicit_kw)
+    def decorated_forwarder(*args: object, **kwargs: object) -> tuple[object, ...]:
+        return explicit_kw(*args, **kwargs)
+
+    @functools.wraps(legacy_five_arg)
+    def decorated_legacy_forwarder(*args: object, **kwargs: object) -> tuple[object, ...]:
+        return legacy_five_arg(*args, **kwargs)
+
+    assert not _supports_compute_insertion_logits(legacy_five_arg)
+    assert not _supports_compute_insertion_logits(forwarding_wrapper)
+    assert not _supports_compute_insertion_logits(positional_only)
+    assert not _supports_compute_insertion_logits(positional_fifth_named)
+    assert not _supports_compute_insertion_logits(decorated_five_arg)
+    assert not _supports_compute_insertion_logits(outer_forwarder_around_fixed)
+    assert not _supports_compute_insertion_logits(decorated_legacy_forwarder)
+    assert _supports_compute_insertion_logits(explicit_kw)
+    assert _supports_compute_insertion_logits(decorated_forwarder)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    ("mode", "t_val", "center_every_step", "all_valid", "matched_noise", "scaled_drift", "requires_grad"),
+    [
+        ("vf", 0.35, False, True, False, False, False),
+        ("vf", 0.35, True, False, False, False, False),
+        ("vf_tsr", 0.35, False, True, False, False, False),
+        ("vf_tsr", 0.35, True, False, True, False, False),
+        ("vf_tsr", 0.35, True, False, False, True, False),
+        ("vf_tsr", 0.99, False, True, False, False, False),
+        ("vf_tsr", 0.35, True, False, False, False, True),
+    ],
+)
+def test_fused_velocity_step_matches_tensor_path(
+    dtype: torch.dtype,
+    mode: str,
+    t_val: float,
+    center_every_step: bool,
+    all_valid: bool,
+    matched_noise: bool,
+    scaled_drift: bool,
+    requires_grad: bool,
+) -> None:
+    from bionemo_ir.models.rfproteina.config import RFProteinaVFStepConfig
+
+    device = torch.device("cuda")
+    torch.manual_seed(13)
+    state = torch.randn(2, 16, 3, device=device, dtype=dtype, requires_grad=requires_grad)
+    velocity = torch.randn(2, 16, 3, device=device, dtype=dtype, requires_grad=requires_grad)
+    mask = torch.ones(2, 16, dtype=torch.bool, device=device)
+    if not all_valid:
+        mask[0, -3:] = False
+        mask[1, -5:] = False
+    mask_f = mask.unsqueeze(-1).to(state.dtype)
+    inv_count = mask_f.sum(dim=-2, keepdim=True).clamp_min(1.0).reciprocal()
+    t = torch.full((2,), t_val, device=device, dtype=torch.float32)
+    dt_val = 0.05
+    gt_val = 0.4
+    dt = torch.tensor(dt_val, device=device, dtype=torch.float32)
+    gt = torch.tensor(gt_val, device=device, dtype=torch.float32)
+    config = RFProteinaVFStepConfig(
+        sampling_mode=mode,
+        center_every_step=center_every_step,
+        tsr_matched_noise=matched_noise,
+        tsr_scaled_score_drift=scaled_drift,
+    )
+
+    gen_ref = torch.Generator(device=device).manual_seed(17)
+    gen_opt = torch.Generator(device=device).manual_seed(17)
+    clean_ref = velocity_to_clean(state, velocity, t, mask)
+    clean_opt = velocity_to_clean(state, velocity, t, mask, time_value=t_val, mask_value=mask_f, skip_mask=all_valid)
+    assert clean_opt.dtype == clean_ref.dtype
+    tol = 1e-5 if dtype == torch.float32 else 2e-3
+    torch.testing.assert_close(clean_opt, clean_ref, atol=tol, rtol=tol)
+
+    step_ref = velocity_flow_step(state, velocity, t, dt, gt, mask, config, generator=gen_ref, time_value=t_val)
+    step_opt = velocity_flow_step(
+        state,
+        velocity,
+        t,
+        dt,
+        gt,
+        mask,
+        config,
+        generator=gen_opt,
+        time_value=t_val,
+        delta_time_value=dt_val,
+        noise_rate_value=gt_val,
+        mask_value=mask_f,
+        inv_count=inv_count,
+        skip_mask=all_valid,
+    )
+    assert step_opt.dtype == step_ref.dtype
+    torch.testing.assert_close(step_opt, step_ref, atol=tol, rtol=tol)
+    assert torch.equal(gen_opt.get_state(), gen_ref.get_state())
+
+
+def test_vf_tsr_2d_centering_and_negative_delta_time_parity() -> None:
+    from bionemo_ir._torch.modules.rfproteina.vf_tsr import _masked_center
+    from bionemo_ir.models.rfproteina.config import RFProteinaVFStepConfig
+
+    device = torch.device("cuda")
+    x_2d = torch.randn(8, 3, device=device)
+    centered = _masked_center(x_2d.clone(), None, skip_mask=True)
+    assert centered.shape == (8, 3)
+    torch.testing.assert_close(centered.mean(dim=0), torch.zeros(3, device=device), atol=1e-6, rtol=0)
+
+    x_2d_grad = x_2d.clone().requires_grad_(True)
+    centered_grad = _masked_center(x_2d_grad, None, skip_mask=True)
+    assert centered_grad.shape == (8, 3)
+
+    # Decreasing schedules (delta_time < 0) produce NaN on both tensor and scalar paths.
+    state = torch.randn(2, 6, 3, device=device)
+    velocity = torch.randn(2, 6, 3, device=device)
+    mask = torch.ones(2, 6, dtype=torch.bool, device=device)
+    t = torch.full((2,), 0.4, device=device)
+    dt = torch.tensor(-0.1, device=device)
+    gt = torch.tensor(0.2, device=device)
+    cfg = RFProteinaVFStepConfig(sampling_mode="vf_tsr", center_every_step=False)
+    ref = velocity_flow_step(state, velocity, t, dt, gt, mask, cfg, time_value=0.4)
+    opt = velocity_flow_step(
+        state,
+        velocity,
+        t,
+        dt,
+        gt,
+        mask,
+        cfg,
+        time_value=0.4,
+        delta_time_value=-0.1,
+        noise_rate_value=0.2,
+    )
+    assert torch.isnan(ref).all() and torch.isnan(opt).all()
+
+
+@pytest.mark.parametrize("scope", ["all", "unconditioned", "per_group"])
+@pytest.mark.parametrize("mode", ["x_0", "x_1", "x_t"])
+def test_sample_noised_backbone_cached_partitions_match_direct(scope: str, mode: str) -> None:
+    device = torch.device("cuda")
+    sim = RFProteinaSimulationConfig()
+    sim.bb_ca.reference.stochastic_centering_scale = 0.5
+    sim.bb_ca.reference.stochastic_centering_scope = scope
+    sim.bb_ca.reference.stochastic_centering_mode = mode
+    sim.bb_ca.reference.stochastic_centering_group_keys = ("chain_iid",)
+    matcher = RFProteinaProductSpaceFlowMatcher(sim, latent_dim=4)
+
+    mask = torch.ones(2, 16, dtype=torch.bool, device=device)
+    mask[1, -4:] = False
+    coord_mask = torch.zeros(2, 16, dtype=torch.bool, device=device)
+    coord_mask[:, :3] = True
+    groups = {
+        "chain_iid": torch.cat(
+            [torch.zeros(2, 8, dtype=torch.long, device=device), torch.ones(2, 8, dtype=torch.long, device=device)],
+            dim=1,
+        )
+    }
+    torch.manual_seed(5)
+    target_bb = torch.randn(2, 16, 3, device=device)
+    t_val = 0.35
+    t_tensor = torch.tensor(t_val, device=device)
+    mask_f = mask.unsqueeze(-1).to(target_bb.dtype)
+    partitions = tuple(
+        part.unsqueeze(-1).to(device=device, dtype=target_bb.dtype)
+        for part in matcher.resolve_offset_partitions("bb_ca", mask, coord_mask, groups)
+    )
+
+    gen_ref = torch.Generator(device=device).manual_seed(17)
+    gen_opt = torch.Generator(device=device).manual_seed(17)
+    ref = matcher.sample_noised_backbone(
+        target_bb,
+        t_tensor,
+        mask,
+        generator=gen_ref,
+        coordinate_condition_mask=coord_mask,
+        groups=groups,
+    )
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        opt = matcher.sample_noised_backbone(
+            target_bb,
+            t_tensor,
+            mask,
+            generator=gen_opt,
+            coordinate_condition_mask=coord_mask,
+            groups=groups,
+            time_value=t_val,
+            offset_partitions=partitions,
+            mask_value=mask_f,
+        )
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    torch.testing.assert_close(opt, ref, atol=1e-6, rtol=1e-6)
+    assert torch.equal(gen_opt.get_state(), gen_ref.get_state())
+
+    # 3D offset_partitions with mismatched dtype/device must not double-unsqueeze.
+    mismatched_partitions = tuple(part.to(device="cpu", dtype=torch.float32) for part in partitions)
+    target_bf16 = target_bb.to(torch.bfloat16)
+    out_bf16 = matcher.sample_noised_backbone(
+        target_bf16,
+        t_tensor,
+        mask,
+        generator=torch.Generator(device=device).manual_seed(17),
+        coordinate_condition_mask=coord_mask,
+        groups=groups,
+        time_value=t_val,
+        offset_partitions=mismatched_partitions,
+    )
+    assert out_bf16.shape == target_bf16.shape
+    assert out_bf16.dtype == torch.bfloat16
+
+
+def test_prepare_denoise_step_zero_clean_handles_shape_and_inference_mode() -> None:
+    from bionemo_ir._torch.sampling.contracts import SamplingContext
+    from bionemo_ir._torch.sampling.flow_matching import (
+        FlowMatchingIntegrator,
+        FlowMatchingIntegratorConfig,
+        FlowMatchingRolloutPlan,
+        FlowMatchingState,
+    )
+
+    device = torch.device("cuda", 0)
+    sched = FlowMatchingSchedule(times=torch.tensor([0.0, 0.5, 1.0], device=device))
+    plan = FlowMatchingRolloutPlan(schedule={"x": sched}, device=device, dtype=torch.float32)
+    integrator = FlowMatchingIntegrator(
+        FlowMatchingIntegratorConfig(self_condition=False),
+        initial_value={"x": torch.zeros(2, 4, 3, device=device)},
+    )
+    state_b2 = FlowMatchingState(
+        value={"x": torch.zeros(2, 4, 3, device=device)},
+        clean={"x": torch.zeros(2, 4, 3, device=device)},
+    )
+    state_b4 = FlowMatchingState(
+        value={"x": torch.zeros(4, 4, 3, device=device)},
+        clean={"x": torch.zeros(4, 4, 3, device=device)},
+    )
+    ctx = SamplingContext(generator=None, seed=None)
+    with torch.inference_mode():
+        step_b2 = integrator.prepare_denoise_step(0, state_b2, plan, ctx)
+    assert step_b2.self_conditioning["x"].shape == (2, 4, 3)
+    assert not step_b2.self_conditioning["x"].is_inference()
+    step_b4 = integrator.prepare_denoise_step(0, state_b4, plan, ctx)
+    assert step_b4.self_conditioning["x"].shape == (4, 4, 3)
+    assert not step_b4.self_conditioning["x"].is_inference()
+
+
+@pytest.mark.parametrize("inverse_folding", [False, True])
+def test_rollout_loop_zero_cuda_syncs(inverse_folding: bool) -> None:
+    """After step-0 static preparation, the multi-step rollout loop must not synchronize CUDA."""
+    device = torch.device("cuda")
+    sim = RFProteinaSimulationConfig()
+    if inverse_folding:
+        sim.bb_ca.reference.stochastic_centering_scale = 0.5
+        sim.bb_ca.reference.stochastic_centering_scope = "per_group"
+        sim.bb_ca.reference.stochastic_centering_mode = "x_0"
+        sim.bb_ca.reference.stochastic_centering_group_keys = ("chain_iid",)
+    model = (
+        RFProteina(
+            RFProteinaConfig(
+                trunk=_small_trunk_config(),
+                representation=RFProteinaRepresentationConfig(
+                    input_schema="sequence_probability",
+                    latent_dim=4,
+                    recycle_conditioning="recycle_remaining",
+                    recycle_remaining_dim=1,
+                ),
+                decoder=_small_decoder_config(),
+                simulation=sim,
+            )
+        )
+        .to(device)
+        .eval()
+    )
+    init_module_weights(model)
+    mask = torch.ones(1, 16, dtype=torch.bool, device=device)
+    features = _native_static_features(mask)
+    for token in representation_builder_module.SEQUENCE_PROBABILITY_TOKENS:
+        features[f"condition_sequence-probability-{token}_1_residue"] = torch.full((1, 16), float("nan"), device=device)
+    features["chain_iid"] = torch.cat(
+        [torch.zeros(1, 8, dtype=torch.long, device=device), torch.ones(1, 8, dtype=torch.long, device=device)],
+        dim=1,
+    )
+    x0 = {
+        "bb_ca": torch.randn(1, 16, 3, device=device),
+        "local_latents": torch.randn(1, 16, 4, device=device),
+    }
+    ts = {m: torch.linspace(0.05, 0.99, 7, device=device) for m in ("bb_ca", "local_latents")}
+    gt = {m: torch.full((6,), 0.25, device=device) for m in ("bb_ca", "local_latents")}
+    recycles = (4, 3, 2, 1, 1, 1)
+    target_backbone = torch.randn(1, 16, 3, device=device) if inverse_folding else None
+
+    zeros_bb = torch.zeros(1, 16, 3, device=device)
+    zeros_lat = torch.zeros(1, 16, 4, device=device)
+    model.velocity_model.forward = lambda *args, **kwargs: {
+        "bb_ca": {"v": zeros_bb},
+        "local_latents": {"v": zeros_lat},
+    }
+
+    previous = torch.cuda.get_sync_debug_mode()
+    step_count = 0
+    original_predict = model._predict
+
+    def checked_predict(*args, **kwargs):
+        nonlocal step_count
+        if step_count == 1:
+            torch.cuda.set_sync_debug_mode("error")
+        step_count += 1
+        return original_predict(*args, **kwargs)
+
+    model._predict = checked_predict
+    try:
+        with torch.inference_mode():
+            out = model.partial_simulation(
+                features,
+                x0,
+                ts=ts,
+                gt=gt,
+                recycle_depths=recycles,
+                seed=17,
+                target_backbone=target_backbone,
+            )
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    assert step_count == 6
+    assert torch.isfinite(out.state["bb_ca"]).all()
+    assert torch.isfinite(out.state["local_latents"]).all()
+
+
+def test_rollout_edge_cases_mask_promotion_none_centering_and_mixed_time_dtypes() -> None:
+    """Cover mixed-dtype mask preservation in vf_tsr, none-mode per_group centering, and mixed-dtype times."""
+    from bionemo_ir._torch.modules.rfproteina.flow_matcher import RFProteinaProductSpaceFlowMatcher
+    from bionemo_ir._torch.modules.rfproteina.representation_builder import (
+        TIME_EMBEDDING_MAX_POSITIONS,
+        RFProteinaRepresentationBuilder,
+        _frequencies,
+    )
+    from bionemo_ir._torch.modules.rfproteina.vf_tsr import velocity_flow_step
+    from bionemo_ir.models.rfproteina.config import (
+        RFProteinaReferenceConfig,
+        RFProteinaRepresentationConfig,
+        RFProteinaVFStepConfig,
+    )
+
+    # 1. BF16 state + FP32 schedule time must preserve combined encodable mask_value.
+    state = torch.randn(2, 6, 4, dtype=torch.bfloat16)
+    vel = torch.randn(2, 6, 4, dtype=torch.bfloat16)
+    t = torch.tensor([0.3, 0.3], dtype=torch.float32)
+    dt = torch.tensor([0.1, 0.1], dtype=torch.float32)
+    gt = torch.tensor([0.2, 0.2], dtype=torch.float32)
+    padding_mask = torch.ones(2, 6, dtype=torch.bool)
+    encodable_mask = torch.tensor([[1, 1, 1, 0, 0, 1], [1, 0, 1, 1, 1, 0]], dtype=torch.bool)
+    mask_value = encodable_mask.unsqueeze(-1).to(torch.bfloat16)
+    step_cfg = RFProteinaVFStepConfig(sampling_mode="vf_tsr", tsr_k=1.0, tsr_sigma=1.0)
+    out = velocity_flow_step(
+        state,
+        vel,
+        t,
+        dt,
+        gt,
+        padding_mask,
+        step_cfg,
+        time_value=0.3,
+        delta_time_value=0.1,
+        noise_rate_value=0.2,
+        mask_value=mask_value,
+    )
+    assert out.dtype == torch.float32
+    assert torch.equal(out[~encodable_mask], torch.zeros_like(out[~encodable_mask]))
+
+    # 2. stochastic_centering_mode="none" with per_group returns empty partitions without group tensors.
+    ref_cfg = RFProteinaReferenceConfig(
+        stochastic_centering_mode="none",
+        stochastic_centering_scale=1.0,
+        stochastic_centering_scope="per_group",
+        stochastic_centering_group_keys=("chain_iid",),
+    )
+    assert RFProteinaProductSpaceFlowMatcher._resolve_partitions(ref_cfg, padding_mask, groups=None) == ()
+
+    # 3. Mixed-dtype backbone/latent time inputs preserve per-modality rounding before FP32 cast.
+    trunk_cfg = _small_trunk_config()
+    rep_cfg = RFProteinaRepresentationConfig(time_embedding_dim=16, latent_dim=trunk_cfg.latent_dim)
+    builder = RFProteinaRepresentationBuilder(rep_cfg, trunk_cfg)
+    bb_t = torch.tensor([0.125, 0.375], dtype=torch.bfloat16)
+    lat_t = torch.tensor([0.25, 0.625], dtype=torch.float32)
+    actual = builder._time({"bb_ca": bb_t, "local_latents": lat_t})
+    freqs = _frequencies(8, TIME_EMBEDDING_MAX_POSITIONS, bb_t.device)
+    ref_parts = []
+    for tensor in (bb_t, lat_t):
+        angles = (tensor * TIME_EMBEDDING_MAX_POSITIONS).float().unsqueeze(-1) * freqs
+        ref_parts.append(torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1))
+    expected = torch.cat(ref_parts, dim=-1)
+    torch.testing.assert_close(actual, expected, atol=0.0, rtol=0.0)
+
+    # 4. t == 0.0 mixed-dtype promotion matches t > 0, partial pre-bound insertion kwarg is respected,
+    # callable __call__ wraps are detected, and _recycle_basis bypasses CUDA graph capture.
+    import functools
+
+    from bionemo_ir._torch.modules.rfproteina.representation_builder import (
+        _RECYCLE_BASIS_CACHE,
+        _recycle_basis,
+    )
+    from bionemo_ir._torch.modules.rfproteina.simulator import _supports_compute_insertion_logits
+
+    t0 = torch.tensor([0.0, 0.0], dtype=torch.float32)
+    out0 = velocity_flow_step(state, vel, t0, dt, gt, padding_mask, step_cfg, time_value=0.0)
+    assert out0.dtype == torch.float32
+
+    def _base_pred(a, b, c, d, e, *, compute_insertion_logits=True):
+        return {}
+
+    def _pass_through(fn):
+        @functools.wraps(fn)
+        def _wrapped(*args, **kwargs):
+            return fn(*args, **kwargs)
+
+        return _wrapped
+
+    assert not _supports_compute_insertion_logits(functools.partial(_base_pred, compute_insertion_logits=False))
+
+    class _DecoratedKwCallable:
+        @_pass_through
+        def __call__(self, a, b, c, d, e, *, compute_insertion_logits=True):
+            return {}
+
+    class _DecoratedPos5Callable:
+        @_pass_through
+        def __call__(self, a, b, c, d, compute_insertion_logits):
+            return {}
+
+    class _DecoratedLegacyCallable:
+        @_pass_through
+        def __call__(self, a, b, c, d, e):
+            return {}
+
+    class _InstanceWrappedCallable:
+        def __init__(self) -> None:
+            self.__wrapped__ = _base_pred
+
+        def __call__(self, *args, **kwargs):
+            return _base_pred(*args, **kwargs)
+
+    class _DecoratedMethods:
+        @_pass_through
+        def kw_predict(self, a, b, c, d, e, *, compute_insertion_logits=True):
+            return {}
+
+        @_pass_through
+        def pos5_predict(self, a, b, c, d, compute_insertion_logits):
+            return {}
+
+    assert _supports_compute_insertion_logits(_DecoratedKwCallable())
+    assert not _supports_compute_insertion_logits(_DecoratedPos5Callable())
+    assert not _supports_compute_insertion_logits(_DecoratedLegacyCallable())
+    assert _supports_compute_insertion_logits(_InstanceWrappedCallable())
+    methods = _DecoratedMethods()
+    assert _supports_compute_insertion_logits(methods.kw_predict)
+    assert not _supports_compute_insertion_logits(methods.pos5_predict)
+
+    if torch.cuda.is_available():
+        _RECYCLE_BASIS_CACHE.clear()
+        g = torch.cuda.CUDAGraph()
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+            _ = _recycle_basis("recycle_index", 16, 4, torch.device("cuda"), torch.float32)
+        assert not _RECYCLE_BASIS_CACHE
+        b1 = _recycle_basis("recycle_index", 16, 4, torch.device("cuda"), torch.float32)
+        b2 = _recycle_basis("recycle_index", 16, 4, torch.device("cuda", torch.cuda.current_device()), torch.float32)
+        assert b1 is b2
+        sched = FlowMatchingSchedule(times=torch.linspace(0.0, 1.0, 5, device="cuda"))
+        assert sched._delta_times.shape == (4,) and sched._zero_noise_rate.shape == ()

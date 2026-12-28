@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
+import types
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -34,6 +37,72 @@ from .rollout import RFProteinaFlowMatchingIntegrator
 
 if TYPE_CHECKING:
     from bionemo_ir.models.rfproteina.config import RFProteinaSimulationConfig
+
+
+def _binds_five_pos_and_insertion_kw(signature: inspect.Signature) -> bool:
+    """Whether ``signature`` accepts the 5 positional predictor inputs plus ``compute_insertion_logits`` by keyword."""
+    try:
+        signature.bind(None, None, None, None, None, compute_insertion_logits=True)
+    except TypeError:
+        return False
+    return True
+
+
+def _has_explicit_compute_insertion_logits(signature: inspect.Signature) -> bool:
+    """Whether ``signature`` explicitly declares ``compute_insertion_logits`` as a keyword-capable parameter."""
+    parameter = signature.parameters.get("compute_insertion_logits")
+    return (
+        parameter is not None
+        and parameter.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        and _binds_five_pos_and_insertion_kw(signature)
+    )
+
+
+def _supports_compute_insertion_logits(predict: RFProteinaPredictFn) -> bool:
+    """Whether ``predict`` accepts ``compute_insertion_logits`` by keyword alongside the 5 positional inputs.
+
+    Walks ``__wrapped__`` one wrapper at a time so an intermediate wrapper with a fixed
+    five-argument signature stops forwarding even when surrounded by a ``*args, **kwargs``
+    decorator. Also rejects callbacks where ``compute_insertion_logits`` is already bound
+    by the 5th positional argument.
+    """
+    current: object = predict
+    seen: set[tuple[int, int]] = set()
+    seen_refs: list[object] = []
+    while callable(current):
+        key = (id(current.__func__), id(current.__self__)) if inspect.ismethod(current) else (id(current), 0)
+        if key in seen:
+            break
+        seen.add(key)
+        seen_refs.append(current)
+        if isinstance(current, functools.partial) and "compute_insertion_logits" in current.keywords:
+            return False
+        try:
+            own_signature = inspect.signature(current, follow_wrapped=False)
+        except (TypeError, ValueError):
+            return False
+        if _has_explicit_compute_insertion_logits(own_signature):
+            return True
+        accepts_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in own_signature.parameters.values())
+        if not (accepts_var_kw and _binds_five_pos_and_insertion_kw(own_signature)):
+            return False
+        next_wrapped = getattr(current, "__wrapped__", None)
+        if next_wrapped is not None:
+            if inspect.ismethod(current) and inspect.isfunction(next_wrapped):
+                next_wrapped = types.MethodType(next_wrapped, current.__self__)
+        elif not inspect.isroutine(current) and not isinstance(current, functools.partial):
+            call_attr = current.__call__
+            next_wrapped = getattr(call_attr, "__wrapped__", None)
+            if inspect.ismethod(call_attr) and inspect.isfunction(next_wrapped):
+                next_wrapped = types.MethodType(next_wrapped, call_attr.__self__)
+        if next_wrapped is None:
+            return False
+        current = next_wrapped
+    return False
 
 
 class RFProteinaProductSpaceSimulator:
@@ -113,15 +182,21 @@ class RFProteinaProductSpaceSimulator:
             )
 
             insertion_logits = None
+            stop = plan.num_steps if end_step is None else end_step
+            supports_defer_insertion = _supports_compute_insertion_logits(predict)
 
             def predict_velocities(model_input, time) -> dict[str, torch.Tensor]:
                 nonlocal insertion_logits
+                kwargs = (
+                    {"compute_insertion_logits": context.step_index == stop - 1} if supports_defer_insertion else {}
+                )
                 prediction = predict(
                     model_input.state,
                     time,
                     model_input.self_conditioning,
                     model_input.use_self_conditioning,
                     recycle_depths[context.step_index],
+                    **kwargs,
                 )
                 insertion = prediction.get("insertion")
                 if insertion is not None:

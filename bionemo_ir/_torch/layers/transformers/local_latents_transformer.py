@@ -881,8 +881,14 @@ class LocalLatentsTransformer(nn.Module):
         pair_in_buffers: bool = False,
         masks: TrunkMasks | None = None,
         emit_masks: dict[str, torch.Tensor] | None = None,
+        *,
+        compute_insertion_logits: bool = True,
     ) -> dict[str, dict[str, torch.Tensor]]:
-        """Apply ordinary PyTorch heads to accelerated trunk features in the caller's token layout."""
+        """Apply ordinary PyTorch heads to accelerated trunk features in the caller's token layout.
+
+        When caller-supplied ``heads`` are attached, they receive the trunk features directly and
+        ``compute_insertion_logits`` does not affect their outputs.
+        """
         padding_mask = padding_mask.to(torch.bool)
         single, pair = self.forward_features(
             single,
@@ -907,7 +913,7 @@ class LocalLatentsTransformer(nn.Module):
             # Upstream trains this probe on a detached track; detaching keeps
             # the inference graph identical to it.
             output["sequence"] = {"logits": self.sequence_readout(single.detach()) * valid}
-        if self.use_insertion_head:
+        if self.use_insertion_head and compute_insertion_logits:
             insertion_single = single.detach()
             q = self.insertion_q_proj(insertion_single)
             k = self.insertion_k_proj(insertion_single)

@@ -39,7 +39,7 @@ upstream's ``ProductSpaceFlowMatcher.sample_noise``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -50,7 +50,7 @@ from .contracts import ModalityReference, RFProteinaState
 from .groups import compose_group_ids
 
 if TYPE_CHECKING:
-    from bionemo_ir.models.rfproteina.config import RFProteinaSimulationConfig
+    from bionemo_ir.models.rfproteina.config import RFProteinaReferenceConfig, RFProteinaSimulationConfig
 
 #: Product-space modalities in the order upstream draws them. Changing the
 #: order changes every seeded rollout.
@@ -262,6 +262,10 @@ class RFProteinaProductSpaceFlowMatcher:
         generator: torch.Generator | None = None,
         coordinate_condition_mask: torch.Tensor | None = None,
         groups: Mapping[str, torch.Tensor | None] | None = None,
+        *,
+        time_value: float | None = None,
+        offset_partitions: Sequence[torch.Tensor] | None = None,
+        mask_value: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Draw the target backbone from its forward marginal at ``time``.
 
@@ -274,19 +278,25 @@ class RFProteinaProductSpaceFlowMatcher:
         padding_mask = padding_mask.to(torch.bool)
         batch = padding_mask.shape[0]
         dtype = target_backbone.dtype
-        if time.ndim == 0:
-            time = time.expand(batch)
-        time = time.to(device=padding_mask.device, dtype=dtype)
-        if time.shape != (batch,):
-            raise ValueError(f"time must be scalar or shape {(batch,)}, got {tuple(time.shape)}")
-        if torch.any((time < 0) | (time >= 1)):
-            raise ValueError("backbone resampling time must contain values in [0, 1)")
+        if time_value is not None:
+            if not 0.0 <= time_value < 1.0:
+                raise ValueError("backbone resampling time must contain values in [0, 1)")
+        else:
+            if time.ndim == 0:
+                time = time.expand(batch)
+            time = time.to(device=padding_mask.device, dtype=dtype)
+            if time.shape != (batch,):
+                raise ValueError(f"time must be scalar or shape {(batch,)}, got {tuple(time.shape)}")
+            if torch.any((time < 0) | (time >= 1)):
+                raise ValueError("backbone resampling time must contain values in [0, 1)")
 
         modality = self.modalities["bb_ca"]
         expected = (batch, padding_mask.shape[1], modality.dim)
         if target_backbone.shape != expected:
             raise ValueError(f"target_backbone must have shape {expected}, got {tuple(target_backbone.shape)}")
-        x_1 = target_backbone.to(device=padding_mask.device, dtype=dtype) * padding_mask.unsqueeze(-1).to(dtype)
+        if mask_value is None or mask_value.dtype != dtype or mask_value.device != padding_mask.device:
+            mask_value = padding_mask.unsqueeze(-1).to(dtype)
+        x_1 = target_backbone.to(device=padding_mask.device, dtype=dtype) * mask_value
         x_0 = self._sample_modality(
             modality,
             padding_mask,
@@ -298,25 +308,58 @@ class RFProteinaProductSpaceFlowMatcher:
         )
         mode = modality.config.stochastic_centering_mode
         if mode == "x_0" and modality.config.stochastic_centering_scale:
-            x_0 = self._add_stochastic_offset(x_0, modality, padding_mask, generator, coordinate_condition_mask, groups)
+            x_0 = self._add_stochastic_offset(
+                x_0,
+                modality,
+                padding_mask,
+                generator,
+                coordinate_condition_mask,
+                groups,
+                offset_partitions=offset_partitions,
+                mask_value=mask_value,
+            )
         elif mode == "x_1" and modality.config.stochastic_centering_scale:
-            x_1 = self._add_stochastic_offset(x_1, modality, padding_mask, generator, coordinate_condition_mask, groups)
-        time_value = time.unsqueeze(-1).unsqueeze(-1)
-        x_t = (1.0 - time_value) * x_0 + time_value * x_1
+            x_1 = self._add_stochastic_offset(
+                x_1,
+                modality,
+                padding_mask,
+                generator,
+                coordinate_condition_mask,
+                groups,
+                offset_partitions=offset_partitions,
+                mask_value=mask_value,
+            )
+        if time_value is not None:
+            if x_0.requires_grad or x_1.requires_grad:
+                x_t = torch.add(x_0 * (1.0 - time_value), x_1, alpha=time_value)
+            else:
+                x_t = (x_0 * (1.0 - time_value)).add_(x_1, alpha=time_value)
+        else:
+            t_broadcast = time.unsqueeze(-1).unsqueeze(-1)
+            x_t = (1.0 - t_broadcast) * x_0 + t_broadcast * x_1
         if mode == "x_t" and modality.config.stochastic_centering_scale:
-            x_t = self._add_stochastic_offset(x_t, modality, padding_mask, generator, coordinate_condition_mask, groups)
-        return x_t * padding_mask.unsqueeze(-1).to(dtype)
+            x_t = self._add_stochastic_offset(
+                x_t,
+                modality,
+                padding_mask,
+                generator,
+                coordinate_condition_mask,
+                groups,
+                offset_partitions=offset_partitions,
+                mask_value=mask_value,
+            )
+        return x_t * mask_value if x_t.requires_grad else x_t.mul_(mask_value)
 
-    def _add_stochastic_offset(
-        self,
-        x: torch.Tensor,
-        modality: ModalityReference,
+    @staticmethod
+    def _resolve_partitions(
+        config: RFProteinaReferenceConfig,
         padding_mask: torch.Tensor,
-        generator: torch.Generator | None,
-        coordinate_condition_mask: torch.Tensor | None,
-        groups: Mapping[str, torch.Tensor | None] | None,
-    ) -> torch.Tensor:
-        config = modality.config
+        coordinate_condition_mask: torch.Tensor | None = None,
+        groups: Mapping[str, torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        if not config.stochastic_centering_scale or config.stochastic_centering_mode == "none":
+            return ()
+        padding_mask = padding_mask.to(torch.bool)
         scope = config.stochastic_centering_scope
         if scope == "all":
             # The only scope that also moves coordinate-conditioned tokens.
@@ -330,11 +373,45 @@ class RFProteinaProductSpaceFlowMatcher:
             group_ids = compose_group_ids(groups, config.stochastic_centering_group_keys)
             # Sorted unique ids keep the draw order, and therefore the seeded
             # result, independent of token layout.
-            partitions = [(group_ids == group) & offset_mask for group in group_ids[offset_mask].unique()]
-        else:
-            partitions = [offset_mask]
+            return tuple((group_ids == group) & offset_mask for group in group_ids[offset_mask].unique())
+        return (offset_mask,)
 
+    def resolve_offset_partitions(
+        self,
+        modality_name: str,
+        padding_mask: torch.Tensor,
+        coordinate_condition_mask: torch.Tensor | None = None,
+        groups: Mapping[str, torch.Tensor | None] | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        """Resolve static stochastic-centering partition masks once per rollout."""
+        return self._resolve_partitions(
+            self.modalities[modality_name].config, padding_mask, coordinate_condition_mask, groups
+        )
+
+    def _add_stochastic_offset(
+        self,
+        x: torch.Tensor,
+        modality: ModalityReference,
+        padding_mask: torch.Tensor,
+        generator: torch.Generator | None,
+        coordinate_condition_mask: torch.Tensor | None,
+        groups: Mapping[str, torch.Tensor | None] | None,
+        *,
+        offset_partitions: Sequence[torch.Tensor] | None = None,
+        mask_value: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        config = modality.config
+        partitions = (
+            self._resolve_partitions(config, padding_mask, coordinate_condition_mask, groups)
+            if offset_partitions is None
+            else offset_partitions
+        )
         for partition in partitions:
             offset = randn((x.shape[0], x.shape[-1]), device=x.device, dtype=x.dtype, generator=generator)
-            x = x + (config.stochastic_centering_scale * offset.unsqueeze(-2) * partition.unsqueeze(-1).to(x.dtype))
-        return x * padding_mask.unsqueeze(-1).to(x.dtype)
+            part_factor = partition.unsqueeze(-1) if partition.ndim < x.ndim else partition
+            if part_factor.device != x.device or part_factor.dtype != x.dtype:
+                part_factor = part_factor.to(device=x.device, dtype=x.dtype)
+            x = x + (config.stochastic_centering_scale * offset.unsqueeze(-2) * part_factor)
+        if mask_value is None or mask_value.dtype != x.dtype or mask_value.device != x.device:
+            mask_value = padding_mask.unsqueeze(-1).to(x.dtype)
+        return x * mask_value

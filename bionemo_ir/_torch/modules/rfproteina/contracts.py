@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, Protocol, TypedDict
 
 import torch
 
@@ -114,7 +114,25 @@ class RFProteinaConversionReport:
     missing_target_keys: tuple[str, ...]
 
 
-RFProteinaPredictFn = Callable[
-    [RFProteinaState, dict[str, torch.Tensor], RFProteinaState, bool, int],
-    RFProteinaPrediction,
-]
+class _DeferrableRFProteinaPredictFn(Protocol):
+    """Predict callback that also supports deferring insertion-head evaluation."""
+
+    def __call__(
+        self,
+        state: RFProteinaState,
+        times: dict[str, torch.Tensor],
+        self_conditioning: RFProteinaState,
+        self_conditioning_active: bool,
+        recycle_depth: int,
+        *,
+        compute_insertion_logits: bool = True,
+    ) -> RFProteinaPrediction: ...
+
+
+RFProteinaPredictFn = (
+    Callable[
+        [RFProteinaState, dict[str, torch.Tensor], RFProteinaState, bool, int],
+        RFProteinaPrediction,
+    ]
+    | _DeferrableRFProteinaPredictFn
+)

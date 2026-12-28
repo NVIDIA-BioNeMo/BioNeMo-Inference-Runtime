@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import functools
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
@@ -123,6 +125,67 @@ def _time_embedding(
     return embedding
 
 
+_RECYCLE_BASIS_MAXSIZE = 64
+_RECYCLE_BASIS_LOCK = threading.Lock()
+_RECYCLE_BASIS_CACHE: OrderedDict[
+    tuple[str, int, int, torch.device, torch.dtype],
+    tuple[torch.Tensor, tuple[torch.cuda.Stream, torch.cuda.Event] | None],
+] = OrderedDict()
+
+
+def _build_recycle_basis(
+    feature: str, width: int, distinct: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    with torch.inference_mode(False), torch.no_grad():
+        if feature == "recycle_remaining":
+            cycles = torch.arange(distinct, device=device)
+            slots = distinct - 1 - cycles
+            columns = torch.arange(width, device=device)
+            return ((slots[:, None] == columns) & (cycles[:, None] != 0)).to(dtype)
+        # The scalar path rounds the Python quotient to FP32 before forming the sinusoid.
+        cycles = torch.arange(1, distinct + 1, dtype=torch.float64, device=device)
+        index = (cycles / RECYCLE_EMBEDDING_MAX_POSITIONS).float()
+        return _time_embedding(index, width, RECYCLE_EMBEDDING_MAX_POSITIONS).to(dtype)
+
+
+def _recycle_basis(feature: str, width: int, distinct: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """The ``[distinct, width]`` recycle track rows, cached per device with stream sync and capture bypass."""
+    if device.type == "cuda":
+        if device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                return _build_recycle_basis(feature, width, distinct, device, dtype)
+
+    key = (feature, width, distinct, device, dtype)
+    with _RECYCLE_BASIS_LOCK:
+        cached = _RECYCLE_BASIS_CACHE.get(key)
+        if cached is not None:
+            _RECYCLE_BASIS_CACHE.move_to_end(key)
+            tensor, ready = cached
+            if ready is not None:
+                producer_stream, event = ready
+                consumer_stream = torch.cuda.current_stream(device)
+                if consumer_stream != producer_stream:
+                    consumer_stream.wait_event(event)
+                    tensor.record_stream(consumer_stream)
+            return tensor
+
+    tensor = _build_recycle_basis(feature, width, distinct, device, dtype)
+    ready: tuple[torch.cuda.Stream, torch.cuda.Event] | None = None
+    if tensor.is_cuda:
+        producer_stream = torch.cuda.current_stream(device)
+        event = torch.cuda.Event()
+        event.record(producer_stream)
+        ready = (producer_stream, event)
+    with _RECYCLE_BASIS_LOCK:
+        _RECYCLE_BASIS_CACHE[key] = (tensor, ready)
+        _RECYCLE_BASIS_CACHE.move_to_end(key)
+        while len(_RECYCLE_BASIS_CACHE) > _RECYCLE_BASIS_MAXSIZE:
+            _RECYCLE_BASIS_CACHE.popitem(last=False)
+    return tensor
+
+
 def _active_scale(active: bool | torch.Tensor, reference: torch.Tensor) -> torch.Tensor | float:
     """``active`` as a factor for ``reference``. A host value stays on the host, which spares a blocking copy."""
     if not isinstance(active, torch.Tensor):
@@ -141,6 +204,7 @@ class _CoordinateGroups(NamedTuple):
     populated: torch.Tensor
     ranks: torch.Tensor
     count: int
+    labels_float: torch.Tensor
 
 
 class _PairFeatures(NamedTuple):
@@ -186,6 +250,10 @@ class StaticTrackParts:
     cath: torch.Tensor
     #: The static pair features as :func:`rfd4_pair_init` reads them.
     pair_features: _PairFeatures
+    #: ``True`` when every token in ``padding_mask`` is real (so ``valid`` is identically 1).
+    all_valid: bool = False
+    #: Pre-concatenated static single-track suffix when neither coordinate groups nor chirality vary per step.
+    static_tail: torch.Tensor | None = None
 
 
 class RFProteinaRepresentationBuilder(nn.Module):
@@ -453,15 +521,15 @@ class RFProteinaRepresentationBuilder(nn.Module):
         labels, inverse = torch.unique(groups[populated], return_inverse=True)
         ranks = torch.zeros_like(groups)
         ranks[populated] = inverse
-        return _CoordinateGroups(groups, populated, ranks, len(labels))
+        return _CoordinateGroups(groups, populated, ranks, len(labels), groups.to(self.dtype))
 
     def _coordinate_group(self, groups: _CoordinateGroups) -> torch.Tensor:
         """The coordinate groups with their labels randomly permuted, one draw from the sampling stream."""
-        labels = groups.labels
-        permutation = randperm(groups.count, device=labels.device)
-        if groups.count:
-            labels = torch.where(groups.populated, permutation[groups.ranks].to(labels.dtype), labels)
-        return labels.to(self.dtype)
+        if not groups.count:
+            # randperm(0) does not advance the RNG state; reuse the pre-cast labels directly.
+            return groups.labels_float
+        permutation = randperm(groups.count, device=groups.labels.device).to(self.dtype)
+        return torch.where(groups.populated, permutation[groups.ranks], groups.labels_float)
 
     def _single_static(
         self, static_features: Mapping[str, torch.Tensor], padding_mask: torch.Tensor
@@ -616,12 +684,26 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 self_conditioning["local_latents"]
                 * _active_scale(self_conditioning_active, self_conditioning["local_latents"]),
             ]
-        chirality = parts.chirality
-        if chirality is None:
-            chirality = self._chirality(static_features, state, padding_mask, parts.chiral_frames)
-        features += [parts.single_static, self._coordinate_group(parts.coordinate_groups), chirality, parts.centroid]
-        features = torch.cat(features, dim=-1).to(self.dtype)
-        return self.single_projection(features * parts.valid) * parts.valid
+        if parts.static_tail is not None:
+            features.append(parts.static_tail)
+        else:
+            chirality = parts.chirality
+            if chirality is None:
+                chirality = self._chirality(static_features, state, padding_mask, parts.chiral_frames)
+            features += [
+                parts.single_static,
+                self._coordinate_group(parts.coordinate_groups),
+                chirality,
+                parts.centroid,
+            ]
+        packed = torch.cat(features, dim=-1).to(self.dtype)
+        if parts.all_valid:
+            return self.single_projection(packed)
+        if packed.requires_grad:
+            return self.single_projection(packed * parts.valid) * parts.valid
+        packed.mul_(parts.valid)
+        out = self.single_projection(packed)
+        return out * parts.valid if out.requires_grad else out.mul_(parts.valid)
 
     @staticmethod
     def _validate_recycle_index(feature: str, index: int, depth: int) -> None:
@@ -641,22 +723,19 @@ class RFProteinaRepresentationBuilder(nn.Module):
         """
         self._validate_recycle_index(feature, recycle_index, recycle_depth)
         if feature == "recycle_index":
-            scaled = torch.full(
-                (batch,),
-                recycle_index / RECYCLE_EMBEDDING_MAX_POSITIONS,
-                device=device,
-                dtype=torch.float32,
-            )
-            return _time_embedding(
-                scaled,
-                self.config.time_embedding_dim,
-                max_positions=RECYCLE_EMBEDDING_MAX_POSITIONS,
-            )
+            row = _recycle_basis("recycle_index", self.config.time_embedding_dim, recycle_index, device, torch.float32)[
+                recycle_index - 1 : recycle_index
+            ]
+            return row.expand(batch, -1)
         width = self.config.recycle_remaining_dim
-        remaining = torch.zeros((batch, width), device=device, dtype=torch.float32)
-        if recycle_index > 1:
-            remaining[:, min(recycle_depth - recycle_index, width - 1)] = 1.0
-        return remaining
+        if recycle_index == 1:
+            row = _recycle_basis("recycle_remaining", width, 1, device, torch.float32)
+            return row.expand(batch, -1)
+        slot = min(recycle_depth - recycle_index, width - 1)
+        row = _recycle_basis("recycle_remaining", width, 1 + width, device, torch.float32)[
+            width - slot : width - slot + 1
+        ]
+        return row.expand(batch, -1)
 
     def _cath(self, static_features: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """``[B, N, 3 * cath_embedding_dim]`` class, architecture and topology embeddings of the CATH labels."""
@@ -672,13 +751,18 @@ class RFProteinaRepresentationBuilder(nn.Module):
 
     def _time(self, times: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """``[B, 2 * time_embedding_dim]`` backbone and latent time embeddings, which the condition and pair share."""
-        return torch.cat(
-            [
-                _time_embedding(times["bb_ca"], self.config.time_embedding_dim),
-                _time_embedding(times["local_latents"], self.config.time_embedding_dim),
-            ],
-            dim=-1,
-        )
+        bb, lat = times["bb_ca"], times["local_latents"]
+        if bb.ndim != 1 or lat.ndim != 1:
+            raise ValueError(f"Expected time tensor [B], got {tuple(bb.shape)} and {tuple(lat.shape)}")
+        embedding_dim = self.config.time_embedding_dim
+        bb_phase = (bb * TIME_EMBEDDING_MAX_POSITIONS).float()
+        lat_phase = (lat * TIME_EMBEDDING_MAX_POSITIONS).float()
+        phase = torch.stack((bb_phase, lat_phase), dim=1).unsqueeze(-1)
+        angles = phase * _frequencies(embedding_dim // 2, TIME_EMBEDDING_MAX_POSITIONS, bb.device)
+        embedding = torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1)
+        if embedding_dim % 2:
+            embedding = F.pad(embedding, (0, 1))
+        return embedding.reshape(bb.shape[0], -1)
 
     def _condition_from(
         self,
@@ -687,16 +771,24 @@ class RFProteinaRepresentationBuilder(nn.Module):
         valid: torch.Tensor,
         recycle_index: int,
         recycle_depth: int,
+        *,
+        all_valid: bool = False,
     ) -> torch.Tensor:
         """One trunk pass's projected condition from the step's time embedding and the design's CATH embeddings."""
         batch, tokens = cath.shape[:2]
-        features = [time.unsqueeze(1).expand(batch, tokens, -1), cath]
+        features = [time.to(self.dtype).unsqueeze(1).expand(batch, tokens, -1), cath]
         feature = self.config.recycle_feature
         if feature is not None:
-            recycle = self._recycle_feature(feature, recycle_index, recycle_depth, batch, cath.device)
+            recycle = self._recycle_feature(feature, recycle_index, recycle_depth, batch, cath.device).to(self.dtype)
             features.append(recycle.unsqueeze(1).expand(batch, tokens, -1))
         projected = torch.cat(features, dim=-1).to(self.dtype)
-        return self.condition_projection(projected * valid) * valid
+        if all_valid:
+            return self.condition_projection(projected)
+        if projected.requires_grad:
+            return self.condition_projection(projected * valid) * valid
+        projected.mul_(valid)
+        out = self.condition_projection(projected)
+        return out * valid if out.requires_grad else out.mul_(valid)
 
     def _condition(
         self,
@@ -715,6 +807,8 @@ class RFProteinaRepresentationBuilder(nn.Module):
         cath: torch.Tensor,
         valid: torch.Tensor,
         recycle_depth: int,
+        *,
+        all_valid: bool = False,
     ) -> torch.Tensor:
         """Build all passes' inputs together, preserving the single-pass projection's reduction order."""
         config = self.config
@@ -723,31 +817,29 @@ class RFProteinaRepresentationBuilder(nn.Module):
         # have identical inputs. The release has just one slot, even on six-pass steps.
         if config.recycle_feature == "recycle_remaining":
             distinct = min(recycle_depth, 1 + config.recycle_remaining_dim)
-            cycles = torch.arange(distinct, device=cath.device)
-            slots = distinct - 1 - cycles
-            columns = torch.arange(config.recycle_remaining_dim, device=cath.device)
-            recycle = (slots[:, None] == columns) & (cycles[:, None] != 0)
+            width = config.recycle_remaining_dim
         else:
-            # The scalar path rounds the Python quotient to FP32 before forming the sinusoid.
             distinct = recycle_depth
-            cycles = torch.arange(1, distinct + 1, dtype=torch.float64, device=cath.device)
-            index = (cycles / RECYCLE_EMBEDDING_MAX_POSITIONS).float()
-            recycle = _time_embedding(index, config.time_embedding_dim, RECYCLE_EMBEDDING_MAX_POSITIONS)
+            width = config.time_embedding_dim
+        recycle = _recycle_basis(config.recycle_feature, width, distinct, cath.device, self.dtype)
         features = torch.cat(
             (
-                time[:, None].expand(distinct, batch, tokens, -1),
+                time.to(self.dtype)[:, None].expand(distinct, batch, tokens, -1),
                 cath.expand(distinct, -1, -1, -1),
                 recycle[:, None, None].expand(-1, batch, tokens, -1),
             ),
             dim=-1,
         ).to(self.dtype)
+        if not all_valid:
+            features = features * valid if features.requires_grad else features.mul_(valid)
         # Splitting the weights or folding passes into the GEMM's row count changes BF16 rounding.
-        projected = torch.stack([self.condition_projection(row * valid) for row in features.unbind()])
-        conditions = (projected * valid).to(self.output_dtype)
+        rows = [self.condition_projection(row) for row in features.unbind()]
         if distinct < recycle_depth:
-            repeated = conditions[1:2].expand(recycle_depth - distinct, -1, -1, -1)
-            conditions = torch.cat((conditions[:1], repeated, conditions[1:]))
-        return conditions
+            rows = [rows[0], *(rows[1] for _ in range(recycle_depth - distinct)), *rows[1:]]
+        projected = torch.stack(rows)
+        if not all_valid:
+            projected = projected * valid if projected.requires_grad else projected.mul_(valid)
+        return projected.to(self.output_dtype)
 
     def condition_stack(
         self,
@@ -915,15 +1007,23 @@ class RFProteinaRepresentationBuilder(nn.Module):
             if frames[0].numel() == 0:
                 # Without a frame the alignment returns the supplied vectors, zero on padding, at every step.
                 chirality = (static_features[CHIRALITY].float() * padding_mask[..., None]).to(self.dtype)
+        coordinate_groups = self._coordinate_groups(static_features)
+        static_tail = (
+            torch.cat((single_static, coordinate_groups.labels_float, chirality, centroid), dim=-1).to(self.dtype)
+            if chirality is not None and not coordinate_groups.count
+            else None
+        )
         return StaticTrackParts(
             valid=padding_mask.unsqueeze(-1).to(self.dtype),
             single_static=single_static,
             chirality=chirality,
             chiral_frames=frames,
             centroid=centroid,
-            coordinate_groups=self._coordinate_groups(static_features),
+            coordinate_groups=coordinate_groups,
             cath=self._cath(static_features),
             pair_features=self._pair_features(static_features, padding_mask),
+            all_valid=bool(padding_mask.all()),
+            static_tail=static_tail,
         )
 
     def forward(
@@ -965,9 +1065,11 @@ class RFProteinaRepresentationBuilder(nn.Module):
             if recycle_index != 1:
                 # Keep the single-pass index validation for callers supplying an explicit index.
                 self._validate_recycle_index(self.config.recycle_feature, recycle_index, 1)
-            condition = self._conditions(time, parts.cath, parts.valid, recycle_depth)
+            condition = self._conditions(time, parts.cath, parts.valid, recycle_depth, all_valid=parts.all_valid)
         else:
-            condition = self._condition_from(time, parts.cath, parts.valid, recycle_index, 1).to(self.output_dtype)
+            condition = self._condition_from(
+                time, parts.cath, parts.valid, recycle_index, 1, all_valid=parts.all_valid
+            ).to(self.output_dtype)
         single = self._single(static_features, state, self_conditioning, self_conditioning_active, padding_mask, parts)
         pair = self._pair(parts, state, time, self_conditioning, self_conditioning_active, out=pair_out)
         return RFProteinaRepresentations(

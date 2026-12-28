@@ -89,7 +89,7 @@ class GraphOptimizationTracker(BackendBase):
     def _graph_input_kwargs(self, kwargs: dict) -> dict:
         """Remove graph-owned workspaces from key and replay inputs."""
         workspace = self._effective_workspace_kwargs()
-        if not workspace:
+        if workspace.isdisjoint(kwargs):
             return kwargs
         return {k: v for k, v in kwargs.items() if k not in workspace}
 
@@ -180,12 +180,24 @@ class GraphOptimizationTracker(BackendBase):
         stable = self._stable_input_kwargs()
         tensor_parts: list[str] = []
         nontensor_parts: list[str] = []
+
+        def on_leaf(path: str, leaf: object) -> None:
+            if memo is not None and isinstance(leaf, Tensor):
+                cached = memo.get(path)
+                if cached is not None and cached[0]() is leaf:
+                    tensor_parts.append(cached[1])
+                    return
+            is_tensor, part = self._leaf_metadata(path, leaf)
+            if not is_tensor:
+                nontensor_parts.append(part)
+                return
+            tensor_parts.append(part)
+            if memo is not None:
+                memo[path] = (weakref.ref(leaf), part)
+
         for root, value in self._call_roots(args, kwargs):
-            tensors, nontensors = self._root_metadata(
-                root, value, self._stable_tensor_parts if root in stable else None
-            )
-            tensor_parts += tensors
-            nontensor_parts += nontensors
+            memo = self._stable_tensor_parts if root in stable else None
+            self._walk_container_leaves(value, root, on_leaf)
         return f"{self.SEP_FOR_ARGS.join(tensor_parts)}{self.SEP_FOR_ARGS}{self.SEP_FOR_ARGS.join(nontensor_parts)}"
 
     def _walk_container_leaves(self, value: TensorContainer, path: str, on_leaf) -> None:
@@ -266,35 +278,6 @@ class GraphOptimizationTracker(BackendBase):
         if isinstance(leaf, (bool, int, float, str)):
             return False, f"{path}{self.SEP_BW_NAME_AND_SHAPE}{leaf}"
         return False, f"{path}{self.SEP_BW_ARG_AND_TYPE}{type(leaf)}"
-
-    def _root_metadata(
-        self, root: str, value: Any, memo: dict[str, tuple[weakref.ref, str]] | None = None
-    ) -> tuple[list[str], list[str]]:
-        """Serialize one call input's tensor and non-tensor leaves in walk order.
-
-        With ``memo``, a tensor reuses its part while the same tensor object comes back at its path. A rollout passes
-        the same cache to every denoising step, and formatting its many tensors dominates keying; the stable contract
-        makes identity sufficient, and the weak reference never keeps a finished rollout's cache alive.
-        """
-        tensor_parts: list[str] = []
-        nontensor_parts: list[str] = []
-
-        def on_leaf(path: str, leaf: Any) -> None:
-            if memo is not None and isinstance(leaf, Tensor):
-                cached = memo.get(path)
-                if cached is not None and cached[0]() is leaf:
-                    tensor_parts.append(cached[1])
-                    return
-            is_tensor, part = self._leaf_metadata(path, leaf)
-            if not is_tensor:
-                nontensor_parts.append(part)
-                return
-            tensor_parts.append(part)
-            if memo is not None:
-                memo[path] = (weakref.ref(leaf), part)
-
-        self._walk_container_leaves(value, root, on_leaf)
-        return tensor_parts, nontensor_parts
 
     @abc.abstractmethod
     def update_graph_state_by_key(self, key: str) -> None:

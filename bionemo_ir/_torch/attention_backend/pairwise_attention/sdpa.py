@@ -35,7 +35,8 @@ def _empty_with_aligned_rows(like: torch.Tensor, shape: torch.Size) -> torch.Ten
 
 def _sum_with_aligned_rows(terms: list[torch.Tensor]) -> torch.Tensor:
     """Sum broadcastable mask terms into a view whose rows start 16-byte aligned."""
-    out = _empty_with_aligned_rows(terms[0], torch.broadcast_shapes(*(term.shape for term in terms)))
+    # broadcast_tensors returns views from C++; broadcast_shapes would import sympy on first use.
+    out = _empty_with_aligned_rows(terms[0], torch.broadcast_tensors(*terms)[0].shape)
     out.copy_(terms[0])
     for term in terms[1:]:
         out.add_(term)

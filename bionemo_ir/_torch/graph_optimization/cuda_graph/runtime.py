@@ -160,7 +160,10 @@ def _capture_without_barrier(
     resources.
     """
     pool = _CAPTURE_POOL.get()
-    capture_mode = "thread_local" if _STREAM_SLOT.get() > 0 else "global"
+    # Thread-local capture prevents background threads (such as PyTorch DataLoader
+    # pin_memory workers calling cuMemHostAlloc) from failing with
+    # CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED while the main thread captures a graph.
+    capture_mode = "thread_local"
     with _defer_cyclic_gc(), torch.cuda.stream(stream):
         if pool is not None:
             graph.capture_begin(pool=pool, capture_error_mode=capture_mode)
@@ -283,10 +286,12 @@ def _unchanged_since_copy(sources: list[tuple[weakref.ref, int | None]] | None, 
     if sources is None:
         return False
     leaves = _tensor_leaves(value)
-    return len(leaves) == len(sources) and all(
-        ref() is leaf and (version is None or leaf._version == version)
-        for (ref, version), leaf in zip(sources, leaves, strict=True)
-    )
+    if len(leaves) != len(sources):
+        return False
+    for (ref, version), leaf in zip(sources, leaves, strict=True):
+        if ref() is not leaf or (version is not None and leaf._version != version):
+            return False
+    return True
 
 
 def _rng_devices(device: torch.device | None) -> list[int]:
@@ -612,7 +617,8 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             adjusted_output = self._capture_call(adjusted_args, adjusted_kwargs, input_key)
 
         elif ps in (CUDAGraphPreparationState.GRAPH_CAPTURED, CUDAGraphPreparationState.GRAPH_VERIFIED):
-            adjusted_output = self._replay_call(adjusted_args, adjusted_kwargs, input_key)
+            self.execution_counts["replay"] += 1
+            adjusted_output = self._replay_for_caller(adjusted_args, adjusted_kwargs, input_key, state)
 
         else:
             raise ValueError(f"Invalid state {ps} for key {input_key}")
@@ -681,29 +687,43 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         device = container_device((args, kwargs))
         cpu_rng = torch.get_rng_state()
         cuda_rng = torch.cuda.get_rng_state(device) if device is not None else None
-        self._run_isolated_warmups(args, kwargs, input_key, device)
-        state = self.graph_state_by_key[input_key]
-        # The last warmup and the copy of its result stay queued on the warmup stream, so the capture records while
-        # they run; the input copies live until the caller's stream has joined that stream.
-        warmup_inputs = self._warmup_copies(args, kwargs)
-        output = self._warmup_call(*warmup_inputs, input_key, join=False)
-        with torch.cuda.stream(state.warmup_stream):
-            # The region may return storage it owns, such as a buffer, that later replays overwrite.
-            output = _clone_tensors(output)
-        self._advance_graph_state_by_key(input_key)
-        # A refused capture evicts the state and its stream, so read the stream to join first.
-        warmup_stream = state.warmup_stream
-        captured = self._capture(args, kwargs, input_key)
-        torch.cuda.current_stream().wait_stream(warmup_stream)
-        # The result's copy came from the warmup stream's pool, and from here on the caller's stream reads it.
-        _record_caller_stream(output)
-        del warmup_inputs
-        if captured:
-            output = self._first_call_output(state, output)
-            state.mark_used()
-            return output
+        warmup_inputs = None
+        output = None
+        warmup_oom = False
+        try:
+            self._run_isolated_warmups(args, kwargs, input_key, device)
+            state = self.graph_state_by_key[input_key]
+            # The last warmup and the copy of its result stay queued on the warmup stream, so the capture records while
+            # they run; the input copies live until the caller's stream has joined that stream.
+            warmup_inputs = self._warmup_copies(args, kwargs)
+            output = self._warmup_call(*warmup_inputs, input_key, join=False)
+            with torch.cuda.stream(state.warmup_stream):
+                # The region may return storage it owns, such as a buffer, that later replays overwrite.
+                output = _clone_tensors(output)
+        except (MemoryError, torch.cuda.OutOfMemoryError) as exc:
+            state = self.graph_state_by_key.get(input_key)
+            warmup_stream = None if state is None else state.warmup_stream
+            if warmup_stream is not None:
+                torch.cuda.current_stream(warmup_stream.device).wait_stream(warmup_stream)
+            self._revert_unless_fatal(input_key, "warmup clone", exc)
+            warmup_oom = True
+        if not warmup_oom:
+            self._advance_graph_state_by_key(input_key)
+            # A refused capture evicts the state and its stream, so read the stream to join first.
+            warmup_stream = state.warmup_stream
+            captured = self._capture(args, kwargs, input_key)
+            torch.cuda.current_stream(warmup_stream.device).wait_stream(warmup_stream)
+            # The result's copy came from the warmup stream's pool, and from here on the caller's stream reads it.
+            _record_caller_stream(output)
+            del warmup_inputs
+            if captured:
+                output = self._first_call_output(state, output)
+                state.mark_used()
+                return output
+            del output
+        else:
+            del warmup_inputs, output
 
-        del output
         torch.set_rng_state(cpu_rng)
         if cuda_rng is not None:
             torch.cuda.set_rng_state(cuda_rng, device)
@@ -773,7 +793,7 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             allocated_before = torch.cuda.memory_allocated(device)
             torch.cuda.reset_peak_memory_stats(device)
 
-        state.warmup_stream.wait_stream(torch.cuda.current_stream())
+        state.warmup_stream.wait_stream(torch.cuda.current_stream(state.warmup_stream.device))
         with torch.cuda.stream(state.warmup_stream):
             adjusted_output = self._f_capture(
                 args,
@@ -784,10 +804,11 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
                 peak_activation = torch.cuda.max_memory_allocated(device) - allocated_before
                 state.warmup_peak_activation_bytes = max(state.warmup_peak_activation_bytes, peak_activation)
             if state.static_output is None:
-                state.static_output = _clone_tensors(adjusted_output)
+                with torch.inference_mode(False), torch.no_grad():
+                    state.static_output = _clone_tensors(adjusted_output)
 
         if join:
-            torch.cuda.current_stream().wait_stream(state.warmup_stream)
+            torch.cuda.current_stream(state.warmup_stream.device).wait_stream(state.warmup_stream)
 
         return adjusted_output
 
@@ -803,6 +824,16 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         # just as on every later call, applies an in-place block once.
         return self._replay_for_caller(args, kwargs, input_key, self.graph_state_by_key[input_key])
 
+    def _try_empty_cache(self, input_key: str) -> bool:
+        """Flush unused caching-allocator segments before capture, reverting to eager on refusal."""
+        try:
+            torch.cuda.empty_cache()
+        except Exception as exc:  # noqa: BLE001 - e.g. concurrent capture refuses cudaFree -> eager
+            self._revert_unless_fatal(input_key, "cache release", exc)
+            return False
+        self.execution_counts["cache_release"] += 1
+        return True
+
     def _capture(self, args: tuple, kwargs: dict, input_key: str) -> bool:
         """Check capacity, capture, and optionally verify.
 
@@ -817,16 +848,23 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
         if state.warmup_stream is None:
             state.warmup_stream = self._get_capture_stream()
 
-        state.warmup_stream.wait_stream(torch.cuda.current_stream())
+        state.warmup_stream.wait_stream(torch.cuda.current_stream(state.warmup_stream.device))
 
         # Capture requires fixed-address inputs; replay refreshes their values.
-        if state.static_input_arg is None:
-            state.static_input_arg = _clone_tensors(args)
-        if state.static_input_kwargs is None:
-            state.static_input_kwargs = _clone_tensors(kwargs, self._borrowed_tensors(kwargs))
-            state.stable_sources = {
-                name: _leaf_sources(kwargs[name]) for name in self._stable_input_kwargs() if name in kwargs
-            }
+        # Allocate cloned static buffers outside inference_mode so graphs captured
+        # under inference_mode can still refresh inputs when replayed under no_grad.
+        try:
+            with torch.inference_mode(False), torch.no_grad():
+                if state.static_input_arg is None:
+                    state.static_input_arg = _clone_tensors(args)
+                if state.static_input_kwargs is None:
+                    state.static_input_kwargs = _clone_tensors(kwargs, self._borrowed_tensors(kwargs))
+                    state.stable_sources = {
+                        name: _leaf_sources(kwargs[name]) for name in self._stable_input_kwargs() if name in kwargs
+                    }
+        except Exception as exc:  # noqa: BLE001 - OOM or clone failure reverts cleanly to eager
+            self._revert_unless_fatal(input_key, "static input clone", exc)
+            return False
 
         state.working_set_bytes = (
             tensor_bytes(state.static_input_arg)
@@ -852,12 +890,8 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             # Free memory excludes the allocator's unused cache, which capture's
             # private pool cannot reuse. Releasing it waits for the device, so
             # it happens only when the capture would not fit otherwise.
-            try:
-                torch.cuda.empty_cache()
-            except Exception as exc:  # noqa: BLE001 - e.g. another thread's capture refuses cudaFree -> eager
-                self._revert_unless_fatal(input_key, "cache release", exc)
+            if not self._try_empty_cache(input_key):
                 return False
-            self.execution_counts["cache_release"] += 1
             check = check_capacity_for_capture(working_set_bytes=capture_bytes, input_container=static_inputs)
         if not check.ok:
             logger.info(f"{type(self).__name__}: skipping capture, revert to eager ({check.reason})")
@@ -865,10 +899,9 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             return False
 
         # Capture on the shared stream into the shared pool so cached shapes reuse activation blocks.
-        # In multi-stream mode, serialize captures under _CAPTURE_LOCK (with thread_local mode) so
-        # sibling streams can keep replaying live graphs concurrently without capture-mode conflicts.
-        multi_stream = _STREAM_SLOT.get() > 0
-        if not multi_stream:
+        # Serialize captures under _CAPTURE_LOCK (with thread_local mode) so sibling streams can keep
+        # replaying live graphs concurrently without capture-mode conflicts.
+        if _STREAM_SLOT.get() == 0:
             device = container_device(static_inputs)
             if device is not None and device.type == "cuda":
                 if self._shared_graph_pool._handle is not None and not self._shared_graph_pool.has_live_graphs():
@@ -878,31 +911,22 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
                 unused_cache = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
                 # Capture's private pool cannot reuse unused main-allocator segments; flush them
                 # once they exceed 1 GiB so multi-shape or post-trunk captures do not stack VRAM.
-                if unused_cache > (1 << 30):
-                    torch.cuda.empty_cache()
-                    self.execution_counts["cache_release"] += 1
+                if unused_cache > (1 << 30) and not self._try_empty_cache(input_key):
+                    return False
 
         graph = torch.cuda.CUDAGraph()
         pool_token = _CAPTURE_POOL.set(self._get_graph_pool())
         try:
-            if multi_stream:
-                with (
-                    _CAPTURE_LOCK,
-                    graph_owned_cublas_workspace(),
-                    _capture_without_barrier(graph, state.warmup_stream),
-                ):
-                    state.static_output = self._f_capture(
-                        state.static_input_arg,
-                        state.static_input_kwargs,
-                        input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
-                    )
-            else:
-                with graph_owned_cublas_workspace(), _capture_without_barrier(graph, state.warmup_stream):
-                    state.static_output = self._f_capture(
-                        state.static_input_arg,
-                        state.static_input_kwargs,
-                        input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
-                    )
+            with (
+                _CAPTURE_LOCK,
+                graph_owned_cublas_workspace(),
+                _capture_without_barrier(graph, state.warmup_stream),
+            ):
+                state.static_output = self._f_capture(
+                    state.static_input_arg,
+                    state.static_input_kwargs,
+                    input_tensor_shapes=state.static_unadjusted_input_tensor_shapes,
+                )
 
         except Exception as exc:  # noqa: BLE001 - any capture failure -> eager
             self._revert_unless_fatal(input_key, "capture", exc)
@@ -970,10 +994,6 @@ class CUDAGraphOptimizationTracker(GraphOptimizationTracker):
             logger.info(f"{type(self).__name__}: capture verification failed, revert to eager ({exc})")
             self._revert_to_eager(input_key)
             return False
-
-    def _replay_call(self, args: Tensor | tuple, kwargs: dict, input_key: str) -> Tensor | tuple[Tensor, ...]:
-        self.execution_counts["replay"] += 1
-        return self._replay_for_caller(args, kwargs, input_key, self.graph_state_by_key[input_key])
 
     def _replay_for_caller(
         self, args: tuple, kwargs: dict, input_key: str, state: CUDAGraphState

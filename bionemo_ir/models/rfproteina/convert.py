@@ -866,6 +866,10 @@ def _recycle_conditioning(config: RFProteinaRepresentationConfig, condition_widt
     )
 
 
+class UnsupportedModelSemanticsError(ValueError):
+    """Raised when a reference RFProteína config requests semantics unsupported by the optimized engine."""
+
+
 def validate_reference_config(
     reference: Mapping,
     trunk: RFProteinaTrunkConfig,
@@ -921,7 +925,7 @@ def validate_reference_config(
     if reference.get("norm_type", "rmsnorm_torch") not in ("rmsnorm_torch", "rmsnorm_torch_fused", "rmsnorm_apex"):
         mismatched.append(f"norm_type={reference['norm_type']!r} (trunk requires RMSNorm)")
     if mismatched:
-        raise ValueError(
+        raise UnsupportedModelSemanticsError(
             "Unsupported RFProteína model semantics: "
             + "; ".join(mismatched)
             + ". Update the optimized implementation, or use RFProteinaTrunk.forward_features() with frontend features/heads."

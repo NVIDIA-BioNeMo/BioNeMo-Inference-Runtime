@@ -97,27 +97,37 @@ def velocity_flow_step(
     elif mode == "vf_tsr":
         if time_value is None:
             time_value = float(time.reshape(-1)[0])
-        if not 0.0 < time_value < 1.0:
-            raise ValueError(f"the VF-TSR update requires time in (0, 1), got {time_value}")
-        score = _velocity_to_score(state, velocity, time)
-        ratio = compute_tsr_ratio(time, config.tsr_k, config.tsr_sigma)
-        scaled_velocity = _score_to_velocity(state, score * ratio[..., None, None], time)
-        if time_value > config.t_lim_ode or time_value < config.t_lim_ode_below:
-            delta = scaled_velocity * delta_time
+        if time_value == 0.0:
+            # At t = 0 the score-to-velocity conversion has a 0/0 removable singularity;
+            # upstream RDNFlowMatcher emits a zero step before applying mask and centering.
+            out_dtype = torch.promote_types(torch.result_type(state, velocity), time.dtype)
+            if delta_time.ndim > 0:
+                out_dtype = torch.promote_types(out_dtype, delta_time.dtype)
+            if not (time_value > config.t_lim_ode or time_value < config.t_lim_ode_below) and noise_rate.ndim > 0:
+                out_dtype = torch.promote_types(out_dtype, noise_rate.dtype)
+            delta = torch.zeros_like(velocity, dtype=out_dtype)
+        elif not 0.0 < time_value < 1.0:
+            raise ValueError(f"the VF-TSR update requires time in [0, 1), got {time_value}")
         else:
-            noise = randn(state.shape, dtype=state.dtype, device=state.device, generator=generator)
-            # Matched noise tracks the score the TSR ratio already scaled, so the
-            # injected noise follows the temperature instead of a fixed setting.
-            sc_scale_noise = config.score_scale / ratio if config.tsr_matched_noise else config.sc_scale_noise
-            if config.tsr_scaled_score_drift:
-                drift_score = score * ratio[..., None, None]
+            score = _velocity_to_score(state, velocity, time)
+            ratio = compute_tsr_ratio(time, config.tsr_k, config.tsr_sigma)
+            scaled_velocity = _score_to_velocity(state, score * ratio[..., None, None], time)
+            if time_value > config.t_lim_ode or time_value < config.t_lim_ode_below:
+                delta = scaled_velocity * delta_time
             else:
-                drift_score = score * config.score_scale
-            variance = 2.0 * noise_rate * sc_scale_noise * delta_time
-            std = torch.sqrt(variance.to(state.device, torch.float32)).to(state.dtype)
-            if std.ndim:
-                std = std.reshape(*std.shape, *((1,) * (state.ndim - std.ndim)))
-            delta = (scaled_velocity + noise_rate * drift_score) * delta_time + std * noise
+                noise = randn(state.shape, dtype=state.dtype, device=state.device, generator=generator)
+                # Matched noise tracks the score the TSR ratio already scaled, so the
+                # injected noise follows the temperature instead of a fixed setting.
+                sc_scale_noise = config.score_scale / ratio if config.tsr_matched_noise else config.sc_scale_noise
+                if config.tsr_scaled_score_drift:
+                    drift_score = score * ratio[..., None, None]
+                else:
+                    drift_score = score * config.score_scale
+                variance = 2.0 * noise_rate * sc_scale_noise * delta_time
+                std = torch.sqrt(variance.to(state.device, torch.float32)).to(state.dtype)
+                if std.ndim:
+                    std = std.reshape(*std.shape, *((1,) * (state.ndim - std.ndim)))
+                delta = (scaled_velocity + noise_rate * drift_score) * delta_time + std * noise
     else:
         raise ValueError(f"Unsupported RFProteína sampling mode: {mode}")
 

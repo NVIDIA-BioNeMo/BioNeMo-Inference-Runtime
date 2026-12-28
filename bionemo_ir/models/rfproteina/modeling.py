@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import weakref
@@ -367,15 +368,44 @@ def _resolve_runtime_masks(
     return can_be_encoded, coordinate_condition_mask
 
 
+_ParameterWeightState = tuple[int, int, int, tuple[int, ...], tuple[int, ...], torch.dtype]
+
+
 @dataclass
-class _PredictionBatch:
-    """Static inputs shared by evaluations of one batch, without retaining a bound model or RNG."""
+class RFProteinaPreparedBatch:
+    """Static inputs and precomputed tracks shared across denoising steps of one batch.
+
+    Built once by :meth:`RFProteina.prepare_step_batch` and passed directly to
+    :meth:`RFProteina.predict_step` or :meth:`RFProteina.partial_simulation` so
+    callers running inside ``torch.inference_mode()`` can reuse static single
+    and pair tracks across an entire trajectory without version-counter cache
+    bypasses. Treat the underlying feature tensors as read-only for the life of
+    the prepared batch, and rebuild it after any weight reload or device/dtype
+    transfer.
+    """
 
     features: Mapping[str, torch.Tensor]
     padding_mask: torch.Tensor
     emit_masks: dict[str, torch.Tensor]
     parts: StaticTrackParts | None = None
     masks: TrunkMasks | None = None
+    coordinate_condition_mask: torch.Tensor | None = None
+    builder_id: int | None = None
+    weights_generation: int | None = None
+    weights_state: tuple[_ParameterWeightState, ...] | None = None
+
+
+_PredictionBatch = RFProteinaPreparedBatch
+
+
+def _bump_representation_weights_generation(module: nn.Module, *_args: object) -> None:
+    """Picklable ``load_state_dict`` pre-hook advancing a builder's weight generation."""
+    module._weights_generation = getattr(module, "_weights_generation", 0) + 1
+
+
+def _invalidate_prepared_tracks_before_load(module: nn.Module, *_args: object) -> None:
+    """Picklable ``load_state_dict`` pre-hook clearing cached prepared tracks on ``RFProteina``."""
+    module._invalidate_prepared_tracks()  # type: ignore[operator]
 
 
 class RFProteina(nn.Module, OptimizedModuleSetterMixin):
@@ -443,7 +473,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             attention_backend: Pairwise attention backend for the trunk and,
                 when it has a pair track, the autoencoder. ``None`` selects the
                 best one available for the execution dtype.
-            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions in the trunk.
+            enable_fp8: Allow FP8 operands for supported TriMul and PairTransition contractions in the trunk
+                (Hopper SM90, Blackwell SM100/SM103/SM120, and Rubin SM107).
             noise_align_chirality: Whether the network was trained with its
                 chirality vectors rotated onto the noisy state, a checkpoint's
                 ``nn.noise_align_chirality``. Defaults to ``True`` for the
@@ -640,9 +671,65 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             "fallback": sum(tracker.fallback_to_eager_by_key.values()),
         }
 
-    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> RFProteina:
+    def _invalidate_prepared_tracks(self) -> None:
+        self._representation_weights_generation = getattr(self, "_representation_weights_generation", 0) + 1
         self._predict_step_cache.clear()
+
+    def _current_representation_weights_generation(self) -> int:
+        builder = getattr(self, "representation_builder", None)
+        builder_gen = 0 if builder is None else getattr(builder, "_weights_generation", 0)
+        return getattr(self, "_representation_weights_generation", 0) + builder_gen
+
+    def _representation_weight_state(self) -> tuple[_ParameterWeightState, ...] | None:
+        builder = getattr(self, "representation_builder", None)
+        if builder is None:
+            return ()
+        try:
+            return tuple(
+                (id(param), param.data_ptr(), param._version, tuple(param.shape), tuple(param.stride()), param.dtype)
+                for param in builder.parameters()
+            )
+        except RuntimeError:
+            return None
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> RFProteina:
+        self._invalidate_prepared_tracks()
         return super()._apply(fn, recurse=recurse)
+
+    @staticmethod
+    def _resolve_state_dtype(state_dtype: str) -> torch.dtype:
+        try:
+            resolved = str_dtype_to_torch(state_dtype)
+        except AssertionError as exc:
+            raise ValueError(f"Unsupported state_dtype: {state_dtype!r}") from exc
+        if not isinstance(resolved, torch.dtype):
+            raise ValueError(f"Unsupported state_dtype: {state_dtype!r}")
+        return resolved
+
+    def update_simulation_config(self, simulation_config: RFProteinaSimulationConfig) -> None:
+        """Replace the numerical integrator configuration without reloading model weights.
+
+        Updates ``self.config.simulation``, ``self.state_dtype``, and ``self.simulator``
+        in place while preserving loaded weights and captured velocity-trunk CUDA graphs.
+
+        Args:
+            simulation_config: Replacement simulation configuration whose ``state_dtype``
+                and integrator settings replace the current runtime simulator.
+        """
+        if not isinstance(simulation_config, RFProteinaSimulationConfig):
+            raise TypeError(
+                f"simulation_config must be RFProteinaSimulationConfig, got {type(simulation_config).__name__}"
+            )
+        state_dtype = self._resolve_state_dtype(simulation_config.state_dtype)
+        simulator = RFProteinaProductSpaceSimulator(
+            simulation_config,
+            latent_dim=self.config.trunk.latent_dim,
+        )
+        if state_dtype != self.state_dtype:
+            self._predict_step_cache.clear()
+        self.config = self.config.model_copy(update={"simulation": simulation_config})
+        self.state_dtype = state_dtype
+        self.simulator = simulator
 
     def reset_graphs(self) -> None:
         """Release captured graphs and cached step inputs, then restore the eager trunk.
@@ -709,6 +796,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self._sampler: SamplerSpec | None = sampler
         self._schedule: tuple[Schedule, tuple[int, ...]] | None = None
         self._predict_step_cache: OrderedDict[frozenset[tuple[str, int, int]], _PredictionBatch] = OrderedDict()
+        self._representation_weights_generation = 0
         self.path_length_cutoff: int | None = path_length_cutoff
         self.config = config or self.get_pretrained_config()
         resolved_checkpoint = resolve_rfproteina_checkpoint(
@@ -736,8 +824,10 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 f"{self.config.decoder.latent_dim}"
             )
         self.dtype = self.config.trunk.torch_dtype
-        self.state_dtype = str_dtype_to_torch(self.config.simulation.state_dtype)
+        self.state_dtype = self._resolve_state_dtype(self.config.simulation.state_dtype)
         self.representation_builder = RFProteinaRepresentationBuilder(self.config.representation, self.config.trunk)
+        self.representation_builder.register_load_state_dict_pre_hook(_bump_representation_weights_generation)
+        self.register_load_state_dict_pre_hook(_invalidate_prepared_tracks_before_load)
         self.velocity_model = LocalLatentsTransformer(self.config.trunk, heads=heads, enable_fp8=self.config.enable_fp8)
         self.decoder = RFProteinaLatentDecoder(self.config.decoder)
         self.encoder = None if self.config.encoder is None else RFProteinaLatentEncoder(self.config.encoder)
@@ -796,6 +886,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             lora_alpha=lora_alpha,
         )
         reject_unused_source(self.conversion_report, self.representation_conversion_report, component="score network")
+        self._invalidate_prepared_tracks()
         return self.conversion_report
 
     def load_decoder_weights(
@@ -1048,6 +1139,9 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             batch.masks = self.velocity_model.prepare_masks(padding_mask)
         if batch.parts is None:
             batch.parts = self.representation_builder.prepare(batch.features, padding_mask)
+            batch.builder_id = id(self.representation_builder)
+            batch.weights_generation = self._current_representation_weights_generation()
+            batch.weights_state = self._representation_weight_state()
         # The builder writes directly to the trunk's captured inputs when the dtypes match.
         pair_out = None
         if self.representation_builder.output_dtype == self.representation_builder.pair_adaln_dtype:
@@ -1076,11 +1170,19 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         """Keep two versioned batches warm. Inference tensors have no version counter."""
         cache = self._predict_step_cache
         key = None
-        if not any(value.is_inference() for value in batch.values()):
+        weights_state = self._representation_weight_state()
+        if weights_state is not None and not any(value.is_inference() for value in batch.values()):
             key = frozenset((name, id(value), value._version) for name, value in batch.items())
             if key in cache:
-                cache.move_to_end(key)
-                return cache[key]
+                cached = cache[key]
+                if cached.parts is None or (
+                    cached.weights_generation == self._current_representation_weights_generation()
+                    and cached.weights_state is not None
+                    and cached.weights_state == weights_state
+                ):
+                    cache.move_to_end(key)
+                    return cached
+                del cache[key]
 
         padding_mask = batch["padding_mask"].bool()
         rollout_mask = _resolve_rollout_mask(batch, padding_mask)
@@ -1093,10 +1195,96 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 cache.popitem(last=False)
         return prepared
 
+    def _validate_prepared_batch(self, prepared: RFProteinaPreparedBatch) -> RFProteinaPreparedBatch:
+        device = self.device
+        if not _same_device(prepared.padding_mask.device, device):
+            raise ValueError(
+                f"RFProteinaPreparedBatch is on {prepared.padding_mask.device}, expected model device {device}"
+            )
+        if prepared.parts is not None:
+            if prepared.parts.valid.dtype != self.representation_builder.dtype:
+                raise ValueError(
+                    f"RFProteinaPreparedBatch has dtype {prepared.parts.valid.dtype}, "
+                    f"expected representation builder dtype {self.representation_builder.dtype}"
+                )
+            if prepared.builder_id is not None and prepared.builder_id != id(self.representation_builder):
+                raise ValueError(
+                    "RFProteinaPreparedBatch was prepared for a different model; call prepare_step_batch() again"
+                )
+            if (
+                prepared.weights_generation is not None
+                and prepared.weights_generation != self._current_representation_weights_generation()
+            ):
+                raise ValueError(
+                    "RFProteinaPreparedBatch predates a representation_builder weight or device/dtype change; "
+                    "call prepare_step_batch() again"
+                )
+            current_state = self._representation_weight_state()
+            if current_state is None or prepared.weights_state != current_state:
+                raise ValueError(
+                    "RFProteinaPreparedBatch predates a representation_builder parameter update or lacks "
+                    "versioned parameter state; call prepare_step_batch() again"
+                )
+        return prepared
+
+    @torch.no_grad()
+    def prepare_step_batch(self, batch: Mapping[str, torch.Tensor]) -> RFProteinaPreparedBatch:
+        """Precompute static single/pair tracks and trunk masks for reuse across steps.
+
+        Use this before a trajectory executed under ``torch.inference_mode()``, where
+        inference tensors lack version counters and would otherwise bypass
+        :meth:`predict_step`'s implicit LRU cache on every step. Treat the tensors
+        in ``batch`` as read-only while reusing the returned object.
+
+        Args:
+            batch: Tensor-only features on the model device, including ``padding_mask`` ``[B, N]``.
+
+        Returns:
+            A reusable :class:`RFProteinaPreparedBatch` accepted by :meth:`predict_step`
+            and :meth:`partial_simulation`.
+        """
+        for name, value in batch.items():
+            if not torch.is_tensor(value):
+                raise TypeError(f"batch[{name!r}] must be a torch.Tensor, got {type(value).__name__}")
+        weights_state = self._representation_weight_state()
+        if weights_state is None:
+            raise RuntimeError(
+                "prepare_step_batch() requires versioned representation_builder parameters; "
+                "construct RFProteina outside torch.inference_mode()"
+            )
+        conditions.validate_conditions(batch)
+        if not _same_device(batch["padding_mask"].device, self.device):
+            raise ValueError(
+                f"batch['padding_mask'] is on {batch['padding_mask'].device}, expected model device {self.device}"
+            )
+        # Materialize normal tensors even when called inside torch.inference_mode() so the
+        # prepared batch remains safe if later replayed or cloned under torch.no_grad().
+        with torch.inference_mode(False), torch.no_grad():
+            features = {name: (value.clone() if value.is_inference() else value) for name, value in batch.items()}
+            padding_mask = features["padding_mask"].to(torch.bool)
+            rollout_mask = _resolve_rollout_mask(features, padding_mask)
+            can_be_encoded, coordinate_condition_mask = _resolve_runtime_masks(
+                features, padding_mask, None, None, self.decoder.num_residue_types
+            )
+            with torch.autocast(device_type=padding_mask.device.type, enabled=False):
+                masks = self.velocity_model.prepare_masks(padding_mask)
+                parts = self.representation_builder.prepare(features, padding_mask)
+        return RFProteinaPreparedBatch(
+            features=features,
+            padding_mask=padding_mask,
+            emit_masks={"bb_ca": rollout_mask, "local_latents": can_be_encoded},
+            parts=parts,
+            masks=masks,
+            coordinate_condition_mask=coordinate_condition_mask,
+            builder_id=id(self.representation_builder),
+            weights_generation=self._current_representation_weights_generation(),
+            weights_state=weights_state,
+        )
+
     @torch.no_grad()
     def predict_step(
         self,
-        batch: Mapping[str, torch.Tensor],
+        batch: Mapping[str, torch.Tensor] | RFProteinaPreparedBatch,
         x: RFProteinaState,
         t: Mapping[str, torch.Tensor],
         *,
@@ -1107,12 +1295,16 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     ) -> RFProteinaPrediction:
         """Evaluate the denoiser without integrating or mutating the caller's state.
 
-        Reuse the same tensors across calls to cache static tracks for up to two batches.
-        Replacement or a versioned in-place edit causes a miss. Inference tensors bypass the
-        cache. Device or dtype transfers and :meth:`reset_graphs` release the cached tensors.
+        Passing a :class:`RFProteinaPreparedBatch` from :meth:`prepare_step_batch` reuses
+        precomputed static tracks across calls, including inside ``torch.inference_mode()``.
+        For a raw tensor mapping, reuse the same tensors across calls to cache static tracks
+        for up to two batches; replacement or a versioned in-place edit causes a miss, and
+        inference tensors bypass that implicit cache. Device or dtype transfers and
+        :meth:`reset_graphs` release cached tensors.
 
         Args:
-            batch: Tensor-only features on the model device, including ``padding_mask`` ``[B, N]``.
+            batch: Tensor-only features on the model device (including ``padding_mask`` ``[B, N]``),
+                or a prebuilt :class:`RFProteinaPreparedBatch` from :meth:`prepare_step_batch`.
                 Use :meth:`prepare_batch` once for a workflow batch with metadata.
             x: Noisy ``bb_ca`` ``[B, N, 3]`` in nm and ``local_latents`` ``[B, N, latent_dim]``.
             t: Scalar or ``[B]`` flow time for each modality.
@@ -1126,11 +1318,16 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         """
         if recycle_depth < 0:
             raise ValueError(f"recycle_depth must be non-negative, got {recycle_depth}")
-        for name, value in batch.items():
-            if not torch.is_tensor(value):
-                raise TypeError(f"batch[{name!r}] must be a torch.Tensor, got {type(value).__name__}")
-        conditions.validate_conditions(batch)
-        padding_mask = batch["padding_mask"]
+        if isinstance(batch, RFProteinaPreparedBatch):
+            prepared = self._validate_prepared_batch(batch)
+            padding_mask = prepared.padding_mask
+        else:
+            for name, value in batch.items():
+                if not torch.is_tensor(value):
+                    raise TypeError(f"batch[{name!r}] must be a torch.Tensor, got {type(value).__name__}")
+            conditions.validate_conditions(batch)
+            padding_mask = batch["padding_mask"]
+            prepared = None
         batch_size = padding_mask.shape[0]
         device = padding_mask.device
         state = self._step_state(x, "x", device)
@@ -1153,9 +1350,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             torch.autocast(device_type=device.type, enabled=False),
             SamplingContext.resolve(device, context=context, seed=seed),
         ):
-            return self._predict(
-                self._step_batch(batch), state, times, clean, self_conditioning is not None, recycle_depth
-            )
+            step_batch = prepared if prepared is not None else self._step_batch(batch)
+            return self._predict(step_batch, state, times, clean, self_conditioning is not None, recycle_depth)
 
     def _step_state(self, state: Mapping[str, torch.Tensor], name: str, device: torch.device) -> RFProteinaState:
         for mode in PRODUCT_SPACE_MODALITIES:
@@ -1166,7 +1362,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     @torch.no_grad()
     def partial_simulation(
         self,
-        batch: Mapping[str, torch.Tensor],
+        batch: Mapping[str, torch.Tensor] | RFProteinaPreparedBatch,
         x: RFProteinaState,
         *,
         start_step: int = 0,
@@ -1189,8 +1385,9 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         self-conditioning. Set ``carry_self_condition=False`` to restart it.
 
         Args:
-            batch: Model inputs, including boolean ``padding_mask``
-                ``[B, N]``. Conditioning tokens remain visible to the trunk.
+            batch: Model inputs (including boolean ``padding_mask`` ``[B, N]``) or a
+                prebuilt :class:`RFProteinaPreparedBatch` from :meth:`prepare_step_batch`.
+                Conditioning tokens remain visible to the trunk.
             x: ``bb_ca`` ``[B, N, 3]`` in nanometres and ``local_latents``
                 ``[B, N, latent_dim]`` at ``start_step``.
             start_step: Inclusive index into the full schedule.
@@ -1209,17 +1406,26 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         Returns:
             State and clean prediction at the interval end, logits, and snapshots.
         """
-        conditions.validate_conditions(batch)
-        padding_mask = batch["padding_mask"].to(torch.bool)
-        rollout_mask = _resolve_rollout_mask(batch, padding_mask)
-        can_be_encoded, coordinate_condition_mask = _resolve_runtime_masks(
-            batch, padding_mask, None, None, self.decoder.num_residue_types
-        )
-        predict = self._make_predict_fn(
-            static_features=batch,
-            padding_mask=padding_mask,
-            emit_masks={"bb_ca": rollout_mask, "local_latents": can_be_encoded},
-        )
+        if isinstance(batch, RFProteinaPreparedBatch):
+            prepared = self._validate_prepared_batch(batch)
+            features = prepared.features
+            rollout_mask = prepared.emit_masks["bb_ca"]
+            can_be_encoded = prepared.emit_masks["local_latents"]
+            coordinate_condition_mask = prepared.coordinate_condition_mask
+            predict: RFProteinaPredictFn = partial(self._predict, prepared)
+        else:
+            conditions.validate_conditions(batch)
+            features = batch
+            padding_mask = batch["padding_mask"].to(torch.bool)
+            rollout_mask = _resolve_rollout_mask(batch, padding_mask)
+            can_be_encoded, coordinate_condition_mask = _resolve_runtime_masks(
+                batch, padding_mask, None, None, self.decoder.num_residue_types
+            )
+            predict = self._make_predict_fn(
+                static_features=batch,
+                padding_mask=padding_mask,
+                emit_masks={"bb_ca": rollout_mask, "local_latents": can_be_encoded},
+            )
         return self.simulator.partial_simulation(
             predict=predict,
             padding_mask=rollout_mask,
@@ -1231,7 +1437,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             carry_self_condition=carry_self_condition,
             can_be_encoded=can_be_encoded,
             coordinate_condition_mask=coordinate_condition_mask,
-            groups=extract_groups(batch) if self.simulator.group_keys else None,
+            groups=extract_groups(features) if self.simulator.group_keys else None,
             schedules={mode: FlowMatchingSchedule(times=times, noise_rate=gt[mode]) for mode, times in ts.items()},
             recycle_depths=recycle_depths,
             target_backbone=target_backbone,
@@ -1354,7 +1560,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     ) -> RFProteina:
         """Construct an :class:`RFProteina` model from an exported bundle (``config.json`` + ``model.safetensors``).
 
-        Set ``enable_fp8=True`` to allow FP8 operands for supported SM90 TriMul contractions in the trunk.
+        Set ``enable_fp8=True`` to allow FP8 operands for supported TriMul and PairTransition contractions
+        in the trunk (Hopper SM90, Blackwell SM100/SM103/SM120, and Rubin SM107).
         """
         resolved = bundle_path or os.getenv(_DEFAULT_BUNDLE_ENV)
         if not resolved:
@@ -1411,10 +1618,12 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         max_graphs: int,
         max_tokens: int | None,
     ) -> RFProteina:
-        model = self.to(device)
-        model.eval()
-        if cuda_graphs and device.type == "cuda":
-            model.configure_graphs(capacity=max_graphs, verify_capture=False, max_tokens=max_tokens)
+        ctx = torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+        with ctx:
+            model = self.to(device)
+            model.eval()
+            if cuda_graphs and device.type == "cuda":
+                model.configure_graphs(capacity=max_graphs, verify_capture=False, max_tokens=max_tokens)
         return model
 
     @classmethod
@@ -1455,7 +1664,8 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
             sampler: Sampler schedule and step configuration; defaults to :class:`SamplerSpec`.
             device: Target device for the model.
             attention_backend: Optional pairwise attention backend override.
-            enable_fp8: Allow FP8 operands for supported SM90 TriMul contractions in the trunk.
+            enable_fp8: Allow FP8 operands for supported TriMul and PairTransition contractions in the trunk
+                (Hopper SM90, Blackwell SM100/SM103/SM120, and Rubin SM107).
             lora_alpha: Adapter scaling factor used to merge PEFT LoRA tensors. ``None`` refuses
                 unmerged adapters. When omitted, ``use_checkpoint_config`` applies the recorded scale and
                 otherwise the released one; an explicit value always wins.

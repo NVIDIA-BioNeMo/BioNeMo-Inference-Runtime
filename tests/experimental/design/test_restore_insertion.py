@@ -98,7 +98,7 @@ def reference(name: str) -> dict[str, np.ndarray]:
 def restored(name: str, logits: np.ndarray) -> tuple:
     """Restore the stand-in design of ``name`` with BioIR, giving it the same insertion logits upstream read."""
     structure = realized(name)
-    features = featurize(structure)
+    features = featurize(structure, centering="residue_weighted")
     decoded = decoded_sample(features, DESIGNED)
     return restore_design(decoded, features, structure, torch.from_numpy(logits))
 

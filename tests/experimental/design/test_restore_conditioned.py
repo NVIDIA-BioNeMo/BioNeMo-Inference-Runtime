@@ -145,7 +145,7 @@ def upstream_structure(name: str) -> dict[str, np.ndarray]:
 def restored(name: str) -> AnnotatedStructure:
     """Restore the stand-in design of ``name`` with BioIR."""
     structure = realized(name)
-    features = featurize(structure)
+    features = featurize(structure, centering="residue_weighted")
     return restore_structure(decoded_sample(features), features, structure)
 
 

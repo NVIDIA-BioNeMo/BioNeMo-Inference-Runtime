@@ -330,7 +330,7 @@ def test_every_key_equals_the_upstream_batch(name: str) -> None:
     that is what is compared here; the tests below replay the draw from a seed. Every other key is compared exactly.
     """
     reference = load_batch(name)
-    batch = featurize(_realized(name))
+    batch = featurize(_realized(name), centering="residue_weighted")
     table = _table()
     assert set(batch) == set(table) - set(_TEXT_KEYS)
     failures = []
@@ -513,7 +513,10 @@ def test_the_public_release_moves_a_chain_centroid_by_the_centre_of_the_coordina
     target = structure.annotations.get(column, structure.annotations.get("condition_ChainCentroid_1_atom"))
 
     assert np.allclose(batch[column][0].numpy(), target[alpha] - centre, atol=1e-4)
-    assert not np.allclose(featurize(structure)[column][0].numpy(), target[alpha] - centre, atol=1e-2)
+    assert np.allclose(featurize(structure)[column][0].numpy(), target[alpha] - centre, atol=1e-4)
+    assert not np.allclose(
+        featurize(structure, centering="residue_weighted")[column][0].numpy(), target[alpha] - centre, atol=1e-2
+    )
 
 
 def test_an_unknown_centering_is_refused() -> None:

@@ -41,6 +41,7 @@ import dataclasses
 import functools
 import itertools
 import logging
+import math
 import os
 import threading
 from collections.abc import Mapping, Sequence
@@ -442,6 +443,10 @@ class _Tokens(NamedTuple):
         """Return a residue-level column once per token; it must not vary inside a residue."""
         return _per_residue(values, self.residue_starts, self.residue_stops, name)[self.residue]
 
+    def per_token(self, values: np.ndarray, name: str) -> np.ndarray:
+        """Return a token-level column once per token; it must not vary inside a token."""
+        return _per_residue(values, self.starts, self.stops, name, unit="token")
+
     def only(self, keep: np.ndarray) -> _Tokens:
         """Return the layout of the tokens ``keep`` selects, renumbered as if the others were never there."""
         counts = (self.stops - self.starts)[keep]
@@ -488,8 +493,10 @@ def _column(structure: AnnotatedStructure, name: str) -> np.ndarray | None:
     return structure.annotations.get(name)
 
 
-def _per_residue(values: np.ndarray, starts: np.ndarray, stops: np.ndarray, name: str) -> np.ndarray:
-    """Return the value of a residue-level column for each residue; it must not vary within a residue."""
+def _per_residue(
+    values: np.ndarray, starts: np.ndarray, stops: np.ndarray, name: str, *, unit: str = "residue"
+) -> np.ndarray:
+    """Return one value per span (residue or token); the column must not vary inside a span."""
     first = values[starts]
     repeated = np.repeat(first, stops - starts, axis=0)
     equal = (
@@ -498,7 +505,7 @@ def _per_residue(values: np.ndarray, starts: np.ndarray, stops: np.ndarray, name
         else np.array_equal(values, repeated)
     )
     if not equal:
-        raise ValueError(f"the annotation {name!r} varies within a residue, so it has no residue-level value")
+        raise ValueError(f"the annotation {name!r} varies within a {unit}, so it has no {unit}-level value")
     return first
 
 
@@ -1176,7 +1183,10 @@ def _carried(
     carried: dict[str, np.ndarray] = {}
     for name in present:
         values = given[name]
-        if name.endswith(("_1_residue", "_1_token", "_1_chain")):
+        if name.endswith("_1_token"):
+            carried[name] = tokens.per_token(values, name)[token]
+            continue
+        if name.endswith(("_1_residue", "_1_chain")):
             carried[name] = tokens.per_residue(values, name)[token]
             continue
         atoms = values[base]
@@ -1286,7 +1296,12 @@ def _assemble(
     fixed = tokens.is_atomized | np.array([_group_of(name) == "ncaa" for name in own_names.tolist()])
     sequence = np.where(fixed, own_names, sequence.astype(str))
     entity = per_token(_ENTITY, np.ones(tokens.count, dtype=np.int64))
-    group = per_token(_INDEX_GROUP, np.zeros(tokens.count, dtype=np.int64)).astype(np.int64)
+    group_values = _column(structure, _INDEX_GROUP)
+    group = (
+        np.zeros(tokens.count, dtype=np.int64)
+        if group_values is None
+        else tokens.per_token(group_values, _INDEX_GROUP).astype(np.int64)
+    )
     component_values = _column(structure, _SOURCE_COMPONENT)
     if component_values is None:
         component_values = _column(structure, _SOURCE_COMPONENT_ALIAS)
@@ -1527,7 +1542,7 @@ def _motifs(
         raise ValueError(f"the input leaves {len(unindexed)} tokens unindexed and the batch {len(in_context)}")
     stated_groups = _column(structure, _INDEX_GROUP)
     if stated_groups is not None:
-        unindexed = unindexed[np.argsort(tokens.per_residue(stated_groups, _INDEX_GROUP)[unindexed], kind="stable")]
+        unindexed = unindexed[np.argsort(tokens.per_token(stated_groups, _INDEX_GROUP)[unindexed], kind="stable")]
     names, slots_of = _class_names(), _vocabulary().atom_slots
 
     def batch(key: str) -> np.ndarray | None:
@@ -2224,11 +2239,42 @@ def local_design_metrics(
     present = row_atoms["atom_mask"][0].detach().cpu().bool() & emitted[:, None]
     metrics: dict[str, float] = {}
     fixed = features.get(_COORDINATES)
+    internal = features.get(_INTERNAL_COORDINATES)
+    target: torch.Tensor | None = None
     if fixed is not None:
         target = fixed[0].detach().cpu().double()
+    if internal is not None:
+        internal_t = internal[0].detach().cpu().double()
+        if target is None:
+            target = internal_t
+        else:
+            missing = ~torch.isfinite(target).all(-1, keepdim=True)
+            target = torch.where(missing, internal_t, target)
+    if target is not None:
         motif = torch.isfinite(target).all(-1) & present
         if bool(motif.any()):
-            metrics[MOTIF_RMSD_KEY] = _kabsch_rmsd(coords[motif], target[motif])
+            group_tensor = features.get(_COORDINATE_GROUP)
+            if group_tensor is not None:
+                groups = group_tensor[0].detach().cpu().long()
+                unique_groups = torch.unique(groups[motif])
+                unique_groups = unique_groups[unique_groups >= 0]
+            else:
+                groups = None
+                unique_groups = torch.empty(0, dtype=torch.long)
+            if groups is not None and len(unique_groups) >= 1:
+                weighted_sq = 0.0
+                total_atoms = 0
+                for g in unique_groups.tolist():
+                    g_mask = motif & (groups == g)
+                    n_g = int(g_mask.sum())
+                    if n_g > 0:
+                        r_g = _kabsch_rmsd(coords[g_mask], target[g_mask])
+                        weighted_sq += (r_g**2) * n_g
+                        total_atoms += n_g
+                if total_atoms > 0:
+                    metrics[MOTIF_RMSD_KEY] = math.sqrt(weighted_sq / total_atoms)
+            else:
+                metrics[MOTIF_RMSD_KEY] = _kabsch_rmsd(coords[motif], target[motif])
     kinds = features.get(_TOKEN_TYPE)
     if kinds is not None:
         kinds = kinds[0].detach().cpu().long()

@@ -370,7 +370,12 @@ def test_design_workflow_matches_upstream(tmp_path: Path, run: str, backend: str
     cfg = WorkflowConfig(
         adapter="design",
         engine=DesignEngineSpec(
-            model_source="rfproteina", device="cpu", rng_mode="rfd4", engine_kwargs={"model": model}
+            model_source="rfproteina",
+            device="cpu",
+            rng_mode="rfd4",
+            engine_kwargs={"model": model},
+            # Golden replay fixtures were recorded against upstream dev commit 3bb289f1 (residue_weighted).
+            runtime_args={"centering": "residue_weighted"},
         ),
         program=PartialSpec(t=0.5) if run == "partial" else SinglePassSpec(),
         stages={"reader": {"segment_seed": "upstream"}, "writer": {"output_dir": str(tmp_path)}},
@@ -1193,10 +1198,10 @@ def test_a_stated_none_centering_means_the_default_rather_than_an_error() -> Non
 
     factory.validate_args(runtime_args={"centering": None})
 
-    assert factory.get_featurizer(runtime_args={"centering": None}).centering == "residue_weighted"
-    assert factory.get_featurizer(runtime_args={}).centering == "residue_weighted"
-    assert factory.get_featurizer(runtime_args=None).centering == "residue_weighted"
-    assert factory.get_featurizer(runtime_args={"centering": "atom_mean"}).centering == "atom_mean"
+    assert factory.get_featurizer(runtime_args={"centering": None}).centering == "atom_mean"
+    assert factory.get_featurizer(runtime_args={}).centering == "atom_mean"
+    assert factory.get_featurizer(runtime_args=None).centering == "atom_mean"
+    assert factory.get_featurizer(runtime_args={"centering": "residue_weighted"}).centering == "residue_weighted"
 
 
 def test_compute_refolding_metrics_reports_ppi_binder_target_aligned_motif_and_ipae() -> None:

@@ -594,3 +594,74 @@ def test_secondary_structure_accuracy_is_the_share_of_atoms_that_kept_their_cond
     # P-SEA gives every compared atom one of the three states, so the three shares add up to one.
     total = sum(m["sse_accuracy.overall_accuracy"] for m in (helix, sheet, loop))
     assert total == pytest.approx(1.0)
+
+
+def test_motif_rmsd_subdivides_independent_coordinate_groups() -> None:
+    """Two internal coordinate groups translated rigidly apart still score ~0 motif and sc_motif RMSD."""
+    from bionemo_ir.data.parsers.annotated_structure import MASKED
+    from bionemo_ir.data.schemas.design import residue_starts
+    from bionemo_ir.experimental.workflows.tasks.design.metrics import compute_refolding_metrics
+
+    structure = _structure("unconditional_generated.cif.zst")
+    starts = residue_starts(structure.chain_id, structure.res_id, structure.ins_code, structure.res_name)
+    stops = np.append(starts[1:], structure.n_atoms)
+    n_res = len(starts)
+    assert n_res >= 12
+
+    # Assign residues 0..3 to group 1, residues 6..9 to group 2, and leave the rest masked/unconditioned.
+    groups = np.full(structure.n_atoms, -1, dtype=np.int64)
+    res_names = np.full(structure.n_atoms, MASKED, dtype=structure.res_name.dtype)
+    for r in range(4):
+        groups[starts[r] : stops[r]] = 1
+        res_names[starts[r] : stops[r]] = structure.res_name[starts[r] : stops[r]]
+    for r in range(6, 10):
+        groups[starts[r] : stops[r]] = 2
+        res_names[starts[r] : stops[r]] = structure.res_name[starts[r] : stops[r]]
+
+    # Match upstream motif_indexed_internal_coords layout: placeholder zero reference.coord with real
+    # per-group motif coordinates stored in condition_InternalCoordinate_1_atom.
+    internal_coords = np.full_like(structure.coord, np.nan)
+    internal_coords[groups >= 0] = structure.coord[groups >= 0]
+    placeholder_coords = np.zeros_like(structure.coord)
+    placeholder_coords[groups == -1] = np.nan
+    reference = dataclasses.replace(
+        structure,
+        res_name=res_names,
+        coord=placeholder_coords,
+        annotations={
+            **structure.annotations,
+            "condition_CoordinateGroup_1_atom": groups,
+            "condition_InternalCoordinate_1_atom": internal_coords,
+        },
+    )
+
+    # Shift group 2 rigidly by +25 A in the design (and refold) relative to group 1.
+    shifted_coords = structure.coord.copy()
+    shifted_coords[groups == 2] += np.array([25.0, -10.0, 5.0], dtype=shifted_coords.dtype)
+    designed = dataclasses.replace(
+        structure,
+        coord=shifted_coords,
+        annotations={**structure.annotations, "condition_CoordinateGroup_1_atom": groups},
+    )
+
+    design_metrics = compute_design_metrics(designed, reference)
+    assert design_metrics["motif_ca_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert design_metrics["motif_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert design_metrics["motif_allatom_rmsd"] == pytest.approx(0.0, abs=1e-4)
+
+    refold_metrics = compute_refolding_metrics(designed, structure)
+    assert refold_metrics["sc_motif_ca_rmsd"] == pytest.approx(0.0, abs=1e-4)
+    assert refold_metrics["sc_motif_backbone_rmsd"] == pytest.approx(0.0, abs=1e-4)
+
+
+def test_unmasked_reference_keeps_global_coords_for_ca_rmsd_to_input() -> None:
+    """An unmasked reference carrying group-local internal coordinates still scores ca_rmsd_to_input on global coords."""
+    structure = _structure("unconditional_generated.cif.zst")
+    local_targets = structure.coord.copy()
+    local_targets[:10] += np.array([30.0, -15.0, 10.0], dtype=local_targets.dtype)
+    reference = dataclasses.replace(
+        structure,
+        annotations={**structure.annotations, "condition_InternalCoordinate_1_atom": local_targets},
+    )
+    metrics = compute_design_metrics(structure, reference)
+    assert metrics["ca_rmsd_to_input"] == pytest.approx(0.0, abs=1e-5)

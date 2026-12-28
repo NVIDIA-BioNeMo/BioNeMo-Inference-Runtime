@@ -1098,3 +1098,54 @@ def test_contact_blocks_cover_both_axes_and_keep_the_strict_cutoff(monkeypatch: 
     features = {"token_type": torch.tensor([[0, 0, 0, 3, 3, 3]])}
     metrics = restore_module.local_design_metrics(atoms, features, torch.ones(6, dtype=torch.bool))
     assert metrics[restore_module.LIGAND_CONTACT_KEY] == pytest.approx(1 / 3)
+
+
+def test_atomized_ligand_accepts_per_token_index_groups() -> None:
+    """Atomized ligand atoms are distinct tokens and may carry distinct ``condition_index-group_1_token`` values."""
+    from bionemo_ir.data.schemas.design import AnnotatedStructure
+
+    ligand = AnnotatedStructure(
+        chain_id=np.array(["B", "B", "B"]),
+        res_id=np.array([1, 1, 1]),
+        ins_code=np.array(["", "", ""]),
+        res_name=np.array(["L:0", "L:0", "L:0"]),
+        atom_name=np.array(["C1", "O1", "N1"]),
+        element=np.array(["C", "O", "N"]),
+        coord=np.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 1.4, 0.0]], dtype=np.float32),
+        hetero=np.array([True, True, True]),
+        occupancy=np.ones(3, dtype=np.float32),
+        b_factor=np.zeros(3, dtype=np.float32),
+        annotations={
+            "condition_index-group_1_token": np.array([2, 9, 10], dtype=np.int64),
+            "condition_atomize_1_residue": np.array([True, True, True]),
+        },
+    )
+    tokens = restore_module._tokenize(ligand)
+    assert tokens.count == 3
+    assert tokens.per_token(
+        ligand.annotations["condition_index-group_1_token"], "condition_index-group_1_token"
+    ).tolist() == [
+        2,
+        9,
+        10,
+    ]
+
+
+def test_local_design_metrics_subdivides_internal_coordinate_groups() -> None:
+    """Internal-coordinate motifs with multiple independent groups report atom-weighted per-group RMSD."""
+    g1 = torch.tensor([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0], [1.5, 1.5, 0.5]])
+    g2 = torch.tensor([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [2.0, 2.0, 0.5]])
+    target = torch.zeros(1, 2, 4, 3)
+    target[0, 0] = g1
+    target[0, 1] = g2
+    # Translate group 2 rigidly by +25 A relative to group 1: per-group RMSD stays 0.
+    decoded = target.clone()
+    decoded[0, 1] = g2 + torch.tensor([25.0, -10.0, 5.0])
+    atoms = {"coors": decoded, "atom_mask": torch.ones(1, 2, 4, dtype=torch.bool)}
+    features = {
+        "condition_coordinate_1_atom": torch.full_like(target, float("nan")),
+        "condition_InternalCoordinate_1_atom": target,
+        "condition_CoordinateGroup_1_atom": torch.tensor([[[1, 1, 1, 1], [2, 2, 2, 2]]]),
+    }
+    metrics = restore_module.local_design_metrics(atoms, features, torch.ones(2, dtype=torch.bool))
+    assert metrics[restore_module.MOTIF_RMSD_KEY] == pytest.approx(0.0, abs=1e-5)

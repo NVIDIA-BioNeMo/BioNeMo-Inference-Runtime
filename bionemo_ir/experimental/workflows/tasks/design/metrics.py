@@ -1305,8 +1305,35 @@ def _common_atom_coords(
     atom_filter: frozenset[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Collect corresponding finite atom coordinate pairs across selected residue indices."""
+    p_coords, r_coords, _ = _common_atom_coords_with_groups(
+        structure,
+        out_starts,
+        out_stops,
+        reference,
+        ref_starts,
+        ref_stops,
+        residue_indices,
+        atom_filter=atom_filter,
+    )
+    return p_coords, r_coords
+
+
+def _common_atom_coords_with_groups(
+    structure: AtomArray,
+    out_starts: np.ndarray,
+    out_stops: np.ndarray,
+    reference: AtomArray,
+    ref_starts: np.ndarray,
+    ref_stops: np.ndarray,
+    residue_indices: np.ndarray,
+    *,
+    atom_filter: frozenset[str] | None = None,
+    group_annotation: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Collect corresponding finite atom coordinate pairs (and optional coordinate-group ids)."""
     p_coords: list[np.ndarray] = []
     r_coords: list[np.ndarray] = []
+    groups: list[int] = []
     for res_i in residue_indices.tolist():
         o_map = {
             str(structure.atom_name[idx]): structure.coord[idx]
@@ -1315,17 +1342,57 @@ def _common_atom_coords(
             and (atom_filter is None or str(structure.atom_name[idx]) in atom_filter)
         }
         r_map = {
-            str(reference.atom_name[idx]): reference.coord[idx]
+            str(reference.atom_name[idx]): (reference.coord[idx], idx)
             for idx in range(ref_starts[res_i], ref_stops[res_i])
             if np.isfinite(reference.coord[idx]).all()
             and (atom_filter is None or str(reference.atom_name[idx]) in atom_filter)
         }
         for name in sorted(o_map.keys() & r_map.keys()):
             p_coords.append(o_map[name])
-            r_coords.append(r_map[name])
+            r_coord, r_idx = r_map[name]
+            r_coords.append(r_coord)
+            if group_annotation is not None:
+                groups.append(int(group_annotation[r_idx]))
     if not p_coords:
-        return np.zeros((0, 3), dtype=np.float64), np.zeros((0, 3), dtype=np.float64)
-    return np.asarray(p_coords, dtype=np.float64), np.asarray(r_coords, dtype=np.float64)
+        empty = np.zeros((0, 3), dtype=np.float64)
+        return empty, empty, (np.zeros(0, dtype=np.int64) if group_annotation is not None else None)
+    return (
+        np.asarray(p_coords, dtype=np.float64),
+        np.asarray(r_coords, dtype=np.float64),
+        np.asarray(groups, dtype=np.int64) if group_annotation is not None else None,
+    )
+
+
+def _grouped_kabsch_rmsd(
+    p_xyz: np.ndarray,
+    r_xyz: np.ndarray,
+    groups: np.ndarray | None = None,
+) -> float | None:
+    """Compute Kabsch RMSD, subdivided per non-negative ``condition_CoordinateGroup_1_atom`` when present.
+
+    Matches upstream ``RFD4-Proteina`` (``gt_structure_comparison.py``): each non-negative coordinate group
+    defines its own rigid-body frame whose placement relative to other groups is unspecified, so groups with
+    fewer than three matched atoms are skipped and ``None`` is returned (with no whole-set fallback across
+    independent frames) when no group reaches three atoms.
+    """
+    if groups is not None:
+        unique_groups = np.unique(groups[groups >= 0])
+        if len(unique_groups) >= 1:
+            weighted_sq = 0.0
+            total_atoms = 0
+            for g in unique_groups.tolist():
+                mask = groups == g
+                n_g = int(mask.sum())
+                if n_g >= 3:
+                    aligned = _superimposed(r_xyz[mask], p_xyz[mask])
+                    r_g = float(rmsd(r_xyz[mask], aligned))
+                    weighted_sq += (r_g**2) * n_g
+                    total_atoms += n_g
+            return math.sqrt(weighted_sq / total_atoms) if total_atoms > 0 else None
+    if len(p_xyz) < 3:
+        return None
+    aligned = _superimposed(r_xyz, p_xyz)
+    return float(rmsd(r_xyz, aligned))
 
 
 def _motif_rmsd_metrics(
@@ -1350,13 +1417,19 @@ def _motif_rmsd_metrics(
     if not fixed_residues:
         return {}
     fixed_arr = np.asarray(fixed_residues, dtype=np.int64)
+    ref_cats = set(reference.get_annotation_categories())
+    group_col = (
+        np.asarray(reference.get_annotation("condition_CoordinateGroup_1_atom"), dtype=np.int64)
+        if "condition_CoordinateGroup_1_atom" in ref_cats
+        else None
+    )
     out: dict[str, float] = {}
     for key, atom_filter in (
         ("motif_ca_rmsd", frozenset({"CA"})),
         ("motif_backbone_rmsd", _BACKBONE_ATOMS),
         ("motif_allatom_rmsd", None),
     ):
-        p_xyz, r_xyz = _common_atom_coords(
+        p_xyz, r_xyz, groups = _common_atom_coords_with_groups(
             structure,
             out_starts,
             out_stops,
@@ -1365,10 +1438,11 @@ def _motif_rmsd_metrics(
             ref_stops,
             fixed_arr,
             atom_filter=atom_filter,
+            group_annotation=group_col,
         )
-        if len(p_xyz) >= 3:
-            aligned = _superimposed(r_xyz, p_xyz)
-            out[key] = float(rmsd(r_xyz, aligned))
+        val = _grouped_kabsch_rmsd(p_xyz, r_xyz, groups)
+        if val is not None:
+            out[key] = val
     return out
 
 
@@ -1511,7 +1585,10 @@ def _compare_to_reference(
             return known
     if atoms is None:
         atoms = _as_atom_array(structure, include_bonds=False)
-    raw = _reference_comparison_metrics(atoms, _as_atom_array(reference, include_bonds=False))
+    has_masked = bool(np.any(np.asarray(reference.res_name) == MASKED))
+    raw = _reference_comparison_metrics(
+        atoms, _with_condition_annotations(reference, use_conditioned_coords=has_masked)
+    )
     metrics = {key: value for key, value in raw.items() if math.isfinite(value)}
     if remember:
         _COMPARISONS.put(structure, reference, metrics)
@@ -1549,8 +1626,17 @@ def _load_refolded_atom_array(response: OracleResponse) -> AtomArray | None:
     return None
 
 
-def _with_condition_annotations(structure: AnnotatedStructure | AtomArray) -> AtomArray:
-    """Convert ``structure`` to an ``AtomArray``, preserving 1D conditioning annotations."""
+def _with_condition_annotations(
+    structure: AnnotatedStructure | AtomArray,
+    *,
+    use_conditioned_coords: bool = False,
+) -> AtomArray:
+    """Convert ``structure`` to an ``AtomArray``, preserving 1D conditioning annotations.
+
+    When ``use_conditioned_coords`` is True, replace placeholder coordinates on atoms carrying finite
+    ``condition_coordinate_1_atom`` or ``condition_InternalCoordinate_1_atom`` targets so motif RMSD
+    compares against the stated motif geometry rather than zero-filled input placeholders.
+    """
     atoms = _as_atom_array(structure, include_bonds=False)
     if isinstance(structure, AnnotatedStructure):
         for name, value in structure.annotations.items():
@@ -1558,6 +1644,20 @@ def _with_condition_annotations(structure: AnnotatedStructure | AtomArray) -> At
                 name.startswith("condition_") or name in ("_is_seq_conditioned", "_is_crd_conditioned")
             ) and value.ndim == 1:
                 atoms.set_annotation(name, value)
+        if use_conditioned_coords:
+            coords = None
+            for key in ("condition_InternalCoordinate_1_atom", "condition_coordinate_1_atom"):
+                target = structure.annotations.get(key)
+                if target is None or target.ndim != 2 or target.shape != (structure.n_atoms, 3):
+                    continue
+                target_f = np.asarray(target, dtype=np.float32)
+                finite = np.isfinite(target_f).all(axis=-1)
+                if finite.any():
+                    if coords is None:
+                        coords = atoms.coord.copy()
+                    coords[finite] = target_f[finite]
+            if coords is not None:
+                atoms.coord = coords
     return atoms
 
 
@@ -1571,22 +1671,26 @@ def _kabsch_subset_rmsds(
     indices: np.ndarray,
     ca_key: str,
     bb_key: str,
+    *,
+    group_annotation: np.ndarray | None = None,
 ) -> dict[str, float]:
     out: dict[str, float] = {}
     for key, atom_filter in ((ca_key, frozenset({"CA"})), (bb_key, _BACKBONE_ATOMS)):
-        d_xyz, r_xyz = _common_atom_coords(
-            des_arr,
-            des_starts,
-            des_stops,
+        # Swap des/ref when group_annotation lives on des_arr so group IDs align with des_arr atom indices.
+        r_xyz, d_xyz, groups = _common_atom_coords_with_groups(
             ref_arr,
             ref_starts,
             ref_stops,
+            des_arr,
+            des_starts,
+            des_stops,
             indices,
             atom_filter=atom_filter,
+            group_annotation=group_annotation,
         )
-        if len(d_xyz) >= 3:
-            aligned = _superimposed(r_xyz, d_xyz)
-            out[key] = float(rmsd(r_xyz, aligned))
+        val = _grouped_kabsch_rmsd(d_xyz, r_xyz, groups)
+        if val is not None:
+            out[key] = val
     return out
 
 
@@ -1759,6 +1863,12 @@ def compute_refolding_metrics(
             motif_on_coi = coi_protein & res_crd_cond
             n_motif = int(motif_on_coi.sum())
             if 0 < n_motif < int(coi_protein.sum()):
+                des_cats = set(des_arr.get_annotation_categories())
+                motif_groups = (
+                    np.asarray(des_arr.get_annotation("condition_CoordinateGroup_1_atom"), dtype=np.int64)
+                    if "condition_CoordinateGroup_1_atom" in des_cats
+                    else None
+                )
                 out.update(
                     _kabsch_subset_rmsds(
                         des_arr,
@@ -1770,6 +1880,7 @@ def compute_refolding_metrics(
                         np.flatnonzero(motif_on_coi),
                         "sc_motif_ca_rmsd",
                         "sc_motif_backbone_rmsd",
+                        group_annotation=motif_groups,
                     )
                 )
 

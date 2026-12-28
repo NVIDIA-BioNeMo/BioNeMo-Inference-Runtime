@@ -169,7 +169,7 @@ def test_the_table_classifies_exactly_the_keys_of_every_upstream_batch() -> None
 @pytest.mark.parametrize("case", list(_INPUTS))
 def test_every_key_equals_the_upstream_batch(case: str) -> None:
     reference = load_batch(case)
-    batch = featurize(_realized(_INPUTS[case]))
+    batch = featurize(_realized(_INPUTS[case]), centering="residue_weighted")
     table = _table()
     assert set(batch) == set(table) - set(_TEXT_KEYS)
     failures = []
@@ -213,10 +213,13 @@ def test_the_path_cutoff_is_a_parameter_that_the_upstream_cutoff_confirms() -> N
     """The reference holds the batch for the released cutoff, 64, and for 10; ``None`` reports every distance."""
     structure = _realized("partial_all20_input")
     assert _compare_all(
-        featurize(structure, path_length_cutoff=10), load_tree(DATA / "partial_all20_cutoff10_batch.npz")
+        featurize(structure, path_length_cutoff=10, centering="residue_weighted"),
+        load_tree(DATA / "partial_all20_cutoff10_batch.npz"),
     )
     # Forty residues are within 64, so no cap and the released-cutoff batch are the same.
-    assert _compare_all(featurize(structure, path_length_cutoff=None), load_batch("partial_all20"))
+    assert _compare_all(
+        featurize(structure, path_length_cutoff=None, centering="residue_weighted"), load_batch("partial_all20")
+    )
     long = featurize(_realized("unconditional_spec"), path_length_cutoff=None)
     assert int(long["token_bond_path_length"].max()) == 99
 
@@ -624,12 +627,18 @@ def test_a_chain_centroid_is_read_under_either_name_and_is_all_or_nothing(
 ) -> None:
     """The condition states where a chain's centroid should end up, under the new key name or the old one."""
     target = np.array([10.0, -4.0, 2.0])
-    batch = featurize(_annotated(protein, column, np.broadcast_to(target, (protein.n_atoms, 3)).copy()))
+    annotated = _annotated(protein, column, np.broadcast_to(target, (protein.n_atoms, 3)).copy())
+    batch = featurize(annotated)
     validate_conditions(batch)
     centroid = batch["condition_ChainCentroid_1_chain"][0]
     assert centroid.shape == (40, 3) and centroid.dtype == torch.float32
-    # One chain, one target: the centring puts the weighted mean of the targets at the origin, so the target is zero.
-    assert torch.allclose(centroid, torch.zeros(1), atol=1e-5)
+    # Default atom_mean centering shifts the target by the same coordinate frame origin as the coordinates.
+    alpha = int(np.flatnonzero(protein.atom_name == "CA")[0])
+    coord_origin = protein.coord[alpha] - batch["coords"][0, 0, 1].numpy().astype(np.float64)
+    assert torch.allclose(centroid, torch.as_tensor(target - coord_origin, dtype=torch.float32), atol=1e-4)
+    # residue_weighted centering puts the weighted mean of the targets at the origin, so one target becomes zero.
+    rw_centroid = featurize(annotated, centering="residue_weighted")["condition_ChainCentroid_1_chain"][0]
+    assert torch.allclose(rw_centroid, torch.zeros(1), atol=1e-5)
     assert bool(torch.isnan(featurize(protein)["condition_ChainCentroid_1_chain"]).all())
     # Upstream holds the condition to every atom of every chain or none.
     partial = np.full((protein.n_atoms, 3), np.nan)

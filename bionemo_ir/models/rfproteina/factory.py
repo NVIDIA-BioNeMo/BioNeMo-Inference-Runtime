@@ -80,7 +80,7 @@ _RELEASED_PATH_LENGTH_CUTOFF = 64
 class _FeaturizeCallable:
     """Pickleable CPU featurizer bound to a path-length cutoff; loads no network."""
 
-    def __init__(self, path_length_cutoff: int | None = 64, centering: str = "residue_weighted") -> None:
+    def __init__(self, path_length_cutoff: int | None = 64, centering: str = "atom_mean") -> None:
         self.path_length_cutoff = path_length_cutoff
         self.centering = centering
 
@@ -214,7 +214,7 @@ class RFProteinaFactory(ModelComponentsFactory):
             path_length_cutoff=cls._path_length_cutoff(engine_kwargs, runtime_args),
             # ``validate_args`` reads a stated ``None`` as "not stated", so the default has to answer for it
             # here too: ``.get(key, default)`` hands back the ``None`` the caller wrote, not the default.
-            centering=(runtime_args or {}).get("centering") or "residue_weighted",
+            centering=(runtime_args or {}).get("centering") or "atom_mean",
         )
 
     @classmethod

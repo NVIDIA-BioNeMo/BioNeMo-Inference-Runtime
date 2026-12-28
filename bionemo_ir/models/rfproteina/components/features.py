@@ -572,7 +572,7 @@ def featurize(
     *,
     path_length_cutoff: int | None = 64,
     stream: np.random.RandomState | None = None,
-    centering: str = RESIDUE_WEIGHTED,
+    centering: str = ATOM_MEAN,
 ) -> dict[str, torch.Tensor]:
     """Build the model batch of a realized structure, with a leading batch dimension of 1.
 
@@ -589,9 +589,10 @@ def featurize(
             ``molecule_iid`` are the permutations upstream draws from it (:func:`upstream_instance_permutations`),
             which is what the model's per-molecule noise follows. Without it they number the chains and molecules in
             the order the file lists them, which defines the same partitions.
-        centering: How the coordinates are centred (:data:`CENTERINGS`): ``"residue_weighted"`` weighs an atom by the
-            share of its residue it stands for, as the upstream development branch does; ``"atom_mean"`` is the plain
-            mean of the atoms, as the public release the RFD4 NIM runs does.
+        centering: How the coordinates are centred (:data:`CENTERINGS`): ``"atom_mean"`` (default) is the plain mean of
+            the atoms, matching the public GitHub ``RosettaCommons/RFD4-Proteina`` release, released checkpoints, and
+            RFD4 NIM; ``"residue_weighted"`` weighs an atom by the share of its residue it stands for, as an internal
+            development branch does.
 
     Returns:
         Tensors of shape ``[1, tokens, ...]`` by name.
@@ -1450,7 +1451,7 @@ def _atom_weights(chain: _Chain, vocabulary: _Vocabulary) -> np.ndarray:
 
 
 def _center(
-    chain: _Chain, vocabulary: _Vocabulary, is_coordinate_conditioned: np.ndarray, centering: str = RESIDUE_WEIGHTED
+    chain: _Chain, vocabulary: _Vocabulary, is_coordinate_conditioned: np.ndarray, centering: str = ATOM_MEAN
 ) -> np.ndarray:
     """Return the weighted mean the upstream pipeline centres the coordinates on.
 
@@ -1473,7 +1474,7 @@ def _chain_centroids(
     vocabulary: _Vocabulary,
     center: np.ndarray,
     is_coordinate_conditioned: np.ndarray,
-    centering: str = RESIDUE_WEIGHTED,
+    centering: str = ATOM_MEAN,
 ) -> np.ndarray:
     """Return ``[tokens, 3]`` of the chain-centroid condition, in the frame the centring leaves the structure in.
 

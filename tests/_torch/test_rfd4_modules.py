@@ -1970,8 +1970,11 @@ def test_masked_pair_pads_and_masks_in_one_pass() -> None:
 
 @pytest.mark.parametrize("backend", ["CuTeDSL", "SDPA"])
 def test_gb300_fork_replays_match_single_stream(backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    if SM_VERSION != 103:
-        pytest.skip("the attention fork is tuned on SM103")
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() not in local_latents_transformer._FORK_ATTENTION_ARCHES
+    ):
+        pytest.skip("the attention fork runs on SM90 and SM100-family GPUs")
     monkeypatch.setenv("BIOIR_RFD4_FORK_ATTN", "1")
     torch.manual_seed(43)
     config = RFProteinaTrunkConfig(num_layers=2, pairwise_attention_backend=backend)

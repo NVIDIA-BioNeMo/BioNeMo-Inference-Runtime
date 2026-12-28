@@ -968,12 +968,14 @@ def test_rfproteina_default_graphs_match_eager_with_released_weights(loader: str
 
 def test_rfproteina_trunk_graph_default_and_opt_out() -> None:
     """Each config owns one bounded cache and callers can choose eager execution."""
+    from bionemo_ir.models.rfproteina.config import trunk_graph_max_tokens
+
     config = _small_trunk_config()
     policy = config.graph_optimization_config
     assert policy is not None
     # A raw-feature caller can request the final pair separately from recycled passes.
     assert policy.num_graphs_max_for_this_module == 2
-    assert policy.input_routing_config.input_acceptance_dims[0].dim_len_max == 511
+    assert policy.input_routing_config.input_acceptance_dims[0].dim_len_max == trunk_graph_max_tokens()
     assert _small_trunk_config().graph_optimization_config is not policy
     model = RFProteina(
         RFProteinaConfig(
@@ -985,9 +987,14 @@ def test_rfproteina_trunk_graph_default_and_opt_out() -> None:
     assert model.graph_status()["enabled"] is False
 
 
-@pytest.mark.parametrize(("tokens", "captures"), [(504, 1), (505, 0)])
-def test_rfproteina_default_graph_cap_applies_after_token_padding(tokens: int, captures: int) -> None:
-    """Alignment to 512 tokens must take the eager path under the default cap."""
+@pytest.mark.parametrize(("over_cap", "captures"), [(False, 1), (True, 0)])
+def test_rfproteina_default_graph_cap_applies_after_token_padding(over_cap: bool, captures: int) -> None:
+    """Alignment past the device-resolved default cap must take the eager path."""
+    from bionemo_ir.models.rfproteina.config import trunk_graph_max_tokens
+
+    cap = trunk_graph_max_tokens()
+    aligned_at_cap = (cap // 8) * 8
+    tokens = aligned_at_cap + 1 if over_cap else aligned_at_cap
     trunk = _small_trunk_config()
     model = RFProteina(RFProteinaConfig(dtype="float32", trunk=trunk, decoder=_small_decoder_config())).cuda().eval()
     init_module_weights(model)

@@ -15,6 +15,7 @@
 
 """Reusable inference blocks accepting caller-defined tensor masks."""
 
+import dataclasses
 from contextlib import nullcontext
 from typing import Literal
 
@@ -37,15 +38,66 @@ from bionemo_ir._torch.layers.triangle_nodes import (
     precompute_trimul_metadata,
 )
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, PAIR_TRANSITION
+from bionemo_ir._torch.utils.tensor import tensors_overlap
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
 __all__ = [
     "ConditionedTransformerBlock",
     "PairUpdateBlock",
     "TriangleMultiplicationMetadata",
+    "pair_subbatch_size",
     "precompute_trimul_metadata",
     "with_cuda_graph",
 ]
+
+
+#: Pair rows (``B_sub * N * N``) one pair-update wave may hold before :class:`PairUpdateBlock` splits the batch.
+#: At ``pair_dim=384`` in BF16 each pair-sized activation of a full wave takes 768 MiB.
+PAIR_SUBBATCH_MAX_ROWS = 1 << 21
+
+
+def pair_subbatch_size(batch: int, tokens: int, pair_subbatch: int | None = None) -> int:
+    """Designs per pair-update wave: ``batch`` unless the waves must split, then balanced so no tail is short.
+
+    Args:
+        batch: Designs in the pair track.
+        tokens: Pair-track token count ``N``.
+        pair_subbatch: Most designs per wave, or ``None`` to bound each wave to ``PAIR_SUBBATCH_MAX_ROWS`` pair rows.
+
+    Returns:
+        ``0`` for an empty batch and ``batch`` for an empty pair track, which run as one wave.
+
+    Raises:
+        ValueError: If ``batch`` or ``tokens`` is negative or ``pair_subbatch`` is below one.
+    """
+    if batch < 0 or tokens < 0:
+        raise ValueError(f"batch and tokens must be non-negative, got batch={batch}, tokens={tokens}")
+    if pair_subbatch is not None and pair_subbatch < 1:
+        raise ValueError(f"pair_subbatch must be positive or None, got {pair_subbatch}")
+    if batch == 0 or tokens == 0:
+        return batch
+    limit = max(1, PAIR_SUBBATCH_MAX_ROWS // (tokens * tokens)) if pair_subbatch is None else pair_subbatch
+    waves = -(-batch // limit)
+    return -(-batch // waves)
+
+
+def _batch_rows[T](value: T, batch: int, start: int, stop: int) -> T:
+    """Designs ``start:stop`` of a tensor whose leading axis is ``batch`` designs, or of each such dataclass field.
+
+    A leading axis of ``batch * k`` rows, as flattened per-row lengths have, keeps its ``k`` rows per design.
+    """
+    if isinstance(value, torch.Tensor):
+        if value.ndim == 0 or (value.shape[0] == 1 and batch > 1):
+            return value
+        return value.unflatten(0, (batch, -1))[start:stop].flatten(0, 1)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = {
+            field.name: _batch_rows(getattr(value, field.name), batch, start, stop)
+            for field in dataclasses.fields(value)
+            if field.init
+        }
+        return dataclasses.replace(value, **fields)
+    return value
 
 
 def _apply_masked_residual(
@@ -228,7 +280,8 @@ class PairUpdateBlock(nn.Module):
     trimul row lengths so every pair-update layer avoids repeating mask
     reductions. Passing ``enable_fp8=True`` forwards FP8 opt-in to both TriMul
     and ``PairTransition`` (even when ``use_tri_mult=False``); ``PairTransition``
-    stays on BF16 when its E4M3 variant is unavailable.
+    stays on BF16 when its E4M3 variant is unavailable. ``pair_subbatch`` caps the designs one pair-update
+    wave holds; ``None`` sizes waves from the pair track (:func:`pair_subbatch_size`).
     """
 
     def __init__(
@@ -246,10 +299,14 @@ class PairUpdateBlock(nn.Module):
         use_tri_mult: bool = True,
         trimul_bias: bool = True,
         enable_fp8: bool = False,
+        pair_subbatch: int | None = None,
     ) -> None:
         super().__init__()
         if pair_write not in ("sum", "hadamard"):
             raise ValueError(f"pair_write must be 'sum' or 'hadamard', got {pair_write!r}")
+        if pair_subbatch is not None and pair_subbatch < 1:
+            raise ValueError(f"pair_subbatch must be positive or None, got {pair_subbatch}")
+        self.pair_subbatch = pair_subbatch
         self.pair_write = pair_write
         self.pair_mask_left_aligned = pair_mask_left_aligned
         self.use_tri_mult = use_tri_mult
@@ -319,52 +376,117 @@ class PairUpdateBlock(nn.Module):
         trimul_metadata: TriangleMultiplicationMetadata,
         precomputed_masks: PrecomputedPairMasks | None = None,
         precomputed_single_masks: PrecomputedSingleMasks | None = None,
+        *,
+        inplace_pair: bool = False,
+        pair_scratch: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Inject the single track into the pair, then run triangle multiplication and the pair transition.
 
         ``precomputed_masks.value_mask`` and ``precomputed_single_masks.excluded``, when a trunk
-        computed them once, replace this block's own mask conversions.
+        computed them once, replace this block's own mask conversions. Designs are independent, so a batch
+        that :func:`pair_subbatch_size` splits runs in waves of designs that write one output, which bounds
+        the update's activations by the wave. The waves depend only on ``(B, N)``, so a CUDA graph
+        captures them as it does one pass.
+
+        Args:
+            inplace_pair: Write the pair-injection step back into ``pair`` when the caller already
+                owns mutable storage for it. Defaults to False so caller inputs stay untouched.
+            pair_scratch: Optional caller-owned scratch buffer disjoint from ``pair`` (and from the
+                allocated pair buffer) that the outgoing KF triangle multiplication may write into
+                before incoming ping-pongs back. Ignored if it overlaps ``pair`` when ``inplace_pair``
+                is False.
         """
         if torch.is_grad_enabled():
             raise RuntimeError("BioIR blocks require no_grad or inference_mode; use native blocks for gradients")
+        args = (single, pair, mask, trimul_metadata, precomputed_masks, precomputed_single_masks)
+        batch = pair.shape[0]
+        wave = pair_subbatch_size(batch, pair.shape[1], self.pair_subbatch)
+        if wave == batch:
+            return self._forward_wave(*args, inplace_pair=inplace_pair, pair_scratch=pair_scratch)
+        # Contiguous like the single-wave path's output, whatever the input's strides.
+        output = (
+            pair
+            if inplace_pair and pair.is_contiguous()
+            else torch.empty_like(pair, memory_format=torch.contiguous_format)
+        )
+        for start in range(0, batch, wave):
+            stop = min(start + wave, batch)
+            output[start:stop].copy_(self._forward_wave(*(_batch_rows(arg, batch, start, stop) for arg in args)))
+        return output
+
+    def _forward_wave(
+        self,
+        single: torch.Tensor,
+        pair: torch.Tensor,
+        mask: torch.Tensor,
+        trimul_metadata: TriangleMultiplicationMetadata,
+        precomputed_masks: PrecomputedPairMasks | None,
+        precomputed_single_masks: PrecomputedSingleMasks | None,
+        *,
+        inplace_pair: bool = False,
+        pair_scratch: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """:meth:`forward` on designs that run as one wave."""
         pair_mask = (
             precomputed_masks.pair_mask if precomputed_masks is not None else mask.unsqueeze(-1) & mask.unsqueeze(-2)
         )
         pair_mask = pair_mask.to(torch.bool)
 
-        excluded = precomputed_single_masks.excluded if precomputed_single_masks is not None else None
-        single = single.masked_fill(~mask.unsqueeze(-1) if excluded is None else excluded, 0)
+        # layer_norm_in and linear_x are row-independent, and pair_injection masks every invalid pair.
         row, column = self.linear_x(self.layer_norm_in(single)).chunk(2, dim=-1)
         pair_mask_value = precomputed_masks.value_mask if precomputed_masks is not None else None
         if pair_mask_value is None or pair_mask_value.dtype != pair.dtype:
             pair_mask_value = pair_mask.unsqueeze(-1).to(pair.dtype)
 
-        # Returns storage this update owns, so the residuals below accumulate in
-        # place without mutating the caller's pair representation.
-        pair = self.pair_injection(pair, row, column, pair_mask_value)
+        # Produces storage this update owns (fresh by default, or caller-owned when
+        # inplace_pair=True), so downstream ops ping-pong / accumulate without touching
+        # any external pair tensor.
+        buf_a = self.pair_injection(pair, row, column, pair_mask_value, inplace=inplace_pair)
+        del row, column
 
         if self.use_tri_mult:
-            if self.tri_mult_out.can_fuse_residual(pair):
-                pair = self.tri_mult_out(
-                    pair,
+            if self.tri_mult_out.can_fuse_residual(buf_a):
+                use_scratch = (
+                    pair_scratch is not None
+                    and not tensors_overlap(pair_scratch, buf_a)
+                    and (inplace_pair or not tensors_overlap(pair_scratch, pair))
+                    and not tensors_overlap(pair_scratch, pair_mask)
+                    and not tensors_overlap(pair_scratch, pair_mask_value)
+                    and self.tri_mult_out.kf_available
+                    and self.tri_mult_in.can_fuse_residual(buf_a)
+                    and self.tri_mult_in.kf_available
+                )
+                buf_b = self.tri_mult_out(
+                    buf_a,
                     pair_mask,
                     trimul_metadata=trimul_metadata,
                     residual=True,
+                    out=pair_scratch if use_scratch else None,
                 )
             else:
-                update = self.tri_mult_out(pair, pair_mask, trimul_metadata=trimul_metadata)
-                pair = self._masked_residual(pair, update, pair_mask_value)
-            if self.tri_mult_in.can_fuse_residual(pair):
-                pair = self.tri_mult_in(
-                    pair,
+                update = self.tri_mult_out(buf_a, pair_mask, trimul_metadata=trimul_metadata)
+                buf_b = self._masked_residual(buf_a, update, pair_mask_value)
+                del update
+            if self.tri_mult_in.can_fuse_residual(buf_b):
+                reuse_buf_a = self.tri_mult_in.kf_available and not tensors_overlap(buf_a, buf_b)
+                out_buf = buf_a if reuse_buf_a else None
+                if not reuse_buf_a:
+                    del buf_a
+                buf_a = self.tri_mult_in(
+                    buf_b,
                     pair_mask,
                     trimul_metadata=trimul_metadata,
                     residual=True,
+                    out=out_buf,
                 )
+                del buf_b, out_buf
             else:
-                update = self.tri_mult_in(pair, pair_mask, trimul_metadata=trimul_metadata)
-                pair = self._masked_residual(pair, update, pair_mask_value)
-        return self.transition_out(pair, mask=pair_mask_value, residual=True)
+                if not tensors_overlap(buf_a, buf_b):
+                    del buf_a
+                update = self.tri_mult_in(buf_b, pair_mask, trimul_metadata=trimul_metadata)
+                buf_a = self._masked_residual(buf_b, update, pair_mask_value)
+                del update, buf_b
+        return self.transition_out(buf_a, mask=pair_mask_value, residual=True, inplace=True)
 
 
 def with_cuda_graph(block: nn.Module, *, max_graphs: int = 1) -> CUDAGraphOptimizationTracker:

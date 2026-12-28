@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import dataclasses
+import math
 import os
 import threading
 from collections.abc import Callable, Mapping
@@ -68,6 +69,11 @@ class RFProteinaTrunkLayer(ConditionedTransformerBlock):
 class RFProteinaPairUpdate(PairUpdateBlock):
     """Compatibility name for the RFProteína pair-update block."""
 
+
+# Datacenter Hopper and Blackwell parts whose SM count leaves a small pair update room to overlap attention.
+_FORK_ATTENTION_ARCHES = frozenset({(9, 0), (10, 0), (10, 3), (10, 7)})
+# Pair rows ``B * N * N`` where the overlap pays: tuned on GB300 for one design of 120 to 280 tokens.
+_FORK_ATTENTION_PAIR_ROWS = (120 * 120, 280 * 280)
 
 # The streaming pair-bias kernel projects at most this many heads in one pass.
 _MAX_SHARED_PAIR_BIAS_HEADS = 64
@@ -255,6 +261,7 @@ class LocalLatentsTransformer(nn.Module):
                     eps=config.norm_epsilon,
                     dtype=self.dtype,
                     trimul_bias=config.trimul_bias,
+                    pair_subbatch=config.pair_subbatch,
                 )
                 if i % config.pair_update_every == 0
                 else None
@@ -405,10 +412,21 @@ class LocalLatentsTransformer(nn.Module):
         if not self.trunk_graph.captures(num_tokens=padded):
             return None
         shape = (batch, padded, padded, self.config.pair_dim)
-        return self.trunk_graph.borrowed_buffers(
-            ("initial_pair", shape, device),
-            lambda: tuple(torch.zeros(shape, device=device, dtype=self.dtype) for _ in range(2)),
-        )
+        key = ("initial_pair", shape, device)
+
+        def _allocate() -> tuple[torch.Tensor, torch.Tensor]:
+            if device.type == "cuda":
+                needed_bytes = 2 * math.prod(shape) * self.dtype.itemsize
+                free_bytes, _ = torch.cuda.mem_get_info(device)
+                cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+                if needed_bytes > free_bytes + cached_free:
+                    raise MemoryError("insufficient CUDA memory for trunk initial_pair_buffers")
+            return tuple(torch.zeros(shape, device=device, dtype=self.dtype) for _ in range(2))
+
+        try:
+            return self.trunk_graph.borrowed_buffers(key, _allocate)
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            return None
 
     def prepare_masks(self, padding_mask: torch.Tensor) -> TrunkMasks:
         """The token mask padded as the layers run it, and the masks the passes derive from it.
@@ -592,22 +610,29 @@ class LocalLatentsTransformer(nn.Module):
     def _attention_streams(
         self, single: torch.Tensor, metadata: AttentionMetadata | None
     ) -> tuple[torch.cuda.Stream | None, torch.cuda.Stream | None]:
-        """Streams for an SM103 capture where overlapping an odd layer with the pair update saves time."""
-        # On GB300 the head of the next layer overlaps a pair update at small single-design
-        # shapes. Capture the fork once; eager calls would pay its host scheduling cost on every layer.
-        if (
+        """Streams for a captured pass whose pair updates leave the GPU room to overlap the next layer's head.
+
+        A pair track of ``B * N * N`` rows within :data:`_FORK_ATTENTION_PAIR_ROWS` does not fill the GPU, so the
+        next layer's AdaLN and projections run alongside each even layer's pair update. The fork is captured once;
+        eager calls would pay its host scheduling cost on every layer.
+        """
+        batch, tokens = single.shape[:2]
+        low, high = _FORK_ATTENTION_PAIR_ROWS
+        if not (
             self._fork_attention
             and single.is_cuda
             and single.dtype == torch.bfloat16
             and metadata is None
-            and single.shape[0] == 1
-            and 120 <= single.shape[1] <= 280
-            and torch.cuda.is_current_stream_capturing()
-            and torch.cuda.get_device_capability(single.device) == (10, 3)
+            and low <= batch * tokens * tokens <= high
+            and torch.cuda.get_device_capability(single.device) in _FORK_ATTENTION_ARCHES
         ):
-            main = torch.cuda.current_stream(single.device)
-            return main, attention_projection_stream(main)
-        return None, None
+            return None, None
+        # Capture state is per device, so ask the one the pass runs on.
+        with torch.cuda.device(single.device):
+            if not torch.cuda.is_current_stream_capturing():
+                return None, None
+        main = torch.cuda.current_stream(single.device)
+        return main, attention_projection_stream(main)
 
     def trunk_step(
         self,
@@ -652,6 +677,9 @@ class LocalLatentsTransformer(nn.Module):
         if self.recycle_enabled:
             single = single_init + self.s_cycle_proj(self.s_cycle_norm(single))
         carried = pair
+        initial = carried.untyped_storage().data_ptr() == pair_init.untyped_storage().data_ptr()
+        can_overwrite_carried = self.recycle_enabled and not return_pair and not initial
+        pair_owned = False
         shared_bias_weights = self._fold_shared_pair_bias_weights()
         # The last shared projection reads the pair the pass ends with, so its row sums are the recycle's.
         sums_layer = self._shared_pair_bias_groups[-1][0] if self._recycles_pair_from_sums() else None
@@ -683,22 +711,32 @@ class LocalLatentsTransformer(nn.Module):
                 forked = False
                 if pair_bias is not None:
                     layer.mha.bias_proj = True
-            if i < len(self.pair_update_layers):
-                pair_update = self.pair_update_layers[i]
-                if pair_update is not None:
-                    if aux is not None and i % 2 == 0:
-                        aux.wait_stream(main)
-                        forked = True
-                    pair = pair_update(
-                        single,
-                        pair,
-                        padding_mask,
-                        trimul_metadata,
-                        precomputed_masks=precomputed_masks,
-                        precomputed_single_masks=precomputed_single_masks,
-                    )
+            if i >= len(self.pair_update_layers) or (pair_update := self.pair_update_layers[i]) is None:
+                continue
+            if aux is not None and i % 2 == 0:
+                aux.wait_stream(main)
+                forked = True
+            pair_scratch = (
+                carried
+                if (
+                    can_overwrite_carried
+                    and pair_owned
+                    and carried.untyped_storage().data_ptr() != pair.untyped_storage().data_ptr()
+                )
+                else None
+            )
+            pair = pair_update(
+                single,
+                pair,
+                padding_mask,
+                trimul_metadata,
+                precomputed_masks=precomputed_masks,
+                precomputed_single_masks=precomputed_single_masks,
+                inplace_pair=pair_owned,
+                pair_scratch=pair_scratch,
+            )
+            pair_owned = True
         if self.recycle_enabled and not return_pair:
-            initial = carried.untyped_storage().data_ptr() == pair_init.untyped_storage().data_ptr()
             pair = self._recycle_pair(pair, pair_init, pair_sumsq, out=None if initial else carried, active=recycles)
         if inplace_single:
             single = single_state.copy_(single)
@@ -750,14 +788,16 @@ class LocalLatentsTransformer(nn.Module):
             masks = self.prepare_masks(padding_mask)
         n_true = padding_mask.shape[-1]
         padded = self._padded_tokens(n_true)
-        pair_buffers = self.initial_pair_buffers(padding_mask.shape[0], n_true, padding_mask.device)
+        pair_buffers = (
+            self.initial_pair_buffers(padding_mask.shape[0], n_true, padding_mask.device)
+            if pair_in_buffers or pair.dtype == self.dtype
+            else None
+        )
         if pair_in_buffers:
             if pair_buffers is None or pair.data_ptr() != pair_buffers[0].data_ptr():
                 raise ValueError("pair_in_buffers needs pair to be the first of the trunk's initial-pair buffers")
             pair_init, first_pair = pair_buffers
         else:
-            if pair.dtype != self.dtype:
-                pair_buffers = None
             pair_init = _masked_pair(pair, padding_mask, padded, out=pair_buffers)
             first_pair = pair_init if pair_buffers is None else pair_buffers[1]
         # The caller's pair is only read once, by the masked init.

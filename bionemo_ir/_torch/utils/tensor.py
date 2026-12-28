@@ -18,6 +18,7 @@ from functools import partial
 
 import torch
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 
 def masked_mean(mask, value, dim, eps=1e-4):
@@ -116,3 +117,37 @@ def tree_map(fn, tree, leaf_type):
 
 
 tensor_tree_map = partial(tree_map, leaf_type=torch.Tensor)
+
+
+def _storage_span(tensor: torch.Tensor) -> tuple[int, int]:
+    """Return ``[start, end)`` byte bounds covering every addressable element of ``tensor``."""
+    base = tensor.data_ptr()
+    if tensor.is_contiguous():
+        return base, base + tensor.nbytes
+    elem = tensor.element_size()
+    lo = 0
+    hi = 0
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo += delta
+            else:
+                hi += delta
+    return base + lo * elem, base + (hi + 1) * elem
+
+
+def tensors_overlap(a: torch.Tensor, b: torch.Tensor | None) -> bool:
+    """Whether ``a`` and ``b`` share any addressable storage bytes on the same device.
+
+    Args:
+        a: First tensor to test for storage overlap.
+        b: Second tensor to test against ``a``, or ``None`` (which never overlaps).
+    """
+    if b is None or a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    if isinstance(a, FakeTensor) or isinstance(b, FakeTensor) or a.device.type == "meta":
+        return True
+    a_start, a_end = _storage_span(a)
+    b_start, b_end = _storage_span(b)
+    return a_start < b_end and b_start < a_end

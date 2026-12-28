@@ -28,6 +28,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from bionemo_ir._torch.layers.linear import Linear, WeightMode, WeightsLoadingConfig
 from bionemo_ir._torch.utils import CHUNK_REGISTRY, TRIANGLE_ATTENTION, ChunkPolicy
 from bionemo_ir._torch.utils.common import defer_weight_fold, defer_weight_folds
+from bionemo_ir._torch.utils.tensor import tensors_overlap
 from bionemo_ir.dsl_kernels.triton.fused_layer_norm_transpose import layer_norm_transpose
 from bionemo_ir.dsl_kernels.triton.ln_pair_bias import LNPairBias
 from bionemo_ir.logger import logger
@@ -334,6 +335,28 @@ def _refold_after_load_state_dict(node: "TriangleMultiplicationNode", *args: obj
     node.post_load_weights()
 
 
+def _usable_kf_out(
+    out: torch.Tensor | None,
+    x: torch.Tensor,
+    *operands: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Return ``out`` if K3 can write into it safely without aliasing ``x`` or ``operands``."""
+    if (
+        out is None
+        or torch.is_grad_enabled()
+        or out.shape != x.shape
+        or out.dtype != x.dtype
+        or out.device != x.device
+        or not out.is_contiguous()
+        or isinstance(out, FakeTensor)
+        or out.data_ptr() % 16 != 0
+    ):
+        return None
+    if any(tensors_overlap(out, tensor) for tensor in (x, *operands)):
+        return None
+    return out
+
+
 class _KFFolds(NamedTuple):
     """Weights from one load on one device. Invalidate both input precisions together."""
 
@@ -622,6 +645,7 @@ class TriangleMultiplicationNode(nn.Module):
         mask: torch.Tensor,
         trimul_metadata: TriangleMultiplicationMetadata,
         residual: bool,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Run the KF chain K1 -> K2 -> K3, or return ``None`` for the regular path.
 
@@ -629,7 +653,11 @@ class TriangleMultiplicationNode(nn.Module):
         padding guarantees. Both K1 and the residual epilogue read original
         (b, i) rows. Only K2 changes the contraction direction.
         """
-        if not x.is_cuda or isinstance(x, FakeTensor):
+        if (
+            not x.is_cuda
+            or isinstance(x, FakeTensor)
+            or (torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in self.parameters())))
+        ):
             return None
         self._bind_device_ops(x.get_device())
         if self._kf_ops is None:
@@ -663,7 +691,20 @@ class TriangleMultiplicationNode(nn.Module):
         a, b, stats = k1._run_selected(x, seqlen, fold, self.eps, launch)
         pitched = a.stride(2) != n and k3.reads_pitch(n, residual)
         prod = k2._run_selected(a, b, tile, pitched, fold.prod_scale)
-        return k3._run_selected(prod, x, folds.output, stats, self.eps, k3.select(n), seqlen if residual else None)
+        del a, b
+        k3_seqlen = seqlen if residual else None
+        output_fold = folds.output
+        fold_tensors: tuple[torch.Tensor | None, ...] = (
+            getattr(output_fold, "w_out", None),
+            getattr(output_fold, "w_gate", None),
+            getattr(output_fold, "vec", None),
+            getattr(output_fold, "e4m3_w_out", None),
+            getattr(output_fold, "e4m3_w_gate", None),
+            getattr(output_fold, "e4m3_vec", None),
+            *(getattr(output_fold, "centred", None) or ()),
+        )
+        kf_out = _usable_kf_out(out, x, k3_seqlen, stats, prod, *fold_tensors)
+        return k3._run_selected(prod, x, output_fold, stats, self.eps, k3.select(n), k3_seqlen, out=kf_out)
 
     def _einsum_compute(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         if self.multiplication_type == TriangleMultiplicationNodeType.OUTGOING:
@@ -851,6 +892,7 @@ class TriangleMultiplicationNode(nn.Module):
         trimul_metadata: TriangleMultiplicationMetadata,
         *,
         residual: bool = False,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -858,10 +900,12 @@ class TriangleMultiplicationNode(nn.Module):
             mask: pair mask ``[B, I, J]`` (1 = valid, 0 = padded).
             trimul_metadata: precomputed token padding and row lengths.
             residual: fuse ``x + update`` and the output mask when supported.
+            out: optional contiguous output buffer shaped like ``x`` for the KF
+                chain when gradients are disabled and ``out`` is disjoint from ``x``.
         """
         switch_device = x.is_cuda and not isinstance(x, FakeTensor) and x.get_device() != torch.cuda.current_device()
         with torch.cuda.device(x.device) if switch_device else nullcontext():
-            kf_output = self._kf_forward_if_supported(x, mask, trimul_metadata, residual)
+            kf_output = self._kf_forward_if_supported(x, mask, trimul_metadata, residual, out)
             if kf_output is not None:
                 return kf_output
             return self._forward_impl(x, mask, trimul_metadata=trimul_metadata, residual=residual)

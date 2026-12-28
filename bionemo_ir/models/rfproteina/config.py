@@ -15,6 +15,7 @@
 
 from typing import Literal
 
+import torch
 from pydantic import BaseModel, Field, model_validator
 
 from bionemo_ir._torch.graph_optimization.config import CUDAGraphOptimizationConfig, NamedDimTies
@@ -23,16 +24,36 @@ from bionemo_ir._torch.modules.rfproteina.groups import GROUP_KEYS
 from bionemo_ir.configs import BaseConfig, TrunkPadSpec
 from bionemo_ir.hubs.support_matrix import GenerativeSupportMatrix as SupMat
 
-#: Tokens the captured trunk step accepts; a longer request runs the trunk eagerly.
+#: Tokens the captured trunk step accepts on a device under 64 GiB or without CUDA; see :func:`trunk_graph_max_tokens`.
 TRUNK_GRAPH_MAX_TOKENS = 511
 
 
-def trunk_graph_config(max_tokens: int = TRUNK_GRAPH_MAX_TOKENS) -> CUDAGraphOptimizationConfig:
+def trunk_graph_max_tokens(device: torch.device | int | None = None) -> int:
+    """Tokens the captured trunk step accepts: 1024 on a device with at least 64 GiB, else ``TRUNK_GRAPH_MAX_TOKENS``.
+
+    Longer requests run the trunk eagerly. A captured shape keeps its graph and two initial-pair buffers
+    (``LocalLatentsTransformer.initial_pair_buffers``) resident, 1.5 GiB per design at 1024 tokens in BF16.
+
+    Args:
+        device: CUDA device to size for; ``None`` is the current device.
+    """
+    if not torch.cuda.is_available():
+        return TRUNK_GRAPH_MAX_TOKENS
+    if isinstance(device, torch.device) and device.type != "cuda":
+        return TRUNK_GRAPH_MAX_TOKENS
+    if device is None:
+        device = torch.cuda.current_device()
+    large = torch.cuda.get_device_properties(device).total_memory >= 64 << 30
+    return 1024 if large else TRUNK_GRAPH_MAX_TOKENS
+
+
+def trunk_graph_config(max_tokens: int | None = None) -> CUDAGraphOptimizationConfig:
     """Exact policy for one trunk recycle step.
 
     The step is what repeats, within a denoising step and across them, so a shape captures once
     and recycle depth never reaches the cache key. Exact keying with no padded dims: padding the
     token axes here would undo the trunk's own 8-alignment and its fused TriMul residual.
+    ``max_tokens`` defaults to :func:`trunk_graph_max_tokens`.
     """
     config = exact_graph_config(
         named_dims=(
@@ -46,7 +67,7 @@ def trunk_graph_config(max_tokens: int = TRUNK_GRAPH_MAX_TOKENS) -> CUDAGraphOpt
                 ),
             ),
         ),
-        max_tokens=max_tokens,
+        max_tokens=trunk_graph_max_tokens() if max_tokens is None else max_tokens,
         repeated=True,
         static_args=("metadata", "return_pair", "prepare_condition", "inplace_single"),
         workspace_kwargs=("buffers",),
@@ -229,6 +250,11 @@ class RFProteinaTrunkConfig(BaseConfig):
     pairwise_attention_backend: str = "SDPA"
     mask_inf: float = 1e4
     trimul_high_precision: bool = False
+    #: Most designs one pair update runs at once; ``None`` splits only a pair track over
+    #: ``blocks.PAIR_SUBBATCH_MAX_ROWS`` pair rows. Waves bound activation memory and are numerically
+    #: equivalent, not bit-identical: cuBLAS may pick another GEMM algorithm, and so another reduction order, for a
+    #: wave's smaller batch, which moves an output by a BF16 ulp or two. A single design never splits.
+    pair_subbatch: int | None = Field(default=None, ge=1)
     dtype: str = "bfloat16"
 
     @model_validator(mode="after")

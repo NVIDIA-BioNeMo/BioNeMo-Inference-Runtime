@@ -90,7 +90,8 @@ def test_mask_and_permutation_contract(kind: str) -> None:
         block(*inputs)
 
 
-def test_pair_block_zeroes_nonfinite_masked_inputs() -> None:
+@pytest.mark.parametrize("pair_write", ["sum", "hadamard"])
+def test_pair_block_zeroes_nonfinite_masked_inputs(pair_write: str) -> None:
     torch.manual_seed(18)
     block = PairUpdateBlock(
         0,
@@ -102,22 +103,65 @@ def test_pair_block_zeroes_nonfinite_masked_inputs() -> None:
         False,
         1e-5,
         torch.bfloat16,
+        pair_write=pair_write,
         use_tri_mult=False,
     ).cuda()
     init_module_weights(block)
+    single = torch.randn(1, 7, 128, device="cuda", dtype=torch.bfloat16)
     pair = torch.randn(1, 7, 7, 16, device="cuda", dtype=torch.bfloat16)
     token_mask = torch.tensor([[1, 0, 1, 0, 1, 1, 0]], device="cuda", dtype=torch.bool)
     pair_mask = token_mask[:, :, None] & token_mask[:, None, :]
+    single_clean = single.masked_fill(~token_mask.unsqueeze(-1), 0)
+    pair_clean = pair.masked_fill(~pair_mask.unsqueeze(-1), 0)
+    single[~token_mask] = float("nan")
+    single[0, 1] = float("inf")
+    single[0, 3] = float("-inf")
     pair[~pair_mask] = float("nan")
+    metadata = precompute_trimul_metadata(pair, None, None)
     with torch.no_grad():
-        output = block(
-            torch.randn(1, 7, 128, device="cuda", dtype=torch.bfloat16),
-            pair,
-            token_mask,
-            precompute_trimul_metadata(pair, None, None),
+        output = block(single, pair, token_mask, metadata)
+        expected = block(single_clean, pair_clean, token_mask, metadata)
+        # FP64 eager oracle on valid single-to-pair injection + transition.
+        single_64 = single_clean.double()
+        pair_64 = pair_clean.double()
+        ln_64 = torch.nn.functional.layer_norm(
+            single_64,
+            (128,),
+            block.layer_norm_in.weight.double(),
+            block.layer_norm_in.bias.double(),
+            block.layer_norm_in.eps,
         )
+        row_64, col_64 = torch.nn.functional.linear(ln_64, block.linear_x.weight.double()).chunk(2, dim=-1)
+        inj_64 = (
+            pair_64 + row_64.unsqueeze(1) + col_64.unsqueeze(2)
+            if pair_write == "sum"
+            else pair_64 + row_64.unsqueeze(1) * col_64.unsqueeze(2)
+        )
+        inj_64 = inj_64.masked_fill(~pair_mask.unsqueeze(-1), 0)
+        z_ln = torch.nn.functional.layer_norm(
+            inj_64,
+            (16,),
+            block.transition_out.layer_norm.weight.double(),
+            block.transition_out.layer_norm.bias.double(),
+            block.transition_out.layer_norm.eps,
+        )
+        h_64 = torch.relu(
+            torch.nn.functional.linear(
+                z_ln,
+                block.transition_out.linear_1.weight.double(),
+                block.transition_out.linear_1.bias.double() if block.transition_out.linear_1.bias is not None else None,
+            )
+        )
+        upd_64 = torch.nn.functional.linear(
+            h_64,
+            block.transition_out.linear_2.weight.double(),
+            block.transition_out.linear_2.bias.double() if block.transition_out.linear_2.bias is not None else None,
+        )
+        oracle_64 = (inj_64 + upd_64).masked_fill(~pair_mask.unsqueeze(-1), 0)
     assert torch.isfinite(output).all()
     assert torch.count_nonzero(output[~pair_mask]) == 0
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    torch.testing.assert_close(output.double(), oracle_64, atol=2e-2, rtol=2e-2)
 
 
 def test_pair_block_reuses_precomputed_masks() -> None:
@@ -235,4 +279,39 @@ def test_graph_replay_refreshes_masks(backend: str, batch_size: int) -> None:
     torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
     torch.testing.assert_close(previous, saved, atol=0, rtol=0)
     assert torch.count_nonzero(actual[~inputs[-1]]) == 0
+    graph.reset()
+
+
+@pytest.mark.parametrize("pair_write", ["sum", "hadamard"])
+def test_pair_block_graph_replay_and_empty_shapes(pair_write: str) -> None:
+    torch.manual_seed(31)
+    block = PairUpdateBlock(
+        0, 128, 32, 32, 2, False, False, 1e-5, torch.bfloat16, pair_write=pair_write, use_tri_mult=False
+    ).cuda()
+    init_module_weights(block)
+    graph = with_cuda_graph(block).eval()
+    single = torch.randn(2, 8, 128, device="cuda", dtype=torch.bfloat16)
+    pair = torch.randn(2, 8, 8, 32, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones(2, 8, device="cuda", dtype=torch.bool)
+    metadata = precompute_trimul_metadata(pair, None, None)
+    with torch.inference_mode():
+        for _ in range(8):
+            graph(single, pair, mask, metadata)
+        assert not graph.fallback_to_eager_by_key
+        assert any(state.graph is not None for state in graph.graph_state_by_key.values())
+        mask[0, -2:] = False
+        mask[1, :] = False
+        single[~mask] = float("nan")
+        actual = graph(single, pair, mask, metadata)
+        expected = block(single, pair, mask, metadata)
+        for batch, tokens in ((0, 8), (2, 0), (0, 0)):
+            s_empty = torch.empty(batch, tokens, 128, device="cuda", dtype=torch.bfloat16)
+            p_empty = torch.empty(batch, tokens, tokens, 32, device="cuda", dtype=torch.bfloat16)
+            m_empty = torch.empty(batch, tokens, device="cuda", dtype=torch.bool)
+            out_empty = block(s_empty, p_empty, m_empty, precompute_trimul_metadata(p_empty, None, None))
+            assert out_empty.shape == (batch, tokens, tokens, 32)
+    pair_mask = mask[:, :, None] & mask[:, None, :]
+    torch.testing.assert_close(actual, expected, atol=5e-3, rtol=5e-3)
+    assert torch.isfinite(actual).all()
+    assert torch.count_nonzero(actual[~pair_mask]) == 0
     graph.reset()

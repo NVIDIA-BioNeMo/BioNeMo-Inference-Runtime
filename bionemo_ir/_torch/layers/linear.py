@@ -144,55 +144,20 @@ class Linear(nn.Module):
         if weight_mode == WeightMode.VANILLA:
             assert len(weights) == 1
 
-            weight = load_weight(weights[0]["weight"], device)
-            copy(self.weight, weight)
-
+            copy(self.weight, load_weight(weights[0]["weight"], device))
             if self.bias is not None:
-                bias = load_weight(weights[0]["bias"], device)
-                copy(self.bias, bias)
-        elif weight_mode == WeightMode.FUSED_QKV_LINEAR:
-            assert len(weights) == 3
-
-            q_weight = load_weight(weights[0]["weight"], device)
-            k_weight = load_weight(weights[1]["weight"], device)
-            v_weight = load_weight(weights[2]["weight"], device)
-
-            fused_weight = torch.cat((q_weight, k_weight, v_weight))
-
-            copy(self.weight, fused_weight)
-
+                copy(self.bias, load_weight(weights[0]["bias"], device))
+        elif weight_mode in (WeightMode.FUSED_QKV_LINEAR, WeightMode.FUSED_KV_LINEAR):
+            count = 3 if weight_mode == WeightMode.FUSED_QKV_LINEAR else 2
+            assert len(weights) == count
+            copy(self.weight, torch.cat([load_weight(part["weight"], device) for part in weights]))
             if self.bias is not None:
-                q_bias = load_weight(weights[0]["bias"], device)
-                k_bias = load_weight(weights[1]["bias"], device)
-                v_bias = load_weight(weights[2]["bias"], device)
-                copy(self.bias, torch.cat((q_bias, k_bias, v_bias)))
-        elif weight_mode == WeightMode.FUSED_KV_LINEAR:
-            assert len(weights) == 2
-
-            k_weight = load_weight(weights[0]["weight"], device)
-            v_weight = load_weight(weights[1]["weight"], device)
-
-            fused_weight = torch.cat((k_weight, v_weight))
-
-            copy(self.weight, fused_weight)
-
-            if self.bias is not None:
-                k_bias = load_weight(weights[0]["bias"], device)
-                v_bias = load_weight(weights[1]["bias"], device)
-                copy(self.bias, torch.cat((k_bias, v_bias)))
+                copy(self.bias, torch.cat([load_weight(part["bias"], device) for part in weights]))
         elif weight_mode == WeightMode.FUSED_ALL_LINEAR_LAST_DIM:
-            fused_weight = []
-            for weight_index in range(len(weights)):
-                weight = load_weight(weights[weight_index]["weight"], device)
-                fused_weight.append(weight)
+            fused_weight = [load_weight(part["weight"], device) for part in weights]
             copy(self.weight, torch.cat(fused_weight, dim=-1))
-
             if self.bias is not None:
-                fused_bias = []
-                for bias_index in range(len(weights)):
-                    bias = load_weight(weights[bias_index]["bias"], device)
-                    fused_bias.append(bias.unsqueeze(-1))
-
+                fused_bias = [load_weight(part["bias"], device).unsqueeze(-1) for part in weights]
                 copy(self.bias, torch.sum(torch.cat(fused_bias, dim=-1), dim=-1))
         elif weight_mode == WeightMode.FUSED_SEGMENTS_LINEAR:
             segment_sizes = self.weights_loading_config.segment_sizes

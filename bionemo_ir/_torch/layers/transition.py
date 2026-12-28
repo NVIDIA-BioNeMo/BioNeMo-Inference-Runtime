@@ -42,6 +42,7 @@ from bionemo_ir._torch.layers.linear import Linear, WeightMode, WeightsLoadingCo
 from bionemo_ir._torch.layers.normalization import AdaLN, AdaLNNormType, FusedLayerNorm
 from bionemo_ir._torch.utils import ChunkPolicy, chunk_apply, iter_chunks
 from bionemo_ir._torch.utils.common import defer_weight_fold
+from bionemo_ir._torch.utils.tensor import tensors_overlap
 from bionemo_ir.dsl_kernels.triton.fused_swiglu import FusedSwiGLU
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
 
@@ -57,6 +58,39 @@ def _get_silu_projection_op(dtype: torch.dtype | None, K: int, N: int):
 def _refold_after_load_state_dict(layer: "_LayerNormFusedPath", *args: object) -> None:
     """Refold the weights ``load_state_dict`` loaded, as ``recursive_calling_load_weights`` does through the layer."""
     layer.post_load_weights()
+
+
+def _align_mask_for_chunking(x: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor | None:
+    """Align ``mask`` to ``x``'s trailing axes via zero-copy views so chunking slices matching extents."""
+    if mask is None or mask.ndim >= x.ndim:
+        return mask
+    if mask.ndim == x.ndim - 1:
+        mask = mask.unsqueeze(-1)
+    if mask.ndim < x.ndim:
+        mask = mask.reshape(*((1,) * (x.ndim - mask.ndim)), *mask.shape)
+    return mask
+
+
+def _chunk_inplace(
+    x: torch.Tensor,
+    aligned_mask: torch.Tensor | None,
+    dim: int,
+    chunk_size: int,
+    slice_fn: Callable[[torch.Tensor, torch.Tensor | None], torch.Tensor],
+) -> torch.Tensor:
+    """Apply ``slice_fn`` over chunks of ``x`` along ``dim``, writing each result back in-place."""
+    mask_dim = None
+    if aligned_mask is not None:
+        candidate = aligned_mask.ndim + (dim - x.ndim)
+        if aligned_mask.shape[candidate] == x.shape[dim]:
+            mask_dim = candidate
+    for start, length in iter_chunks(x.shape[dim], chunk_size):
+        part = x.narrow(dim, start, length)
+        part_mask = aligned_mask if mask_dim is None else aligned_mask.narrow(mask_dim, start, length)
+        updated = slice_fn(part, part_mask)
+        if updated is not part:
+            part.copy_(updated)
+    return x
 
 
 def _row_mask(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor | None:
@@ -204,7 +238,9 @@ class _LayerNormFusedPath:
         With ``residual`` and ``inplace`` the kernel writes the sum into ``x``.
         """
         op = self._w_norm_op
-        if op is None:
+        if op is None or (
+            torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in self.parameters()))
+        ):
             return None
         row_mask = None if mask is None else _row_mask(x, mask)
         if (mask is not None and row_mask is None) or not op.accepts(x, row_mask):
@@ -220,7 +256,13 @@ class _LayerNormFusedPath:
             # A fold under graph capture is filled only when the graph replays: this call uses it, later ones refold.
             if not torch.cuda.is_current_stream_capturing():
                 self._w_norm_pack, self._w_norm_state = pack, state
-        return op.launch(x, row_mask, pack, parts[0].eps, residual=residual, out=x if residual and inplace else None)
+        out = x if residual and inplace and not torch.is_grad_enabled() else None
+        if out is not None and any(
+            tensors_overlap(out, operand)
+            for operand in (row_mask, getattr(pack, "image", None), getattr(pack, "vec", None))
+        ):
+            out = None
+        return op.launch(x, row_mask, pack, parts[0].eps, residual=residual, out=out)
 
 
 class Transition(_LayerNormFusedPath, nn.Module):
@@ -310,20 +352,25 @@ class Transition(_LayerNormFusedPath, nn.Module):
         policy = self.auto_chunk_policy
         if policy is None or not policy.should_chunk(x):
             return self._forward_slice(x, mask, residual=residual, inplace=inplace)
+        dim = policy.dim if policy.dim >= 0 else x.ndim + policy.dim
+        aligned_mask = _align_mask_for_chunking(x, mask)
         if residual and inplace:
             # Write each slice back directly; chunk_apply would allocate another full output.
-            for start, length in iter_chunks(x.shape[policy.dim], policy.chunk_size):
-                part = x.narrow(policy.dim, start, length)
-                part_mask = mask
-                if mask is not None and mask.ndim > policy.dim and mask.shape[policy.dim] == x.shape[policy.dim]:
-                    part_mask = mask.narrow(policy.dim, start, length)
-                self._forward_slice(part, part_mask, residual=True, inplace=True)
-            return x
+            return _chunk_inplace(
+                x,
+                aligned_mask,
+                dim,
+                policy.chunk_size,
+                lambda part, part_mask: self._forward_slice(part, part_mask, residual=True, inplace=True),
+            )
+        chunk_policy = policy if policy.dim < 0 else policy.replace(dim=dim - x.ndim)
         if self._fused_mlp_ops.get((mask is not None, residual)) is None:
             # Keep one full residual add when every slice stays unfused.
-            update = chunk_apply(self._forward_impl, x, mask, policy=policy)
+            update = chunk_apply(self._forward_impl, x, aligned_mask, policy=chunk_policy)
             return x + update if residual else update
-        return chunk_apply(self._forward_slice, x, mask, policy=policy, residual=residual, inplace=inplace)
+        return chunk_apply(
+            self._forward_slice, x, aligned_mask, policy=chunk_policy, residual=residual, inplace=inplace
+        )
 
     def _forward_slice(
         self, x: torch.Tensor, mask: torch.Tensor | None, *, residual: bool, inplace: bool
@@ -618,18 +665,39 @@ class _ReluTransition(_LayerNormFusedPath, nn.Module):
     def _w_norm_parts(self) -> tuple[nn.LayerNorm, Linear, Linear]:
         return self.layer_norm, self.linear_1, self.linear_2
 
-    def _forward_fused(self, x: torch.Tensor, mask: torch.Tensor | None, *, residual: bool) -> torch.Tensor | None:
+    def _forward_fused(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None,
+        *,
+        residual: bool,
+        inplace: bool = False,
+    ) -> torch.Tensor | None:
         """LayerNorm, then one ``transition_mlp`` kernel for both linears, the mask and any residual; ``None`` if
         declined.
 
         The hidden activation stays on chip, which saves most of the layer's DRAM traffic. The op takes masked calls
         only.
         """
+        if torch.is_grad_enabled() and (x.requires_grad or any(p.requires_grad for p in self.parameters())):
+            return None
         op = self._fused_mlp_ops[residual]
         weights = (self.linear_1.weight, self.linear_1.bias, self.linear_2.weight, self.linear_2.bias)
         if op is None or mask is None or not op.accepts(x, mask, *weights):
             return None
-        return op(self.layer_norm(x), *weights, x if residual else None, mask)
+        normed = self.layer_norm(x)
+        if not residual:
+            return op(normed, *weights, None, mask)
+        if (
+            inplace
+            and not torch.is_grad_enabled()
+            and x.is_contiguous()
+            and not any(tensors_overlap(x, operand) for operand in (normed, mask, *weights))
+        ):
+            output = op(normed, *weights, x, mask, out=x)
+            if output is not None:
+                return output
+        return op(normed, *weights, x, mask, out=None)
 
 
 class PairTransition(_ReluTransition):
@@ -670,20 +738,80 @@ class PairTransition(_ReluTransition):
         self.c_z = c_z
         self.auto_chunk_policy = auto_chunk_policy
 
-    def forward(self, z: torch.Tensor, mask: torch.Tensor | None = None, *, residual: bool = False):
-        output = self._forward_w_norm(z, mask, residual=residual)
-        if output is not None:
-            return output
-        if self.auto_chunk_policy is not None and self.auto_chunk_policy.should_chunk(z):
-            return chunk_apply(self._forward_slice, z, mask, policy=self.auto_chunk_policy, residual=residual)
-        return self._forward_slice(z, mask, residual=residual)
+    def _chunk_inplace_safe(self, z: torch.Tensor, mask: torch.Tensor | None) -> bool:
+        """Whether chunked residual updates can overwrite ``z`` slice by slice without changing shape or dtype."""
+        if not z.is_contiguous():
+            return False
+        compute_dtype = (
+            torch.get_autocast_dtype(z.device.type)
+            if torch.is_autocast_enabled(z.device.type)
+            else (
+                self.linear_2.weight.dtype
+                if self.linear_2._weights_created
+                else (self.dtype or torch.get_default_dtype())
+            )
+        )
+        if z.dtype != compute_dtype:
+            return False
+        if mask is None:
+            return True
+        if tensors_overlap(z, mask):
+            return False
+        mask_shape = (*mask.shape, 1) if mask.ndim == z.ndim - 1 else tuple(mask.shape)
+        try:
+            return torch.broadcast_shapes(z.shape, mask_shape) == z.shape
+        except RuntimeError:
+            return False
 
-    def _forward_slice(self, z: torch.Tensor, mask: torch.Tensor | None, *, residual: bool) -> torch.Tensor:
-        """Run a dense slice through the fused kernel, or ordinary linears when it declines."""
-        output = self._forward_fused(z, mask, residual=residual)
+    def forward(
+        self,
+        z: torch.Tensor,
+        mask: torch.Tensor | None = None,
+        *,
+        residual: bool = False,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        """The masked MLP update, or ``z`` plus it when ``residual`` is set.
+
+        Args:
+            z: Pair activation tensor of shape ``[..., c_z]``.
+            mask: Optional validity mask broadcastable to ``z``.
+            residual: When ``True``, add the masked transition update to ``z``.
+            inplace: With ``residual`` (and when gradients are disabled), write the sum into ``z`` when ``z`` is
+                contiguous and neither the mask nor dtype promotion changes ``z``'s shape or dtype.
+        """
+        can_inplace = inplace and not torch.is_grad_enabled()
+        output = self._forward_w_norm(z, mask, residual=residual, inplace=can_inplace)
         if output is not None:
             return output
-        return self._forward_impl(z, mask, residual=residual)
+        policy = self.auto_chunk_policy
+        if policy is None or not policy.should_chunk(z):
+            return self._forward_slice(z, mask, residual=residual, inplace=can_inplace)
+        dim = policy.dim if policy.dim >= 0 else z.ndim + policy.dim
+        aligned_mask = _align_mask_for_chunking(z, mask)
+        if residual and can_inplace and self._chunk_inplace_safe(z, aligned_mask):
+            # Write each slice back directly; chunk_apply would allocate another full output.
+            return _chunk_inplace(
+                z,
+                aligned_mask,
+                dim,
+                policy.chunk_size,
+                lambda part, part_mask: self._forward_slice(part, part_mask, residual=True, inplace=True),
+            )
+        chunk_policy = policy if policy.dim < 0 else policy.replace(dim=dim - z.ndim)
+        return chunk_apply(self._forward_slice, z, aligned_mask, policy=chunk_policy, residual=residual, inplace=False)
+
+    def _forward_slice(
+        self,
+        z: torch.Tensor,
+        mask: torch.Tensor | None,
+        *,
+        residual: bool,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        """Run a dense slice through the fused kernel, or ordinary linears when it declines."""
+        output = self._forward_fused(z, mask, residual=residual, inplace=inplace)
+        return output if output is not None else self._forward_impl(z, mask, residual=residual, inplace=inplace)
 
     def _forward_impl(
         self,
@@ -691,22 +819,34 @@ class PairTransition(_ReluTransition):
         mask: torch.Tensor | None,
         *,
         residual: bool = False,
+        inplace: bool = False,
     ) -> torch.Tensor:
         old_z = z
+        no_grad = not torch.is_grad_enabled()
         # [*, N_res, N_res, C_z]
         z = self.layer_norm(z)
 
         # [*, N_res, N_res, C_hidden]
         z = self.linear_1(z)
-        z = self.relu(z)
+        z = z.relu_() if no_grad else self.relu(z)
 
         # [*, N_res, N_res, C_z]
         z = self.linear_2(z)
         if mask is not None:
             if mask.ndim == z.ndim - 1:
                 mask = mask.unsqueeze(-1)
-            z = z * mask.to(dtype=z.dtype)
+            mask_value = mask.to(dtype=z.dtype)
+            mask_fits = mask_value.ndim == 0 or (
+                mask_value.ndim <= z.ndim
+                and all(m in (1, s) for m, s in zip(mask_value.shape, z.shape[-mask_value.ndim :], strict=True))
+            )
+            if no_grad and mask_fits:
+                z.mul_(mask_value)
+            else:
+                z = z * mask_value
         if residual:
+            if inplace and no_grad and old_z.is_contiguous() and z.shape == old_z.shape and z.dtype == old_z.dtype:
+                return old_z.add_(z)
             z = z + old_z
 
         return z
@@ -751,6 +891,4 @@ class MSATransition(_ReluTransition):
         m = self.linear_1(m)
         m = self.relu(m)
         m = self.linear_2(m)
-        m = m * mask
-
-        return m
+        return m * mask

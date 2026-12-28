@@ -367,20 +367,17 @@ class HighPrecisionLayerNorm(nn.Module):
     ):
         del dtype  # params are always fp32; ``out_dtype`` controls the cast
         super().__init__()
-        if isinstance(normalized_shape, int):
-            normalized_shape = (normalized_shape,)
-        self.normalized_shape = tuple(normalized_shape)
+        self.normalized_shape = (normalized_shape,) if isinstance(normalized_shape, int) else tuple(normalized_shape)
         self.eps = eps
         self.elementwise_affine = elementwise_affine
         self.out_dtype = out_dtype
         if elementwise_affine:
             self.weight = nn.Parameter(torch.ones(self.normalized_shape, device=device, dtype=torch.float32))
-            if bias:
-                self.bias = nn.Parameter(torch.zeros(self.normalized_shape, device=device, dtype=torch.float32))
-            else:
-                self.register_parameter("bias", None)
         else:
             self.register_parameter("weight", None)
+        if elementwise_affine and bias:
+            self.bias = nn.Parameter(torch.zeros(self.normalized_shape, device=device, dtype=torch.float32))
+        else:
             self.register_parameter("bias", None)
 
     @classmethod

@@ -228,9 +228,9 @@ def test_pair_injection_tile_heuristic_minimizes_idle_lanes(pair_dim: int) -> No
         assert triton.cdiv(pair_dim, picked) == 1
 
 
-@pytest.mark.parametrize("sm_version", [100, 103])
+@pytest.mark.parametrize("sm_version", [100, 103, 107])
 def test_pair_injection_uses_exact_sm_tuning(sm_version: int) -> None:
-    """Released Blackwell architectures use their measured C=384 constants."""
+    """Released Blackwell and Rubin architectures use their measured C=384 constants."""
     config = _pick_launch_config(pair_dim=384, sm_version=sm_version)
     assert config == (32, 128, 4, 3)
 
@@ -244,7 +244,7 @@ def test_pair_injection_preserves_sm90_defaults() -> None:
     assert config.num_stages is None
 
 
-@pytest.mark.parametrize("sm_version", [80, 89, 90, 107, 120, 121, 999])
+@pytest.mark.parametrize("sm_version", [80, 89, 90, 120, 121, 999])
 @pytest.mark.parametrize("pair_dim", [128, 196, 384, 512])
 def test_pair_injection_untuned_sms_preserve_defaults(sm_version: int, pair_dim: int) -> None:
     """Every architecture outside the exact table retains the prior defaults."""
@@ -255,10 +255,10 @@ def test_pair_injection_untuned_sms_preserve_defaults(sm_version: int, pair_dim:
     assert config.num_stages is None
 
 
-@pytest.mark.parametrize("sm_version", [100, 103])
+@pytest.mark.parametrize("sm_version", [100, 103, 107])
 @pytest.mark.parametrize("pair_dim", [128, 196, 512])
 def test_pair_injection_untuned_widths_preserve_defaults(sm_version: int, pair_dim: int) -> None:
-    """Blackwell tuning applies only to the measured C=384 width."""
+    """Blackwell and Rubin tuning applies only to the measured C=384 width."""
     config = _pick_launch_config(pair_dim=pair_dim, sm_version=sm_version)
     assert config.block_j == _BLOCK_J_DEFAULT
     assert config.block_d == _pick_block_d(pair_dim)
@@ -643,8 +643,8 @@ def test_tuned_pair_injection_matches_old_config_and_eager_bytes(
 ) -> None:
     """The C=384 table entry executes without changing any output byte."""
     major, minor = torch.cuda.get_device_capability()
-    if major * 10 + minor not in (100, 103):
-        pytest.skip("the tuned launch requires SM100 or SM103")
+    if major * 10 + minor not in (100, 103, 107):
+        pytest.skip("the tuned launch requires SM100, SM103, or SM107")
 
     torch.manual_seed(43)
     operands = _injection_operands(1, tokens, 384, dtype)
@@ -747,3 +747,85 @@ def test_fused_masked_residual_declines_operands_it_cannot_address() -> None:
     assert fused_masked_residual(pair, update[..., ::2], mask[..., :1]) is None
     assert fused_masked_residual(pair, update, mask.to(torch.float32)) is None
     assert fused_masked_residual(pair.cpu(), update.cpu(), mask.cpu()) is None
+
+
+@pytest.mark.parametrize("shape", [(0, 8, 32), (2, 0, 32), (0, 0, 32)])
+@pytest.mark.parametrize("hadamard", [False, True])
+def test_pair_injection_and_masked_residual_empty_shapes(shape: tuple[int, int, int], hadamard: bool) -> None:
+    """Zero-batch and zero-token tensors return empty outputs without launching zero-grid kernels."""
+    batch, tokens, pair_dim = shape
+    dtype = torch.bfloat16
+    pair = torch.empty(batch, tokens, tokens, pair_dim, device="cuda", dtype=dtype)
+    row = torch.empty(batch, tokens, pair_dim, device="cuda", dtype=dtype)
+    column = torch.empty(batch, tokens, pair_dim, device="cuda", dtype=dtype)
+    mask = torch.empty(batch, tokens, tokens, 1, device="cuda", dtype=dtype)
+
+    out_cls = FusedPairInjection(pair_dim=pair_dim, hadamard=hadamard, dtype=dtype)(pair, row, column, mask)
+    out_fn = fused_pair_injection(pair, row, column, mask, hadamard=hadamard)
+    out_mod = PairInjection(pair_dim=pair_dim, pair_write="hadamard" if hadamard else "sum", dtype=dtype)(
+        pair, row, column, mask
+    )
+    out_res = fused_masked_residual(pair.clone(), pair.clone(), mask)
+
+    for out in (out_cls, out_fn, out_mod, out_res):
+        assert out is not None
+        assert out.shape == (batch, tokens, tokens, pair_dim)
+        assert out.dtype == dtype
+
+
+@pytest.mark.parametrize("shape", [(0, 8, 384), (2, 0, 384)])
+def test_pair_injection_empty_shapes_skip_driver_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: tuple[int, int, int],
+) -> None:
+    """Zero-batch and zero-token inputs return before touching DriverLauncher.launch_with."""
+    batch, tokens, pair_dim = shape
+    state = {"current": 0}
+    events: list[tuple[str, int]] = []
+
+    class ForbiddenDriver:
+        def launch_with(self, *_args: object) -> None:
+            raise AssertionError("zero-grid driver launch must not be called")
+
+    class FakeCachedKernel:
+        driver = ForbiddenDriver()
+
+        def launch(self, *_args: object) -> None:
+            raise AssertionError("zero-grid fallback launch must not be called")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+    monkeypatch.setattr(torch.cuda, "device", lambda device: _FakeCudaDeviceContext(device, state, events))
+    monkeypatch.setattr(pair_injection_triton, "get_sm_version", lambda _device: 100)
+    monkeypatch.setattr(
+        FusedPairInjection,
+        "_global_cache",
+        {(1, 100, pair_dim, True, torch.bfloat16, 32, 128, 4, 3): {torch.bfloat16: FakeCachedKernel()}},
+    )
+
+    kernel = FusedPairInjection(pair_dim, hadamard=True)
+    pair = _FakeCudaTensor((batch, tokens, tokens, pair_dim))
+    row = _FakeCudaTensor((batch, tokens, pair_dim))
+    column = _FakeCudaTensor((batch, tokens, pair_dim))
+    mask = _FakeCudaTensor((batch, tokens, tokens, 1))
+    output = _FakeCudaTensor(pair.shape)
+    assert kernel(pair, row, column, mask, output=output) is output
+    assert state["current"] == 0
+    assert events == [("enter", 1), ("exit", 1)]
+
+
+def test_fused_masked_residual_uses_operand_device_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``fused_masked_residual`` activates ``pair.device`` around the Triton kernel launch."""
+    entered: list[torch.device] = []
+    real_device = torch.cuda.device
+
+    class TrackingDevice(real_device):
+        def __init__(self, device: torch.device | int) -> None:
+            entered.append(torch.device(device))
+            super().__init__(device)
+
+    monkeypatch.setattr(torch.cuda, "device", TrackingDevice)
+    pair, update, mask = _residual_operands(1, 8, 32, torch.bfloat16, token_pad=2)
+    actual = fused_masked_residual(pair, update, mask)
+    assert actual is not None
+    assert entered == [pair.device]

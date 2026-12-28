@@ -29,6 +29,9 @@ from __future__ import annotations
 
 import torch
 
+from bionemo_ir.dsl_kernels.triton.det3x3 import det3x3 as _triton_det3x3
+from bionemo_ir.dsl_kernels.triton.det3x3 import proper_rotation_from_svd as _triton_proper_rotation_from_svd
+
 #: Packed stereochemical vectors, three per slot: ``[B, N, 3 * S]``.
 CHIRALITY = "chirality"
 #: Atoms that define each slot's frame: two origin tokens, then up to ``K`` neighbour tokens, ``-1``
@@ -40,6 +43,18 @@ CHIRAL_SLOT_OWNER = "chiral_slot_owner"
 
 _ORIGIN_ATOMS = 2
 _MIN_NORM = 1e-8
+
+
+def _det3x3(matrix: torch.Tensor) -> torch.Tensor:
+    """Closed-form determinant of ``[..., 3, 3]`` matrices without cuSOLVER or NVRTC ``prod``."""
+    fused = _triton_det3x3(matrix)
+    if fused is not None:
+        return fused
+    return (
+        matrix[..., 0, 0] * (matrix[..., 1, 1] * matrix[..., 2, 2] - matrix[..., 1, 2] * matrix[..., 2, 1])
+        - matrix[..., 0, 1] * (matrix[..., 1, 0] * matrix[..., 2, 2] - matrix[..., 1, 2] * matrix[..., 2, 0])
+        + matrix[..., 0, 2] * (matrix[..., 1, 0] * matrix[..., 2, 1] - matrix[..., 1, 1] * matrix[..., 2, 0])
+    )
 
 
 def proper_rotation(covariance: torch.Tensor) -> torch.Tensor:
@@ -55,8 +70,11 @@ def proper_rotation(covariance: torch.Tensor) -> torch.Tensor:
     """
     with torch.autocast(device_type=covariance.device.type, enabled=False):
         left, singular, right_t = torch.linalg.svd(covariance.float())
+        fused = _triton_proper_rotation_from_svd(left, right_t)
+        if fused is not None:
+            return fused
         signs = torch.ones_like(singular)
-        signs[..., -1] = torch.linalg.det(left @ right_t).sign()
+        signs[..., -1] = _det3x3(left @ right_t).sign()
         return (left * signs[..., None, :]) @ right_t
 
 

@@ -1211,3 +1211,33 @@ def test_in_place_copies_only_operands_off_the_kernel_contract():
 def test_outer_product_mean_unsupported_direct_width(monkeypatch: pytest.MonkeyPatch, sm: int, depth: int) -> None:
     """Direct internal routing rejects an unsupported output width without a KeyError."""
     assert _route_cute_call(monkeypatch, sm, depth, 192) == "triton"
+
+
+@pytest.mark.parametrize("norm_mask_by_eps", [False, True])
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_outer_product_mean_compute_num_mask_inplace_and_grad_safe(
+    norm_mask_by_eps: bool,
+    requires_grad: bool,
+) -> None:
+    """``_compute_num_mask`` avoids extra allocations in inference while remaining autograd-safe."""
+    torch.manual_seed(7)
+    layer = OuterProductMean(
+        c_in=16,
+        c_hidden=8,
+        c_out=16,
+        norm_mask_by_eps=norm_mask_by_eps,
+        mask_eps=1e-3,
+        dtype=torch.bfloat16,
+    ).cuda()
+    mask = (torch.rand(2, 12, 9, 1, device="cuda") > 0.3).to(torch.float32)
+    if requires_grad:
+        mask.requires_grad_(True)
+    actual = layer._compute_num_mask(mask, dtype=torch.float32)
+    m64 = mask.detach().squeeze(-1).double()
+    ref = torch.bmm(m64.transpose(1, 2), m64).unsqueeze(-1)
+    ref = ref + 1e-3 if norm_mask_by_eps else ref.clamp(min=1)
+    torch.testing.assert_close(actual.detach().double(), ref, atol=1e-6, rtol=1e-6)
+    if requires_grad:
+        actual.sum().backward()
+        assert mask.grad is not None
+        assert torch.isfinite(mask.grad).all()

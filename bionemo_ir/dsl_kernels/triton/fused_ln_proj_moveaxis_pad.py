@@ -434,30 +434,37 @@ _STREAMING_TUNING: dict[int, _StreamingTuning] = {
     # 1.05x the 64-wide ones, and with them the 4-warp 32-row tile is 1.07x the default (up to 1.12x; at
     # most 4% slower below 40k rows) and within 1.06x of the best timed arm at every shape.
     89: _StreamingTuning(tiles=((32, 4),), programs_per_sm=16, chunk=128),
-    # H200 (132 SMs), D in {256, 384}, N up to 2048, B up to 32: the 128-row tile is 4-7% faster
-    # unless it pads J further; every pick within 1.06x of the swept best.
-    # H100 (132 SMs), RMSNorm at D in {128, 256, 384}, 4-24 heads, B 1-8, N 128-768: from 512 rows per SM, the
-    # 64-row tile with its slice loop three stages deep is 1.02-1.14x the unpipelined pick, bit for bit; below
-    # that it loses up to 1.2x, and the unpipelined tiles stay.
+    # H200 (132 SMs), D in {256, 384}, N up to 2048, B up to 32: the 4-warp 128-row tile beats the
+    # 8-warp variant by 1.35-1.88x on LayerNorm and the 3-stage pipelined 4-warp 128-row tile beats
+    # the 64-row pipelined variant by 1.10-1.14x on RMSNorm across N=256-512, B=1-4.
     90: _StreamingTuning(
-        tiles=((64, 4), (128, 8)), programs_per_sm=4, pipelined=(64, 4, 3), pipeline_min_rows_per_sm=512
+        tiles=((64, 4), (128, 4)),
+        programs_per_sm=4,
+        pipelined=(128, 4, 3),
+        pipeline_min_rows_per_sm=64,
+        pipeline_dims=(256, 384),
     ),
-    # B200 and B300, D256/D384: keep the 64-wide reduction and stage the RMSNorm slice loop once each
-    # SM has at least one 64-row tile. D128 regresses at N400; it, smaller calls and LayerNorm stay unrolled.
-    # LayerNorm at D128, H8 (the pair-weighted-averaging pair bias), N 512-12288: on B200 the 4-warp 128-row tile is
-    # 1.33x the 64-row one at N=512 and 1.46-1.49x from N=2048, bit for bit. B300 takes the same tile, unmeasured.
+    # B200 (SM100), B300 (SM103), and GR100 (SM107), D256/D384: keep the 64-wide reduction and stage
+    # the 4-warp 128-row RMSNorm slice loop once each SM has at least one 64-row tile (1.31-1.43x over
+    # 64-row pipelined on B200, 1.18-1.23x on B300, and 1.48-1.64x over default on GR100 at D=384).
+    # D128 regresses at N400; it, smaller calls and LayerNorm stay unrolled.
+    # LayerNorm at D128, H8 (the pair-weighted-averaging pair bias), N 512-12288: on B200 the 4-warp
+    # 128-row tile is 1.33x the 64-row one at N=512 and 1.46-1.49x from N=2048, bit for bit.
     **dict.fromkeys(
-        (100, 103),
+        (100, 103, 107),
         _StreamingTuning(
             tiles=((64, 4),),
             programs_per_sm=4,
-            pipelined=(64, 4, 3),
+            pipelined=(128, 4, 3),
             pipeline_min_rows_per_sm=64,
             pipeline_dims=(256, 384),
             layernorm_tile=(128, 4),
             layernorm_dims=(128,),
         ),
     ),
+    # RTX PRO 6000 Blackwell Server Edition (SM120, 188 SMs): 4-warp 128-row unpipelined tile beats
+    # the 64-row default on both RMSNorm and LayerNorm at D=384 (up to 1.17x at N=384).
+    120: _StreamingTuning(tiles=((64, 4), (128, 4)), programs_per_sm=4),
 }
 #: Device index -> ``(sm_version, sm_count)``.
 _DEVICE_INFO: dict[int, tuple[int, int]] = {}

@@ -665,7 +665,7 @@ def test_pair_transition_enable_fp8_runs_e4m3() -> None:
 
 
 def test_pair_transition_enable_fp8_captures_after_weight_edit() -> None:
-    """Capturing after a weight edit refolds on device on SM90; on SM100 it falls back safely until refolded."""
+    """Capturing after a weight edit falls back safely until an eager call refolds the edited weights."""
     if SM_VERSION not in (90, 100):
         pytest.skip("SM90/SM100 E4M3 transition_mlp_w_norm test")
     site = _SITES[4]  # pair C=384, H=768
@@ -690,25 +690,22 @@ def test_pair_transition_enable_fp8_captures_after_weight_edit() -> None:
         eager = layer(z, mask, residual=True)
         assert layer._w_norm_pack is not None and layer._w_norm_pack.ab_dtype == "e4m3"
         assert not torch.equal(replayed, before)
-        if SM_VERSION == 90:
-            torch.testing.assert_close(replayed, eager, atol=0.0, rtol=0.0)
-        else:
-            # SM100 refuses to pack E4M3 under graph capture because checking FP32 scale finiteness needs a host sync.
-            torch.testing.assert_close(replayed, expected_unfused, atol=ATOL, rtol=RTOL)
-            # Once the eager call refolded the edited weights, capturing replays the E4M3 kernel bit-for-bit.
-            x.copy_(z)
-            refolded_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(refolded_graph):
-                captured_e4m3 = layer(x, mask, residual=True)
-            x.copy_(z)
-            refolded_graph.replay()
-            torch.testing.assert_close(captured_e4m3, eager, atol=0.0, rtol=0.0)
+        # SM90 and SM100 refuse to pack E4M3 under graph capture because scale finiteness validation needs a host sync.
+        torch.testing.assert_close(replayed, expected_unfused, atol=ATOL, rtol=RTOL)
+        # Once the eager call refolded the edited weights, capturing replays the E4M3 kernel bit-for-bit.
+        x.copy_(z)
+        refolded_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(refolded_graph):
+            captured_e4m3 = layer(x, mask, residual=True)
+        x.copy_(z)
+        refolded_graph.replay()
+        torch.testing.assert_close(captured_e4m3, eager, atol=0.0, rtol=0.0)
 
 
 def test_pair_transition_enable_fp8_extreme_weight_edit_stays_finite_under_graph_capture() -> None:
     """An extreme-but-finite weight edit that overflows FP32 W2 scales stays finite in both eager and graph replay."""
-    if SM_VERSION != 100:
-        pytest.skip("SM100 E4M3 transition_mlp_w_norm graph-capture range test")
+    if SM_VERSION not in (90, 100):
+        pytest.skip("SM90/SM100 E4M3 transition_mlp_w_norm graph-capture range test")
     site = _SITES[4]  # pair C=384, H=768
     layer = _loaded(site, seed=21, enable_fp8=True)
     op = layer._w_norm_op

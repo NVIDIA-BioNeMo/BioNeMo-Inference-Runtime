@@ -372,3 +372,27 @@ def test_cutedsl_pair_mask_validation_is_debug_only(monkeypatch: pytest.MonkeyPa
             attention_utils._cutedsl_precompute_pair_masks(pair_mask)
     else:
         attention_utils._cutedsl_precompute_pair_masks(pair_mask)
+
+
+@pytest.mark.parametrize(
+    "mask_dtype", [torch.bool, torch.uint8, torch.int32, torch.float16, torch.bfloat16, torch.float32]
+)
+@pytest.mark.parametrize("shape", [(2, 8), (0, 8), (2, 0)])
+def test_cutedsl_precompute_masks_dtype_and_empty_parity(mask_dtype: torch.dtype, shape: tuple[int, int]) -> None:
+    """CuTeDSL pair and single mask precompute match the bool-sum int32 reference across dtypes and empty shapes."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    batch, tokens = shape
+    single_bool = torch.arange(tokens, device=device) < torch.full((batch, 1), tokens // 2, device=device)
+    pair_bool = single_bool.unsqueeze(-1) & single_bool.unsqueeze(-2)
+    single_mask = single_bool.to(mask_dtype)
+    pair_mask = pair_bool.to(mask_dtype)
+
+    pre_pair = attention_utils._cutedsl_precompute_pair_masks(pair_mask)
+    pre_single = attention_utils._cutedsl_precompute_single_masks(single_mask)
+
+    assert pre_pair.mask_bias.dtype == torch.int32
+    assert pre_pair.mask_bias_transposed.dtype == torch.int32
+    assert pre_single.mask_bias.dtype == torch.int32
+    torch.testing.assert_close(pre_pair.mask_bias, pair_bool.sum(dim=-1).to(torch.int32))
+    torch.testing.assert_close(pre_pair.mask_bias_transposed, pair_bool.sum(dim=-2).to(torch.int32))
+    torch.testing.assert_close(pre_single.mask_bias, single_bool.sum(dim=-1, dtype=torch.int32).reshape(-1))

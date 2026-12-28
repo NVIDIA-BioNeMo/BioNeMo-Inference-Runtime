@@ -3653,3 +3653,18 @@ def test_decoder_left_align_tracks_restores_holed_mask_order() -> None:
     for b in range(2):
         idx = permutation[b]
         torch.testing.assert_close(aligned_pair[b], pair[b][idx][:, idx], atol=0, rtol=0)
+
+
+def test_det3x3_matches_linalg_det_and_preserves_proper_rotations() -> None:
+    """Closed-form 3x3 determinant matches ``torch.linalg.det`` without invoking cuSOLVER."""
+    from bionemo_ir._torch.modules.rfproteina.chirality import _det3x3, proper_rotation
+
+    torch.manual_seed(0)
+    matrices = torch.randn(3, 5, 3, 3)
+    torch.testing.assert_close(_det3x3(matrices), torch.linalg.det(matrices), atol=1e-5, rtol=1e-5)
+
+    # Reflected covariance must still produce a proper rotation (det == +1).
+    reflected = torch.diag(torch.tensor([1.0, 1.0, -1.0])).unsqueeze(0)
+    rot = proper_rotation(reflected)
+    torch.testing.assert_close(_det3x3(rot), torch.ones(1), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(rot @ rot.transpose(-1, -2), torch.eye(3).unsqueeze(0), atol=1e-6, rtol=1e-6)

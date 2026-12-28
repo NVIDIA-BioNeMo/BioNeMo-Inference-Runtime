@@ -153,6 +153,7 @@ class _CompiledLaunch(NamedTuple):
 _LAUNCH_TUNING: dict[tuple[int, int], _LaunchConfig] = {
     (100, 384): _LaunchConfig(block_j=32, block_d=128, num_warps=4, num_stages=3),
     (103, 384): _LaunchConfig(block_j=32, block_d=128, num_warps=4, num_stages=3),
+    (107, 384): _LaunchConfig(block_j=32, block_d=128, num_warps=4, num_stages=3),
 }
 
 
@@ -403,6 +404,8 @@ class FusedPairInjection(TritonKernelCache):
             out = output if output is not None else torch.empty_like(pair)
             if out.shape != pair.shape or out.get_device() != device_index or not out.is_contiguous():
                 raise ValueError("output must be a contiguous tensor shaped like pair on the same device")
+            if batch == 0 or tokens == 0 or pair_dim == 0:
+                return out
 
             config = launch.config
             grid = _grid(tokens, pair_dim, batch, config.block_j, config.block_d)
@@ -477,7 +480,7 @@ def fused_pair_injection(
     out = output if output is not None else torch.empty_like(pair)
     if out.shape != pair.shape or out.device != pair.device or not out.is_contiguous():
         raise ValueError("output must be a contiguous tensor shaped like pair on the same device")
-    if tokens == 0:
+    if batch == 0 or tokens == 0 or pair_dim == 0:
         return out
 
     with torch.cuda.device(pair.device):

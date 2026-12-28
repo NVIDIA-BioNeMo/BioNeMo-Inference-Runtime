@@ -166,7 +166,9 @@ def _sidechain_angle_features(
     expanded_mask = coordinate_mask.unsqueeze(-2).expand(-1, -1, 4, -1)
     chi_atom_mask = torch.gather(expanded_mask, -1, indices)
     chi_exists = torch.as_tensor(_CHI_ANGLES_MASK, device=coordinates.device, dtype=coordinate_mask.dtype)[residue_type]
-    chi_mask = chi_exists * torch.prod(chi_atom_mask, dim=-1)
+    # Multiply the four torsion-atom mask entries explicitly to avoid NVRTC prod reduction kernels on SM107+.
+    chi_atom_valid = chi_atom_mask[..., 0] * chi_atom_mask[..., 1] * chi_atom_mask[..., 2] * chi_atom_mask[..., 3]
+    chi_mask = chi_exists * chi_atom_valid
     sin_cos = _torsion_sin_cos(chi_coords) * chi_mask.unsqueeze(-1)
     angles = torch.atan2(sin_cos[..., 0], sin_cos[..., 1]) * chi_mask
     bins = _bin_indices(angles, -torch.pi, torch.pi, 20)

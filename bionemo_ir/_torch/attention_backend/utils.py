@@ -377,7 +377,7 @@ def _cutedsl_precompute_pair_masks(
     contiguous int32 tensors.
     """
     del inf, dtype  # unused by the left-mask kernel
-    mask_bool = pair_mask > 0.5
+    mask_bool = pair_mask if pair_mask.dtype == torch.bool else pair_mask > 0.5
     # The CuTeDSL left-mask kernel assumes each row along the masked axis is
     # ``1...1 0...0``. Equivalently, the row must be non-increasing. Verify
     # this along both axes since we reduce over each independently below.
@@ -404,8 +404,8 @@ def _cutedsl_precompute_pair_masks(
     # (``[B, J]``) is the ``tri_mul_in`` counterpart. The two are exposed
     # through ``mask_bias`` / ``mask_bias_transposed`` directly so no
     # separate field is needed.
-    actual_s_kv = mask_bool.sum(dim=-1).to(dtype=torch.int32).contiguous()
-    actual_s_kv_t = mask_bool.sum(dim=-2).to(dtype=torch.int32).contiguous()
+    actual_s_kv = mask_bool.sum(dim=-1, dtype=torch.int32).contiguous()
+    actual_s_kv_t = mask_bool.sum(dim=-2, dtype=torch.int32).contiguous()
     return PrecomputedPairMasks(
         pair_mask=pair_mask,
         mask_bias=actual_s_kv,
@@ -533,7 +533,8 @@ def _cutedsl_precompute_single_masks(
 ) -> PrecomputedSingleMasks:
     # The left-mask kernel takes each row's count of valid keys; counting once
     # here spares every layer the reduction.
-    mask_bias = (single_mask.float() > 0.5).sum(dim=-1, dtype=torch.int32).reshape(-1)
+    mask_bool = single_mask if single_mask.dtype == torch.bool else single_mask > 0.5
+    mask_bias = mask_bool.sum(dim=-1, dtype=torch.int32).reshape(-1)
     return PrecomputedSingleMasks(
         single_mask=single_mask,
         mask_bias=mask_bias,

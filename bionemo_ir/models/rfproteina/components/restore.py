@@ -50,6 +50,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import torch
 
+from bionemo_ir._torch.modules.rfproteina.chirality import _det3x3
 from bionemo_ir.data.schemas import AnnotatedStructure
 from bionemo_ir.data.schemas.amino_acid_components import (
     ONE_LETTER,
@@ -2194,7 +2195,7 @@ def _kabsch_rmsd(moving: torch.Tensor, fixed: torch.Tensor) -> float:
     moving, fixed = moving - moving.mean(0), fixed - fixed.mean(0)
     u, _, vt = torch.linalg.svd(moving.T @ fixed)
     rotation = vt.T @ u.T
-    if torch.det(rotation) < 0:
+    if _det3x3(rotation) < 0:
         vt = vt.clone()
         vt[-1] *= -1
         rotation = vt.T @ u.T

@@ -120,6 +120,8 @@ def fused_masked_residual(pair: torch.Tensor, update: torch.Tensor, mask: torch.
             f"update {tuple(update.shape)} strides {tuple(update.stride())}, "
             f"mask {tuple(mask.shape)}"
         )
+    if pair.numel() == 0:
+        return pair
     if pair.ndim == 4:
         _, tokens, _, channels = pair.shape
         update_stride_b, update_stride_i, update_stride_j = update.stride()[:3]
@@ -128,20 +130,21 @@ def fused_masked_residual(pair: torch.Tensor, update: torch.Tensor, mask: torch.
         update_stride_b, update_stride_i = update.stride()[:2]
         update_stride_j = 0
     n_rows = pair.numel() // channels
-    _masked_residual_kernel[(triton.cdiv(n_rows, _ROWS_PER_PROGRAM),)](
-        pair,
-        update,
-        mask,
-        n_rows,
-        tokens,
-        update_stride_b,
-        update_stride_i,
-        update_stride_j,
-        D=channels,
-        BLOCK_D=triton.next_power_of_2(channels),
-        ROWS=_ROWS_PER_PROGRAM,
-        PAIR_LAYOUT=pair.ndim == 4,
-        num_warps=8,
-        num_stages=2,
-    )
+    with torch.cuda.device(pair.device):
+        _masked_residual_kernel[(triton.cdiv(n_rows, _ROWS_PER_PROGRAM),)](
+            pair,
+            update,
+            mask,
+            n_rows,
+            tokens,
+            update_stride_b,
+            update_stride_i,
+            update_stride_j,
+            D=channels,
+            BLOCK_D=triton.next_power_of_2(channels),
+            ROWS=_ROWS_PER_PROGRAM,
+            PAIR_LAYOUT=pair.ndim == 4,
+            num_warps=8,
+            num_stages=2,
+        )
     return pair

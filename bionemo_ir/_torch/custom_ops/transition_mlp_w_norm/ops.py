@@ -257,6 +257,46 @@ def _sm100_bias_order(folded_bias: torch.Tensor, hidden: int, activation: str) -
     return halves.permute(1, 3, 0, 2, 4).reshape(-1)
 
 
+def _reject_e4m3_capture(device: torch.device) -> None:
+    """Decline E4M3 weight packing while ``device``'s current stream is capturing."""
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            if torch.cuda.is_current_stream_capturing():
+                raise ValueError("the E4M3 fused transition cannot check its FP32 scale range under graph capture")
+
+
+def _equalize_relu_e4m3_w1(
+    w1d: torch.Tensor,
+    norm_weight: torch.Tensor,
+    bias1: torch.Tensor,
+    beta: torch.Tensor,
+    w2: torch.Tensor,
+    width: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Positive-homogeneous ReLU equalization and W1 E4M3 quantization for SM90/SM100.
+
+    Every LayerNorm row has ``||LN(z)||_2 <= sqrt(C)``, so
+    ``ReLU(exact[k] @ LN(z) + b1'[k]) <= sqrt(C) * ||exact[k]||_2 + max(b1'[k], 0)``.
+    Scaling hidden channel ``k`` by ``400 / h_bound`` keeps every hidden activation in
+    ``[0, 400]`` (< 448) without dynamic reductions across chunks, while folding ``scale_h``
+    into ``W2``'s columns preserves the output. Dead channels (``h_bound == 0``) have their
+    ``W2`` columns zeroed so they cannot inflate ``W2``'s amax and underflow live weights.
+    """
+    exact = w1d * norm_weight.double()
+    exact = exact - exact.mean(dim=-1, keepdim=True)
+    folded_bias_d = bias1 + w1d @ beta
+    h_bound = exact.norm(dim=-1) * (width**0.5) + folded_bias_d.clamp(min=0.0)
+    scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.zeros_like(h_bound))
+    inv_scale_h = torch.where(h_bound > 0, 400.0 / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
+    w1_amax = exact.abs().amax(dim=-1)
+    s_w1 = ((w1_amax / 448.0) * inv_scale_h).float()
+    inv_w1 = torch.where(w1_amax > 0, 448.0 / w1_amax.clamp(min=1e-30), torch.zeros_like(w1_amax))
+    w1_q = (exact * inv_w1.unsqueeze(-1)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    b1_scaled = (folded_bias_d * inv_scale_h).float()
+    w2_eff = w2.double() * scale_h.unsqueeze(0)
+    return w1_q, b1_scaled, s_w1, w2_eff
+
+
 @torch.no_grad()
 def pack_weights(
     norm_weight: torch.Tensor,
@@ -359,25 +399,10 @@ def pack_weights(
                 )
             # Checking packed FP32 scale finiteness needs a host sync, which graph capture forbids: decline
             # under capture so callers fall back to the unfused path rather than capturing non-finite scales.
-            if w2.is_cuda and torch.cuda.is_current_stream_capturing():
-                raise ValueError("the E4M3 fused transition cannot check its FP32 scale range under graph capture")
-            exact = w1d * norm_weight.double()
-            exact = exact - exact.mean(dim=-1, keepdim=True)
-            folded_bias_d = bias1 + w1d @ beta
-            h_bound = exact.norm(dim=-1) * (width**0.5) + folded_bias_d.clamp(min=0.0)
-            s_h = 400.0
-            # Zero out W2 columns for hidden channels that can never activate (h_bound == 0) so dead
-            # channels cannot inflate w2_amax and underflow live weights in E4M3.
-            scale_h = torch.where(h_bound > 0, h_bound / s_h, torch.zeros_like(h_bound))
-            inv_scale_h = torch.where(h_bound > 0, s_h / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
+            _reject_e4m3_capture(w2.device)
+            w1_q, b1_scaled, s_w1, w2_eff = _equalize_relu_e4m3_w1(w1d, norm_weight, bias1, beta, w2, width)
+            w1_q = w1_q.contiguous()
 
-            w1_amax = exact.abs().amax(dim=-1)
-            s_w1 = ((w1_amax / 448.0) * inv_scale_h).float()
-            inv_w1 = torch.where(w1_amax > 0, 448.0 / w1_amax.clamp(min=1e-30), torch.zeros_like(w1_amax))
-            w1_q = (exact * inv_w1[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-            b1_scaled = (folded_bias_d * inv_scale_h).float()
-
-            w2_eff = w2.double() * scale_h[None, :]
             w2_amax = w2_eff.abs().amax(dim=-1)
             s_w2 = (w2_amax / 448.0).float()
             inv_w2 = torch.where(w2_amax > 0, 448.0 / w2_amax.clamp(min=1e-30), torch.zeros_like(w2_amax))
@@ -394,33 +419,24 @@ def pack_weights(
                 f"E4M3 fused transition pack requires SM90 ReLU (width % 128 == 0, width > 128) or SM100/SM120 ReLU "
                 f"(C=384, H=768), got kernel_abi={kernel_abi!r}, activation={activation!r}, width={width}, hidden={hidden}"
             )
-        exact = w1d * norm_weight.double()
-        folded_bias_d = bias1 + w1d @ beta
-        # Positive-homogeneous ReLU equalization: every LayerNorm row has ||LN(z)||_2 <= sqrt(C), so
-        # ReLU(exact[k] @ LN(z) + b1'[k]) <= sqrt(C) * ||exact[k]||_2 + max(b1'[k], 0). Scaling hidden
-        # channel k by inv_scale_h = 400 / h_bound keeps every hidden activation in [0, 400] (< 448)
-        # without dynamic reductions across chunks, while folding scale_h into W2's columns preserves the output.
-        h_bound = exact.norm(dim=-1) * (width**0.5) + folded_bias_d.clamp(min=0.0)
-        scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.ones_like(h_bound))
-        inv_scale_h = torch.where(h_bound > 0, 400.0 / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
-        amax_1 = exact.abs().amax(dim=-1)
-        s_w1 = (amax_1 / 448.0) * inv_scale_h
-        inv_s_w1_raw = torch.where(amax_1 > 0, 448.0 / amax_1.clamp(min=1e-30), torch.zeros_like(amax_1))
-        w1_q = (exact * inv_s_w1_raw.unsqueeze(-1)).to(torch.float8_e4m3fn)
-        b1_scaled = (folded_bias_d * inv_scale_h).float()
-        w2_eff = w2.double() * scale_h.unsqueeze(0)
+        # Checking packed FP32 scale finiteness needs a host sync, which graph capture forbids.
+        _reject_e4m3_capture(w2.device)
+        w1_q, b1_scaled, s_w1, w2_eff = _equalize_relu_e4m3_w1(w1d, norm_weight, bias1, beta, w2, width)
         amax_2 = w2_eff.abs().amax()
         w2_active = amax_2 > 448.0 * 1e-12
         s_w2 = torch.where(w2_active, amax_2 / 448.0, torch.ones_like(amax_2))
-        inv_s_w2_raw = torch.where(w2_active, 448.0 / amax_2.clamp(min=1e-30), torch.zeros_like(amax_2))
-        inv_s_w2 = torch.where(w2_active, 448.0 / amax_2.clamp(min=1e-30), torch.ones_like(amax_2))
-        w2_q = (w2_eff * inv_s_w2_raw).to(torch.float8_e4m3fn)
+        inv_amax_2 = 448.0 / amax_2.clamp(min=1e-30)
+        inv_s_w2_raw = torch.where(w2_active, inv_amax_2, torch.zeros_like(amax_2))
+        inv_s_w2 = torch.where(w2_active, inv_amax_2, torch.ones_like(amax_2))
+        w2_q = (w2_eff * inv_s_w2_raw).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
         image = _weight_image_e4m3(w1_q.view(torch.uint8), w2_q.view(torch.uint8), activation)
         # Interleave (b1'[2k], b1'[2k+1], s_w1[2k], s_w1[2k+1]) so activate() reads bias + scale in one v4f load,
         # followed by b2 [C] and scalar (s_w2, 1/s_w2).
-        vec_w1 = torch.cat([b1_scaled.view(-1, 2), s_w1.float().view(-1, 2)], dim=-1).reshape(-1)
+        vec_w1 = torch.cat([b1_scaled.view(-1, 2), s_w1.view(-1, 2)], dim=-1).reshape(-1)
         sw2_pair = torch.stack([s_w2.float(), inv_s_w2.float()])
         vec = torch.cat([vec_w1, bias2, sw2_pair]).contiguous()
+        if not torch.isfinite(vec).all() or not torch.isfinite(w2).all() or not torch.isfinite(amax_2):
+            raise ValueError("the E4M3 fused transition requires finite FP32 scales and biases")
         return TransitionMlpWNormPack(image, vec, width, hidden, activation, kernel_abi, ab_dtype="e4m3")
     folded = centre_rows_bf16(w1d * norm_weight.double())
     if activation == "silu_gate":

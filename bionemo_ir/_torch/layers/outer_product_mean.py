@@ -129,9 +129,9 @@ class OuterProductMean(nn.Module):
         elif not m.is_floating_point():
             m = m.float()
         num_mask = torch.bmm(m.transpose(1, 2), m).unsqueeze(-1)  # [B, N, N, 1]
-        if self.norm_mask_by_eps:
-            return num_mask + self.mask_eps  # OpenFold family
-        return num_mask.clamp(min=1)  # Boltz family
+        if self.norm_mask_by_eps:  # OpenFold family
+            return num_mask + self.mask_eps if num_mask.requires_grad else num_mask.add_(self.mask_eps)
+        return num_mask.clamp(min=1) if num_mask.requires_grad else num_mask.clamp_(min=1)  # Boltz family
 
     def all_masked_output(self, z: torch.Tensor) -> torch.Tensor:
         """Return ``forward``'s output when every MSA entry is masked, as ``[*, 1, 1, c_out]``.

@@ -1250,14 +1250,15 @@ def _e4m3_reference(
     zq = (d * inv_sz).to(torch.float8_e4m3fn).float()
 
     exact = w1.double() * gamma.double()
+    exact = exact - exact.mean(dim=-1, keepdim=True)
     folded_bias = b1.double() + w1.double() @ beta.double()
     h_bound = exact.norm(dim=-1) * (z.shape[-1] ** 0.5) + folded_bias.clamp(min=0.0)
-    scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.ones_like(h_bound))
+    scale_h = torch.where(h_bound > 0, h_bound / 400.0, torch.zeros_like(h_bound))
     inv_scale_h = torch.where(h_bound > 0, 400.0 / h_bound.clamp(min=1e-30), torch.ones_like(h_bound))
     amax_w1 = exact.abs().amax(dim=-1, keepdim=True)
     sw1 = ((amax_w1.squeeze(-1) / 448.0) * inv_scale_h).float()
     inv_sw1 = torch.where(amax_w1 > 0, 448.0 / amax_w1.clamp(min=1e-30), torch.zeros_like(amax_w1))
-    w1q = (exact * inv_sw1).to(torch.float8_e4m3fn).float()
+    w1q = (exact * inv_sw1).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
     b1_scaled = (folded_bias * inv_scale_h).float()
 
     hidden_q = torch.relu((rstd * sz) * (zq @ w1q.T) * sw1 + b1_scaled).to(torch.float8_e4m3fn).float()
@@ -1267,7 +1268,7 @@ def _e4m3_reference(
     w2_active = amax_w2 > 448.0 * 1e-12
     sw2 = torch.where(w2_active, amax_w2 / 448.0, torch.ones_like(amax_w2)).float()
     inv_sw2 = torch.where(w2_active, 448.0 / amax_w2.clamp(min=1e-30), torch.zeros_like(amax_w2))
-    w2q = (w2_eff * inv_sw2).to(torch.float8_e4m3fn).float()
+    w2q = (w2_eff * inv_sw2).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
     update = (hidden_q @ w2q.T) * sw2 + b2.float()
     if mask is not None:
         update = mask.reshape(*zf.shape[:-1], 1).float() * update
@@ -1313,3 +1314,44 @@ def test_sm90_e4m3_op_matches_reference_and_handles_edge_rows(residual: bool, la
     assert bf16_op is not None and not bf16_op.offers_e4m3 and not bf16_op.runs_e4m3
     with pytest.raises(ValueError, match="pack"):
         bf16_op(z, mask, pack, EPS, residual=residual)
+
+
+def test_sm90_e4m3_pack_zeros_dead_channels_centres_w1_and_validates_finiteness() -> None:
+    """SM90 E4M3 packing zeroes dead ReLU W2 columns, centres W1 rows, and rejects non-finite scales."""
+    torch.manual_seed(7)
+    gamma = torch.ones(C, dtype=torch.bfloat16)
+    beta = torch.zeros(C, dtype=torch.bfloat16)
+    w1 = torch.randn(H, C, dtype=torch.bfloat16) * 0.1
+    b1 = torch.zeros(H, dtype=torch.bfloat16)
+    w2 = torch.randn(C, H, dtype=torch.bfloat16) * 0.1
+    b2 = torch.zeros(C, dtype=torch.bfloat16)
+
+    # Dead hidden channel 0 (zero W1 row and non-positive bias) with a huge W2 column must not inflate s_w2.
+    w1[0].zero_()
+    b1[0] = -1.0
+    base_pack = w_norm.pack_weights(gamma, beta, w1, b1, w2, b2, activation="relu", kernel_abi="sm90", ab_dtype="e4m3")
+    w2_dead = w2.clone()
+    w2_dead[:, 0] = 1e4
+    dead_pack = w_norm.pack_weights(
+        gamma, beta, w1, b1, w2_dead, b2, activation="relu", kernel_abi="sm90", ab_dtype="e4m3"
+    )
+    assert torch.equal(dead_pack.vec[-2:], base_pack.vec[-2:])
+
+    # Constant shift added to every live W1 row cancels under LayerNorm centring, preserving scales.
+    w1_shifted = w1.clone()
+    w1_shifted[1:] = w1_shifted[1:] + 5.0
+    shifted_pack = w_norm.pack_weights(
+        gamma, beta, w1_shifted, b1, w2, b2, activation="relu", kernel_abi="sm90", ab_dtype="e4m3"
+    )
+    torch.testing.assert_close(shifted_pack.vec[-2:], base_pack.vec[-2:], rtol=1e-2, atol=1e-4)
+
+    # Non-finite bias or w2 must raise instead of silently zeroing/packing NaNs.
+    b2_nan = b2.clone()
+    b2_nan[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        w_norm.pack_weights(gamma, beta, w1, b1, w2, b2_nan, activation="relu", kernel_abi="sm90", ab_dtype="e4m3")
+
+    w2_nan = w2.clone()
+    w2_nan[0, 1] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        w_norm.pack_weights(gamma, beta, w1, b1, w2_nan, b2, activation="relu", kernel_abi="sm90", ab_dtype="e4m3")

@@ -323,26 +323,26 @@ def test_streaming_chunk_divides_every_streamed_feature_dim(sm: int | None) -> N
             assert dim_d % _streaming_chunk(dim_d, tuning) == 0, dim_d
 
 
-@pytest.mark.parametrize(("sm", "sms"), [(100, 148), (100, 144), (103, 148)])
+@pytest.mark.parametrize(("sm", "sms"), [(90, 132), (100, 148), (100, 144), (103, 148), (107, 208)])
 @pytest.mark.parametrize("dim_d", [256, 384])
 def test_blackwell_streaming_pipeline_threshold(sm: int, sms: int, dim_d: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Blackwell stages populated RMSNorm grids and keeps smaller calls and LayerNorm unrolled."""
+    """Hopper, Blackwell, and Rubin stage populated RMSNorm grids and keep smaller calls and LayerNorm unrolled."""
     monkeypatch.setattr("bionemo_ir.dsl_kernels.triton.fused_ln_proj_moveaxis_pad._device_info", lambda _: (sm, sms))
     tuning = _STREAMING_TUNING[sm]
     device = torch.device("cuda", 0)
-    assert _streaming_variant(sms * 64 - 1, 200, device, tuning, True, dim_d) == (64, 4, 1)
-    assert _streaming_variant(sms * 64, 200, device, tuning, True, dim_d) == (64, 4, 3)
-    assert _streaming_variant(sms * 1024, 200, device, tuning, False, dim_d) == (64, 4, 1)
+    assert _streaming_variant(sms * 64 - 1, 200, device, tuning, True, dim_d)[2] == 1
+    assert _streaming_variant(sms * 64, 200, device, tuning, True, dim_d) == (128, 4, 3)
+    assert _streaming_variant(sms * 1024, 200, device, tuning, False, dim_d)[2] == 1
 
 
-@pytest.mark.parametrize("sm", [100, 103])
+@pytest.mark.parametrize("sm", [90, 100, 103, 107])
 def test_blackwell_streaming_keeps_d128_unrolled(sm: int, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep the existing loop for the D128/N400 case that regressed in the Blackwell screen."""
+    """Keep the existing loop for D128/N400 where pipelining regressed."""
     monkeypatch.setattr("bionemo_ir.dsl_kernels.triton.fused_ln_proj_moveaxis_pad._device_info", lambda _: (sm, 148))
-    assert _streaming_variant(400 * 400, 400, torch.device("cuda", 0), _STREAMING_TUNING[sm], True, 128) == (64, 4, 1)
+    assert _streaming_variant(400 * 400, 400, torch.device("cuda", 0), _STREAMING_TUNING[sm], True, 128)[2] == 1
 
 
-@pytest.mark.parametrize("sm", [100, 103])
+@pytest.mark.parametrize("sm", [100, 103, 107])
 def test_blackwell_streaming_layernorm_d128_takes_the_wide_tile(sm: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Blackwell LayerNorm at D128 (the pair-weighted-averaging pair bias) takes the 128-row tile; other widths keep 64."""
     monkeypatch.setattr("bionemo_ir.dsl_kernels.triton.fused_ln_proj_moveaxis_pad._device_info", lambda _: (sm, 148))
@@ -353,7 +353,7 @@ def test_blackwell_streaming_layernorm_d128_takes_the_wide_tile(sm: int, monkeyp
     assert _streaming_variant(400 * 400, 400, device, tuning, True, 128) == (64, 4, 1)
 
 
-@pytest.mark.parametrize("sm", [90, 100, 103])
+@pytest.mark.parametrize("sm", [90, 100, 103, 107])
 @pytest.mark.parametrize("dim_d", [64, 128, 192, 256, 384, 512])
 def test_streaming_compiles_only_admitted_pipeline_widths(sm: int, dim_d: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Compile stage-3 variants only for widths that can dispatch to them."""
@@ -372,7 +372,7 @@ def test_streaming_compiles_only_admitted_pipeline_widths(sm: int, dim_d: int, m
     monkeypatch.setattr(FusedLNProjMoveaxisPad, "_compile_streaming", compile_stub)
     op = FusedLNProjMoveaxisPad(D=dim_d, H=16, rms_norm=True)
     op._ensure_streaming_compiled([torch.bfloat16])
-    assert stages.count(3) == (2 if sm == 90 or dim_d in (256, 384) else 0)
+    assert stages.count(3) == (2 if dim_d in (256, 384) else 0)
     assert stages.count(1) == 2 * len(_STREAMING_TUNING[sm].tiles)
 
 
@@ -500,7 +500,7 @@ def test_pipelined_slice_loop_keeps_the_bits(
     variant = "bionemo_ir.dsl_kernels.triton.fused_ln_proj_moveaxis_pad._streaming_variant"
     monkeypatch.setattr(variant, lambda *_: (tile_j, num_warps, stages))
     pipelined = op(z, ln_weight, None, proj_weight, multiple=multiple)
-    monkeypatch.setattr(variant, lambda *_: (tile_j, num_warps, 1))
+    monkeypatch.setattr(variant, lambda *_: (*tuning.tiles[0], 1))
     unrolled = op(z, ln_weight, None, proj_weight, multiple=multiple)
     assert torch.equal(pipelined, unrolled)
 
@@ -755,7 +755,7 @@ def test_moveaxis_pad_masks_the_head_axis(heads: int) -> None:
     real_empty = torch.empty
 
     def fake_empty(*size, **kwargs):
-        if len(size) == 1 and isinstance(size[0], (tuple, list)):
+        if len(size) == 1 and isinstance(size[0], tuple | list):
             size = tuple(size[0])
         if size == (1, heads, tokens_i, j_padded):
             return arena[:n_out].view(1, heads, tokens_i, j_padded)

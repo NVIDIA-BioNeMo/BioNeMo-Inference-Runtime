@@ -414,6 +414,32 @@ class PairUpdateBlock(nn.Module):
             output[start:stop].copy_(self._forward_wave(*(_batch_rows(arg, batch, start, stop) for arg in args)))
         return output
 
+    def _forward_pre_transition(
+        self,
+        single: torch.Tensor,
+        pair: torch.Tensor,
+        mask: torch.Tensor,
+        trimul_metadata: TriangleMultiplicationMetadata,
+        precomputed_masks: PrecomputedPairMasks | None = None,
+        precomputed_single_masks: PrecomputedSingleMasks | None = None,
+        *,
+        inplace_pair: bool = False,
+        pair_scratch: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run pair injection and triangle multiplications for a single wave, stopping before ``transition_out``."""
+        if torch.is_grad_enabled():
+            raise RuntimeError("BioIR blocks require no_grad or inference_mode; use native blocks for gradients")
+        return self._forward_wave_pre_transition(
+            single,
+            pair,
+            mask,
+            trimul_metadata,
+            precomputed_masks,
+            precomputed_single_masks,
+            inplace_pair=inplace_pair,
+            pair_scratch=pair_scratch,
+        )
+
     def _forward_wave(
         self,
         single: torch.Tensor,
@@ -427,6 +453,31 @@ class PairUpdateBlock(nn.Module):
         pair_scratch: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """:meth:`forward` on designs that run as one wave."""
+        buf_a, pair_mask_value = self._forward_wave_pre_transition(
+            single,
+            pair,
+            mask,
+            trimul_metadata,
+            precomputed_masks,
+            precomputed_single_masks,
+            inplace_pair=inplace_pair,
+            pair_scratch=pair_scratch,
+        )
+        return self.transition_out(buf_a, mask=pair_mask_value, residual=True, inplace=True)
+
+    def _forward_wave_pre_transition(
+        self,
+        single: torch.Tensor,
+        pair: torch.Tensor,
+        mask: torch.Tensor,
+        trimul_metadata: TriangleMultiplicationMetadata,
+        precomputed_masks: PrecomputedPairMasks | None,
+        precomputed_single_masks: PrecomputedSingleMasks | None,
+        *,
+        inplace_pair: bool = False,
+        pair_scratch: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-wave pair injection and triangle multiplications, stopping before ``transition_out``."""
         pair_mask = (
             precomputed_masks.pair_mask if precomputed_masks is not None else mask.unsqueeze(-1) & mask.unsqueeze(-2)
         )
@@ -486,7 +537,7 @@ class PairUpdateBlock(nn.Module):
                 update = self.tri_mult_in(buf_b, pair_mask, trimul_metadata=trimul_metadata)
                 buf_a = self._masked_residual(buf_b, update, pair_mask_value)
                 del update, buf_b
-        return self.transition_out(buf_a, mask=pair_mask_value, residual=True, inplace=True)
+        return buf_a, pair_mask_value
 
 
 def with_cuda_graph(block: nn.Module, *, max_graphs: int = 1) -> CUDAGraphOptimizationTracker:

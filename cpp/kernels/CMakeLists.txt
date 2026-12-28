@@ -26,6 +26,8 @@ if(BIOIR_BUILD_CLAUDE_KIT_KERNELS)
                                                    bioir_cutlass_headers)
   set(BIOIR_CLAUDE_KIT_TRIATTN_DIR
       "${CMAKE_CURRENT_LIST_DIR}/claude_kit_triangle_attention_sm90_D32")
+  set(BIOIR_KF_PAIR_TRANSITION_SM90_DIR
+      "${CMAKE_CURRENT_LIST_DIR}/kf_pair_transition_sm90")
   target_sources(
     _cutedsl_kernels
     PRIVATE "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/bindings.cpp"
@@ -34,12 +36,16 @@ if(BIOIR_BUILD_CLAUDE_KIT_KERNELS)
             "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/stage_bias.cu"
             "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/fa3_utils.h"
             "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/kernel.cuh"
-            "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/launcher.h")
+            "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}/launcher.h"
+            "${BIOIR_KF_PAIR_TRANSITION_SM90_DIR}/bindings.cpp"
+            "${BIOIR_KF_PAIR_TRANSITION_SM90_DIR}/kernel.cu"
+            "${BIOIR_KF_PAIR_TRANSITION_SM90_DIR}/launcher.h")
   target_include_directories(_cutedsl_kernels
                              PRIVATE "${BIOIR_CLAUDE_KIT_TRIATTN_DIR}")
   target_compile_definitions(
     _cutedsl_kernels
     PRIVATE BIOIR_WITH_CLAUDE_KIT=1
+            BIOIR_WITH_KF_PAIR_TRANSITION_SM90=1
             $<$<COMPILE_LANGUAGE:CUDA>:CUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED>)
   target_compile_options(
     _cutedsl_kernels

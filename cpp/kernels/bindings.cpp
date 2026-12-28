@@ -155,6 +155,15 @@ void bind(nb::module_& module);
 } // namespace bioir::claude_kit_triangle_attention_sm90_d32
 #endif
 
+#if defined(BIOIR_WITH_KF_PAIR_TRANSITION_SM90)
+namespace bioir::kf_pair_transition_sm90
+{
+
+void bind(nb::module_& module);
+
+} // namespace bioir::kf_pair_transition_sm90
+#endif
+
 namespace bioir::heuristic
 {
 
@@ -250,6 +259,9 @@ NB_MODULE(_cutedsl_kernels, module)
   window_attention::bind(module);
 #if defined(BIOIR_WITH_CLAUDE_KIT)
   bioir::claude_kit_triangle_attention_sm90_d32::bind(module);
+#endif
+#if defined(BIOIR_WITH_KF_PAIR_TRANSITION_SM90)
+  bioir::kf_pair_transition_sm90::bind(module);
 #endif
   bioir::heuristic::bind(module);
   (void) preload_registered_kernels_if_context_active();

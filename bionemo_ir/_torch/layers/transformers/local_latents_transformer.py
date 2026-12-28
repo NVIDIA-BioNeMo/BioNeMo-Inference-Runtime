@@ -18,6 +18,7 @@ import math
 import os
 import threading
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from typing import NamedTuple
 
 import torch
@@ -31,6 +32,14 @@ from bionemo_ir._torch.attention_backend.utils import (
     precompute_single_masks,
 )
 from bionemo_ir._torch.custom_ops.fused_ln_proj_moveaxis_pad import LNProjMoveaxisPad
+from bionemo_ir._torch.custom_ops.kf_pair_transition_sm90 import (
+    PackedPairTransitionWeights,
+    invalidate_pair_transition_pack,
+    is_kf_pair_transition_sm90_available,
+    is_pack_current,
+    pack_pair_transition_weights,
+    run_kf_pair_transition_bias,
+)
 from bionemo_ir._torch.graph_optimization.region import GraphRegion
 from bionemo_ir._torch.layers.attention import attention_projection_stream
 from bionemo_ir._torch.layers.token_padding import (
@@ -39,7 +48,11 @@ from bionemo_ir._torch.layers.token_padding import (
     round_up_tokens,
     unpad_trunk_tokens,
 )
-from bionemo_ir._torch.layers.transformers.blocks import ConditionedTransformerBlock, PairUpdateBlock
+from bionemo_ir._torch.layers.transformers.blocks import (
+    ConditionedTransformerBlock,
+    PairUpdateBlock,
+    pair_subbatch_size,
+)
 from bionemo_ir._torch.layers.transformers.diffusion_transformer import (
     _bias_projection_params,
     _invalidate_folded_weights_hook,
@@ -60,6 +73,12 @@ from bionemo_ir._torch.layers.triangle_nodes import (
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.dsl_kernels.triton.rms_linear_add import rms_linear_add
 from bionemo_ir.runtime.buffers import PreallocatedBuffers
+
+# Tracks the LocalLatentsTransformer instance currently driving its own trunk_graph.
+# Unmanaged enclosing CUDA graphs cannot be invalidated on weight edits or retain
+# pre-quantized E4M3 packs across repacking, so the SM90a fused path only runs under
+# capture when trunk_graph owns the capture.
+_ACTIVE_TRUNK_GRAPH_OWNER: ContextVar[int | None] = ContextVar("_bioir_active_trunk_graph_owner", default=None)
 
 
 class RFProteinaTrunkLayer(ConditionedTransformerBlock):
@@ -246,6 +265,15 @@ class LocalLatentsTransformer(nn.Module):
                 for i in range(config.num_layers)
             ]
         )
+        self._enable_fp8 = config.enable_fp8 if enable_fp8 is None else enable_fp8
+        self._sm90_ptb_eligible = (
+            self._enable_fp8
+            and self.dtype == torch.bfloat16
+            and config.pair_dim == 384
+            and config.pair_transition_expansion == 2
+            and config.num_heads == 12
+            and abs(float(config.norm_epsilon) - 1e-5) <= 1e-9
+        )
         self.pair_update_layers = nn.ModuleList(
             [
                 RFProteinaPairUpdate(
@@ -257,7 +285,7 @@ class LocalLatentsTransformer(nn.Module):
                     pair_write=config.pair_write,
                     pair_mask_left_aligned=config.pair_mask_left_aligned,
                     trimul_high_precision=config.trimul_high_precision,
-                    enable_fp8=config.enable_fp8 if enable_fp8 is None else enable_fp8,
+                    enable_fp8=self._enable_fp8,
                     eps=config.norm_epsilon,
                     dtype=self.dtype,
                     trimul_bias=config.trimul_bias,
@@ -317,6 +345,8 @@ class LocalLatentsTransformer(nn.Module):
             single_last=tuple(k for k in spec.single_last if k != "padding_mask"),
         )
         set_trimul_token_padding(self, self.enable_token_pad)
+        self._sm90_ptb_captured: dict[int, tuple[nn.Module, PackedPairTransitionWeights]] = {}
+        self._sm90_ptb_in_flight = 0
         self.trunk_graph = GraphRegion(self, "trunk_step", config.graph_optimization_config)
         self._folded_weights_lock = threading.Lock()
         self._folded_weights_gen = 0
@@ -324,7 +354,8 @@ class LocalLatentsTransformer(nn.Module):
             tuple[
                 _ParamCacheKey,
                 dict[int, tuple[tuple[int, ...], torch.Tensor, torch.Tensor]],
-                tuple[torch.Tensor, torch.Tensor],
+                dict[int, tuple[torch.Tensor, torch.Tensor | None]] | None,
+                tuple[torch.Tensor, ...],
                 tuple[torch.cuda.Stream, torch.cuda.Event] | None,
             ]
             | None
@@ -344,6 +375,8 @@ class LocalLatentsTransformer(nn.Module):
         state.pop("_folded_weights_lock", None)
         state["_shared_pair_bias_cache"] = None
         state["_z_cycle_weight_cache"] = None
+        state["_sm90_ptb_captured"] = {}
+        state["_sm90_ptb_in_flight"] = 0
         return state
 
     def __setstate__(self, state: dict[str, object]) -> None:
@@ -352,12 +385,26 @@ class LocalLatentsTransformer(nn.Module):
         self._folded_weights_gen = getattr(self, "_folded_weights_gen", 0)
         self._shared_pair_bias_cache = None
         self._z_cycle_weight_cache = None
+        self._sm90_ptb_captured = {}
+        self._sm90_ptb_in_flight = 0
 
     def _invalidate_folded_weights(self) -> None:
         with self._folded_weights_lock:
             self._folded_weights_gen += 1
             self._shared_pair_bias_cache = None
             self._z_cycle_weight_cache = None
+
+    def _reset_sm90_ptb_state(self) -> None:
+        """Reset captured trunk graphs (when pinned to SM90a packs) and clear transition packs."""
+        with self._folded_weights_lock:
+            has_captured = bool(self._sm90_ptb_captured)
+        if has_captured:
+            self.trunk_graph.reset()
+            with self._folded_weights_lock:
+                self._sm90_ptb_captured.clear()
+        for pair_update in self.pair_update_layers:
+            if pair_update is not None:
+                invalidate_pair_transition_pack(pair_update.transition_out)
 
     def post_load_weights(self) -> None:
         """Drop cached folded weights so the next pass rebuilds them from loaded parameters.
@@ -366,9 +413,12 @@ class LocalLatentsTransformer(nn.Module):
         parameter version counter.
         """
         self._invalidate_folded_weights()
+        self._reset_sm90_ptb_state()
 
     def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> "LocalLatentsTransformer":
         self._invalidate_folded_weights()
+        if hasattr(self, "pair_update_layers"):
+            self._reset_sm90_ptb_state()
         return super()._apply(fn, recurse=recurse)
 
     def _init_heads(self, config: BaseConfig) -> None:
@@ -392,6 +442,23 @@ class LocalLatentsTransformer(nn.Module):
             self.insertion_q_proj = nn.Linear(config.token_dim, config.token_dim, bias=False, dtype=self.dtype)
             self.insertion_k_proj = nn.Linear(config.token_dim, config.token_dim, bias=False, dtype=self.dtype)
             self._insertion_head_scale = config.token_dim**-0.5
+
+    def _invalidate_stale_sm90_ptb_graphs(self) -> None:
+        """Drop captured trunk graphs if any pair-transition weight baked into an SM90a E4M3 pack changed."""
+        with self._folded_weights_lock:
+            items = tuple(self._sm90_ptb_captured.values())
+            in_flight = self._sm90_ptb_in_flight
+        if not items:
+            return
+        if in_flight == 0 and not any(tracker.graph_state_by_key for tracker in self.trunk_graph.all_trackers()):
+            with self._folded_weights_lock:
+                if self._sm90_ptb_in_flight == 0:
+                    self._sm90_ptb_captured.clear()
+            return
+        if any(not is_pack_current(transition, packed) for transition, packed in items):
+            self.trunk_graph.reset()
+            with self._folded_weights_lock:
+                self._sm90_ptb_captured.clear()
 
     def _padded_tokens(self, tokens: int) -> int:
         """The token count the layers run at: ``tokens`` rounded up to the TriMul alignment when padding is on."""
@@ -481,9 +548,19 @@ class LocalLatentsTransformer(nn.Module):
         Rebuilt per call so weight loading and in-place edits are observed, as the decoder's bias precompute is;
         one fold covers every shared layer, and each group takes its rows.
         """
+        shared, _ = self._fold_shared_pair_bias_weights_and_bf16(want_bf16=False)
+        return shared
+
+    def _fold_shared_pair_bias_weights_and_bf16(
+        self, *, want_bf16: bool = False
+    ) -> tuple[
+        dict[int, tuple[tuple[int, ...], torch.Tensor, torch.Tensor]],
+        dict[int, tuple[torch.Tensor, torch.Tensor | None]],
+    ]:
+        """Fold shared pair-bias weights (FP32) and optionally pre-cast contiguous BF16 slices for SM90a fusion."""
         groups = [group for group in self._shared_pair_bias_groups if len(group) in self._shared_pair_bias]
         if not groups:
-            return {}
+            return {}, {}
         layers = [self.transformer_layers[i] for group in groups for i in group]
         param = layers[0].mha.proj_z[-1].weight
         capturing = _is_device_stream_capturing(param.device)
@@ -495,22 +572,38 @@ class LocalLatentsTransformer(nn.Module):
                 gen = self._folded_weights_gen
                 cached = self._shared_pair_bias_cache
                 if cached is not None and _params_cache_matches(cached[0], cache_key[0], params):
-                    _sync_cuda_cache_consumer(cached[2], cached[3])
-                    return cached[1]
+                    if not want_bf16 or cached[2] is not None:
+                        _sync_cuda_cache_consumer(cached[3], cached[4])
+                        return cached[1], cached[2] or {}
         folded = build_bias_mega_weight(layers, attn_attr="mha", dtype=torch.float32)  # [layers * heads, pair_dim]
         unit_gamma = torch.ones(folded.shape[-1], device=folded.device, dtype=torch.float32)
-        shared, start = {}, 0
+        build_bf16 = want_bf16 or (self._sm90_ptb_eligible and self.dtype == torch.bfloat16)
+        folded_bf16 = folded.to(torch.bfloat16).contiguous() if build_bf16 else None
+        shared, shared_bf16, start = {}, {}, 0
+        heads = self.config.num_heads
         for group in groups:
-            rows = len(group) * self.config.num_heads
+            rows = len(group) * heads
             shared[group[0]] = (group, folded[start : start + rows], unit_gamma)
+            if folded_bf16 is not None and len(group) in (1, 2):
+                f0 = folded_bf16[start : start + heads]
+                f1 = folded_bf16[start + heads : start + 2 * heads] if len(group) == 2 else None
+                shared_bf16[group[0]] = (f0, f1)
             start += rows
         if cache_key is not None:
-            tensors = (folded, unit_gamma)
+            tensors: tuple[torch.Tensor, ...] = (
+                (folded, unit_gamma, folded_bf16) if folded_bf16 is not None else (folded, unit_gamma)
+            )
             ready = _record_cuda_cache_ready(tensors)
             with self._folded_weights_lock:
                 if self._folded_weights_gen == gen:
-                    self._shared_pair_bias_cache = (cache_key, shared, tensors, ready)
-        return shared
+                    self._shared_pair_bias_cache = (
+                        cache_key,
+                        shared,
+                        shared_bf16 if folded_bf16 is not None else None,
+                        tensors,
+                        ready,
+                    )
+        return shared, shared_bf16
 
     def _project_shared_pair_biases(
         self,
@@ -634,6 +727,113 @@ class LocalLatentsTransformer(nn.Module):
         main = torch.cuda.current_stream(single.device)
         return main, attention_projection_stream(main)
 
+    def _sm90_bias_norms_compatible(self, group: tuple[int, ...]) -> bool:
+        """Whether every consumer in ``group`` uses bias-free RMSNorm with ``eps == 1e-5``."""
+        for idx in group:
+            proj_z = self.transformer_layers[idx].mha.proj_z
+            if (
+                len(proj_z) <= 1
+                or not isinstance(proj_z[0], nn.RMSNorm)
+                or getattr(proj_z[0], "bias", None) is not None
+                or getattr(proj_z[-1], "bias", None) is not None
+            ):
+                return False
+            eps = getattr(proj_z[0], "eps", None)
+            if eps is None or abs(float(eps) - 1e-5) > 1e-9:
+                return False
+        return True
+
+    def _run_pair_update(
+        self,
+        pair_update: RFProteinaPairUpdate,
+        single: torch.Tensor,
+        pair: torch.Tensor,
+        padding_mask: torch.Tensor,
+        trimul_metadata: TriangleMultiplicationMetadata,
+        *,
+        precomputed_masks: PrecomputedPairMasks | None,
+        precomputed_single_masks: PrecomputedSingleMasks | None,
+        inplace_pair: bool,
+        pair_scratch: torch.Tensor | None,
+        next_bias_entry: tuple[tuple[int, ...], torch.Tensor, torch.Tensor | None] | None,
+        next_bias_bf16: tuple[torch.Tensor, torch.Tensor | None] | None = None,
+        carried: torch.Tensor,
+        pair_init: torch.Tensor,
+        padded_keys: int,
+        want_sumsq: bool,
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor] | None, torch.Tensor | None]:
+        """Run one pair-update block, fusing ``transition_out`` + next-layer pair biases on SM90a when eligible."""
+        if (
+            next_bias_entry is not None
+            and pair_subbatch_size(pair.shape[0], pair.shape[1], pair_update.pair_subbatch) == pair.shape[0]
+        ):
+            group, weight_fp32, _ = next_bias_entry
+            if (
+                len(group) in (1, 2)
+                and weight_fp32.shape == (len(group) * 12, 384)
+                and self._sm90_bias_norms_compatible(group)
+                and (packed := pack_pair_transition_weights(pair_update.transition_out, pair.device)) is not None
+            ):
+                z_pre, pair_mask_value = pair_update._forward_pre_transition(
+                    single,
+                    pair,
+                    padding_mask,
+                    trimul_metadata,
+                    precomputed_masks=precomputed_masks,
+                    precomputed_single_masks=precomputed_single_masks,
+                    inplace_pair=inplace_pair,
+                    pair_scratch=pair_scratch,
+                )
+                z_pre = z_pre.contiguous()
+                pair_storage = pair.untyped_storage().data_ptr()
+                reuse_pair = (
+                    pair_storage != carried.untyped_storage().data_ptr()
+                    and pair_storage != pair_init.untyped_storage().data_ptr()
+                    and pair.is_contiguous()
+                )
+                if next_bias_bf16 is not None:
+                    fold0, fold1 = next_bias_bf16
+                else:
+                    fold0 = weight_fp32[:12].to(torch.bfloat16).contiguous()
+                    fold1 = weight_fp32[12:24].to(torch.bfloat16).contiguous() if len(group) == 2 else None
+                fused = run_kf_pair_transition_bias(
+                    z_pre,
+                    packed,
+                    padding_mask,
+                    fold0,
+                    fold1,
+                    z_out=pair if reuse_pair else None,
+                    padded_keys=padded_keys,
+                    with_row_sumsq=want_sumsq,
+                )
+                if fused is not None:
+                    if _is_device_stream_capturing(pair.device):
+                        # Only trunk_graph-owned captures reach this branch; pin the packed tensors
+                        # so eager re-quantization cannot free addresses baked into a live trunk graph.
+                        with self._folded_weights_lock:
+                            self._sm90_ptb_captured[id(pair_update.transition_out)] = (
+                                pair_update.transition_out,
+                                packed,
+                            )
+                    z_out, bout0, bout1, rs_out = fused
+                    biases = {group[0]: bout0}
+                    if bout1 is not None:
+                        biases[group[1]] = bout1
+                    return z_out, biases, rs_out if want_sumsq else None
+                return pair_update.transition_out(z_pre, mask=pair_mask_value, residual=True, inplace=True), None, None
+
+        updated = pair_update(
+            single,
+            pair,
+            padding_mask,
+            trimul_metadata,
+            precomputed_masks=precomputed_masks,
+            precomputed_single_masks=precomputed_single_masks,
+            inplace_pair=inplace_pair,
+            pair_scratch=pair_scratch,
+        )
+        return updated, None, None
+
     def trunk_step(
         self,
         *,
@@ -680,15 +880,26 @@ class LocalLatentsTransformer(nn.Module):
         initial = carried.untyped_storage().data_ptr() == pair_init.untyped_storage().data_ptr()
         can_overwrite_carried = self.recycle_enabled and not return_pair and not initial
         pair_owned = False
-        shared_bias_weights = self._fold_shared_pair_bias_weights()
+        tokens = pair.shape[1]
+        capturing = _is_device_stream_capturing(pair.device)
+        use_sm90_ptb = (
+            self._sm90_ptb_eligible
+            and pair.dtype == torch.bfloat16
+            and 16 <= tokens <= 65535
+            and (not capturing or _ACTIVE_TRUNK_GRAPH_OWNER.get() == id(self))
+            and is_kf_pair_transition_sm90_available(pair.device)
+        )
+        shared_bias_weights, shared_bias_bf16 = self._fold_shared_pair_bias_weights_and_bf16(want_bf16=use_sm90_ptb)
         # The last shared projection reads the pair the pass ends with, so its row sums are the recycle's.
         sums_layer = self._shared_pair_bias_groups[-1][0] if self._recycles_pair_from_sums() else None
         pair_sumsq = None
         pair_biases: dict[int, torch.Tensor] = {}
         main, aux = self._attention_streams(single, metadata)
         forked = False
+        pad_mult = self._pair_bias_pad_multiple
+        padded_keys = ((tokens + pad_mult - 1) // pad_mult) * pad_mult if pad_mult > 0 else tokens
         for i, layer in enumerate(self.transformer_layers):
-            if i in shared_bias_weights:
+            if i in shared_bias_weights and i not in pair_biases:
                 pair_biases, pair_sumsq = self._project_shared_pair_biases(
                     pair, *shared_bias_weights[i], with_row_sumsq=i == sums_layer
                 )
@@ -725,7 +936,9 @@ class LocalLatentsTransformer(nn.Module):
                 )
                 else None
             )
-            pair = pair_update(
+            next_idx = i + 1
+            pair, fused_biases, fused_sumsq = self._run_pair_update(
+                pair_update,
                 single,
                 pair,
                 padding_mask,
@@ -734,7 +947,17 @@ class LocalLatentsTransformer(nn.Module):
                 precomputed_single_masks=precomputed_single_masks,
                 inplace_pair=pair_owned,
                 pair_scratch=pair_scratch,
+                next_bias_entry=shared_bias_weights.get(next_idx) if use_sm90_ptb else None,
+                next_bias_bf16=shared_bias_bf16.get(next_idx) if use_sm90_ptb else None,
+                carried=carried,
+                pair_init=pair_init,
+                padded_keys=padded_keys,
+                want_sumsq=next_idx == sums_layer,
             )
+            if fused_biases is not None:
+                pair_biases = fused_biases
+                if fused_sumsq is not None:
+                    pair_sumsq = fused_sumsq
             pair_owned = True
         if self.recycle_enabled and not return_pair:
             pair = self._recycle_pair(pair, pair_init, pair_sumsq, out=None if initial else carried, active=recycles)
@@ -788,6 +1011,9 @@ class LocalLatentsTransformer(nn.Module):
             masks = self.prepare_masks(padding_mask)
         n_true = padding_mask.shape[-1]
         padded = self._padded_tokens(n_true)
+        enclosing_capture = _is_device_stream_capturing(pair.device)
+        if not pair_in_buffers and not enclosing_capture:
+            self._invalidate_stale_sm90_ptb_graphs()
         pair_buffers = (
             self.initial_pair_buffers(padding_mask.shape[0], n_true, padding_mask.device)
             if pair_in_buffers or pair.dtype == self.dtype
@@ -797,6 +1023,8 @@ class LocalLatentsTransformer(nn.Module):
             if pair_buffers is None or pair.data_ptr() != pair_buffers[0].data_ptr():
                 raise ValueError("pair_in_buffers needs pair to be the first of the trunk's initial-pair buffers")
             pair_init, first_pair = pair_buffers
+            if not enclosing_capture:
+                self._invalidate_stale_sm90_ptb_graphs()
         else:
             pair_init = _masked_pair(pair, padding_mask, padded, out=pair_buffers)
             first_pair = pair_init if pair_buffers is None else pair_buffers[1]
@@ -845,20 +1073,31 @@ class LocalLatentsTransformer(nn.Module):
         single = torch.zeros_like(single_init) if self.recycle_enabled else single_init
         pair = first_pair
         passes = depth if self.recycle_enabled else 1
-        for cycle in range(passes):
-            recycles = None
-            if self.recycle_enabled:
-                recycles = self._recycle_next if cycle + 1 < passes else self._recycle_none
-            single, pair = self.trunk_graph(
-                single=single,
-                pair=pair,
-                condition=condition[cycle] if condition.ndim == 4 else condition,
-                prepare_condition=prepare_condition,
-                inplace_single=inplace_single,
-                recycles=recycles,
-                return_pair=return_pair and cycle + 1 == passes,
-                **step,
-            )
+        owner_token = None
+        if not enclosing_capture:
+            with self._folded_weights_lock:
+                self._sm90_ptb_in_flight += 1
+            owner_token = _ACTIVE_TRUNK_GRAPH_OWNER.set(id(self))
+        try:
+            for cycle in range(passes):
+                recycles = None
+                if self.recycle_enabled:
+                    recycles = self._recycle_next if cycle + 1 < passes else self._recycle_none
+                single, pair = self.trunk_graph(
+                    single=single,
+                    pair=pair,
+                    condition=condition[cycle] if condition.ndim == 4 else condition,
+                    prepare_condition=prepare_condition,
+                    inplace_single=inplace_single,
+                    recycles=recycles,
+                    return_pair=return_pair and cycle + 1 == passes,
+                    **step,
+                )
+        finally:
+            if owner_token is not None:
+                _ACTIVE_TRUNK_GRAPH_OWNER.reset(owner_token)
+                with self._folded_weights_lock:
+                    self._sm90_ptb_in_flight -= 1
 
         (single,) = unpad_trunk_tokens(single, n_true=n_true, kinds=("single",))
         if inplace_single:

@@ -27,6 +27,7 @@ before calling `score_dockq` and pass its path; this module does not edit CIFs.
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from collections.abc import Iterable, Sequence
@@ -42,6 +43,34 @@ NO_NATIVE_INTERFACES = "Could not find interfaces in the native"
 DOCKQ_UNSUPPORTED_TYPES = frozenset({"rna", "dna"})
 
 _STDERR_TAIL = 2000
+
+
+def _sanitize_nonfinite(value: Any) -> Any:
+    """Encode non-finite diagnostic floats as strings so result JSON stays RFC 8259 strict.
+
+    DockQ 2.1.3 can emit literal ``Infinity`` in per-interface diagnostics (for example
+    ``LRMSD`` on small-molecule interfaces). Keep the raw DockQ sidecar untouched and
+    sanitize only the copy embedded in the result row.
+    """
+    if isinstance(value, dict):
+        return {k: _sanitize_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_nonfinite(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    return value
+
+
+def _parse_unit_score(value: Any, name: str) -> float:
+    """Validate that a headline metric is a finite float in ``[0.0, 1.0]``."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"report has no {name} value")
+    score = float(value)
+    if not math.isfinite(score) or not 0.0 <= score <= 1.0:
+        raise ValueError(f"{name} must be finite in [0, 1], got {value!r}")
+    return score
 
 
 def _scorer_env() -> dict[str, str]:
@@ -88,9 +117,7 @@ def score_lddt(ost_cmd: str, model_cif: str | Path, native_cif: str | Path, out_
     # failed score, not a crash and not a silent null.
     try:
         lddt = json.loads(Path(out_json).read_text())["lddt"]
-        if lddt is None:
-            raise ValueError("report has no lddt value")
-        row["lddt"] = float(lddt)
+        row["lddt"] = _parse_unit_score(lddt, "lddt")
     except (OSError, ValueError, TypeError, KeyError) as exc:
         row["lddt"] = None
         row["lddt_stderr"] = f"{proc.stderr[-_STDERR_TAIL:]}\ninvalid lDDT report: {exc}"
@@ -166,10 +193,10 @@ def score_dockq(
     try:
         data = json.loads(Path(out_json).read_text())
         row.update(
-            dockq=float(data["GlobalDockQ"]),
+            dockq=_parse_unit_score(data["GlobalDockQ"], "GlobalDockQ"),
             dockq_status="ok",
             dockq_mapping=data.get("best_mapping_str"),
-            dockq_interfaces=data.get("best_result"),
+            dockq_interfaces=_sanitize_nonfinite(data.get("best_result")),
             dockq_json=str(out_json),
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:

@@ -15,9 +15,15 @@
 # limitations under the License.
 name: bench-perf-oss
 description: >-
-  Compare BioIR vs OSS folding performance: model.forward() latency,
-  GPU use, lDDT and DockQ with matched inputs. Use for benchmark setup,
-  execution or audits; excludes affinity heads and Ray throughput.
+  Benchmark BioIR vs OSS structure folding on matched inputs: provision
+  isolated Python, conda, and system environments; clone and apply
+  reversible input patches to pinned OSS repos; inspect GPU, CUDA,
+  DeepSpeed, and library/ELF dependencies; rebuild and verify the
+  RCSB/wwPDB and NVIDIA MSA Search NIM dataset; run GPU-synced
+  model.forward() timing with an out-of-process NVML telemetry sidecar;
+  score OpenStructure lDDT and DockQ; validate result JSON contracts;
+  compute speedup summaries, plot latency charts, and optionally bundle
+  artifacts. Excludes affinity heads and Ray throughput.
 license: Apache-2.0
 metadata:
   author: NVIDIA Corporation

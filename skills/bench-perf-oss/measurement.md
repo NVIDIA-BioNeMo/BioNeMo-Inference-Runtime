@@ -788,11 +788,16 @@ not use it as the headline GPU number.
 
 **Power (W) and clock rates (MHz) are headline GPU numbers.** A
 single snapshot after `cuda.synchronize()` is usually idle again
-(SM clock already dropped). Sample on a sidecar thread during the
-measured forward, outside the timing window. Do not call
-`nvidia-smi` on the thread that runs `timed_forward`.
+(SM clock already dropped). Sample in an **out-of-process NVML sidecar**
+with `CUDA_VISIBLE_DEVICES=""` during the measured forward, outside the
+timing window. Do not spawn `nvidia-smi` from an in-process Python
+thread while `timed_forward` runs: fork/exec and GIL contention slow
+host-bound eager PyTorch forwards (observed up to +38% on GH200) while
+leaving CUDA-graphed BioIR runs unchanged, inflating reported speedups.
 
-[`harness/gpu_telemetry.py`](harness/gpu_telemetry.py) implements this.
+[`harness/gpu_telemetry.py`](harness/gpu_telemetry.py) implements this
+out-of-process NVML sidecar (with an `nvidia-smi` fallback when
+`pynvml` is absent).
 
 Per timed sample, write `gpu_telemetry`:
 
@@ -818,8 +823,25 @@ per-sample means, plus the union of throttle reasons. Phase 6
 prints both, and names the gap between `clocks.max.sm` and the
 observed SM mean.
 
-Wire it as `sampler.start(); try: elapsed = timed_forward(...) finally:
-telemetry = sampler.stop()` and store `telemetry` as `gpu_telemetry`.
+Wire one persistent sidecar around the sample loop as
+`with GpuSampler() as sampler:` and bracket each timed call with
+`sampler.start(); try: elapsed = timed_forward(...) finally:
+telemetry = sampler.stop()`. `GpuSampler` resolves
+`CUDA_VISIBLE_DEVICES` automatically (numeric index or `GPU-...` UUID)
+so the sidecar polls the same physical device even with its own
+`CUDA_VISIBLE_DEVICES=""`, or pass `gpu_uuid` explicitly to lock a
+specific physical GPU. Standalone `start()`/`stop()` without `with`
+also works and reaps the sidecar on `stop()`.
+
+**Keep execution regimes separate when comparing across runtimes.**
+The `bench-perf-oss` headline clock measures warm `model.forward()`
+after a per-sample warmup call (so every size bucket captures its CUDA
+graphs or compiled kernels before the timed call). When reporting
+companion product numbers — especially against standalone C++/CUDA
+binaries — keep three clocks distinct: `warm_forward` (GPU-synced
+forward only), `warm_request` (resident worker request to closed CIF),
+and `cold_job` (`execve` to closed CIF). Never compare a warm resident
+pass against a cold single-process CLI invocation.
 
 After an OOM, record `status="oom"` for that sample and every larger
 sample on that backend. Do not skip to a still-larger shape.
@@ -1026,10 +1048,20 @@ below; build any scorer-only DockQ input copy before calling it.
    a protein chain and mapping fails. In a scorer-only copy, change
    only those declared ligand chains to `HETATM`; record the operation
    and apply the rule to both sides. Never infer ligand chains from
-   residue names.
-1. When DockQ identifies a limited model/native sequence mismatch,
-   lock the smallest required `--allowed_mismatches` value globally
-   for the comparison. Do not tune it independently per side.
+   residue names. Also resolve ground-truth ligand `label_asym_id`
+   values from the native mmCIF itself rather than assuming request
+   chain IDs transfer (for example, `7UX8` uses native ligand labels
+   `C, D, F, G` while the request uses `C, D, E, F`).
+1. DockQ 2.1.3 can emit literal `Infinity` in per-interface diagnostics
+   (such as `LRMSD` on small-molecule interfaces like `7R1L`).
+   [`harness/scoring.py`](harness/scoring.py) encodes non-finite values
+   inside `dockq_interfaces` as strings so result JSON stays RFC 8259
+   valid (`allow_nan=False`), while keeping headline `lddt` and
+   `GlobalDockQ` strictly finite in `[0, 1]`.
+1. When DockQ identifies a limited model/native sequence mismatch
+   (for example, `8SX8` chain A), lock the smallest required
+   `--allowed_mismatches` value globally for the comparison. Do not
+   tune it independently per side.
 1. Aggregate as a **mean over scored samples**, reported with the
    count, per side. Do not average across sides, and do not fill a
    `null` with the set mean.

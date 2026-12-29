@@ -63,6 +63,18 @@ def _check_unit_interval(problems: list[str], where: str, key: str, value: Any) 
         problems.append(f"{where}: {key} must be null or in [0, 1], got {value!r}")
 
 
+def _check_finite_nested(problems: list[str], where: str, value: Any) -> None:
+    """Reject raw NaN or Infinity anywhere inside a JSON object so artifacts stay RFC 8259 strict."""
+    if isinstance(value, float) and not math.isfinite(value):
+        problems.append(f"{where}: non-finite float {value!r} is not valid strict JSON")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_finite_nested(problems, f"{where}.{key}", item)
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_finite_nested(problems, f"{where}[{idx}]", item)
+
+
 def check_row(sid: str, row: dict[str, Any], *, compile_column: bool) -> list[str]:
     """Problems with one sample row."""
     where = f"samples[{sid}]"
@@ -130,6 +142,7 @@ def check_row(sid: str, row: dict[str, Any], *, compile_column: bool) -> list[st
 def check_file(data: dict[str, Any]) -> list[str]:
     """Problems with one result file."""
     problems: list[str] = []
+    _check_finite_nested(problems, "file", data)
     backend = data.get("backend")
     if not isinstance(backend, str) or not (backend.startswith("bioir_") or backend in {"oss_eager", "oss_compile"}):
         problems.append(f"backend must be bioir_*, oss_eager, or oss_compile, got {backend!r}")

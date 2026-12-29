@@ -312,6 +312,17 @@ attachment, seed, and sampling knobs instead.
 A later upstream revision may fix the bug, but it is not the declared
 `v2.2.1` reference and must not replace the pin mid-benchmark.
 
+### Upstream `parse/csv.py` paired-MSA deduplication on heteromers
+
+In Boltz `v2.2.1`, `src/boltz/data/parse/csv.py` deduplicates identical
+sequences per chain inside paired CSV files before cross-chain pairing.
+BioIR preserves every paired row up to the cap. On heteromer targets
+with repeated sequences in one chain (`7R1L`, `8AD2`, `7WR3_A_C`), OSS
+can therefore retain 1 to 4 fewer paired rows (0.15% to 0.45% depth
+difference) despite identical staged inputs. Record the observed paired
+row counts on both sides and disclose this upstream parser behavior
+rather than editing `parse/csv.py`.
+
 ## Custom-template parser normalization
 
 The official parser reads every entity in a supplied template mmCIF.
@@ -488,16 +499,23 @@ one `F.scaled_dot_product_attention` call, and keep the `q`, `k`, `v`,
 - the scale stays the default `1/sqrt(head_dim)`, as upstream
 - the sigmoid gate and output projection are unchanged
 
-The attention runs under the outer bf16 autocast instead of float32,
-so child outputs drift from upstream; judge that with lDDT and DockQ,
-not with tensor diffs.
+Upstream `boltz/model/models/boltz2.py` disables CUDA autocast around
+`structure_module.sample` (`torch.autocast("cuda", enabled=False)`), so
+no outer bf16 autocast reaches `AttentionPairBias`. The patch itself
+must enter `torch.autocast("cuda", dtype=torch.bfloat16)` around the
+attention call when the model runs in bf16; otherwise SDPA stays in
+float32. Because the attention then runs in bf16 instead of float32,
+child outputs drift from upstream; judge that with lDDT and DockQ, not
+with tensor diffs.
 
 This is a compute-path change and therefore a declared Boltz-2
-exception to the generic input-side-only patch rule. The harness
-installs it before the compile wrappers on the same model the eager
-column times, so both OSS columns run the patched `score_model`.
-Record it in `oss_patches` with its file, what it replaces, and why,
-and state it in the report next to every OSS number.
+exception to the generic input-side-only patch rule. On SM90, this
+patch accelerates eager OSS Boltz-2 by roughly 1.15x geomean on its
+own. When reporting release baselines, keep untouched stock `v2.2.1`
+eager separate from patched eager (or state explicitly that `oss_eager`
+carries the compute patch alongside `oss_compile`). Record the patch in
+`oss_patches` with its file, what it replaces, and why, and state it in
+the report next to every patched OSS number.
 
 ## Scoring and report checks
 

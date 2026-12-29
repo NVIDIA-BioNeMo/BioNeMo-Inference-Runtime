@@ -1017,7 +1017,7 @@
    "partial_input_monomer_short_generated.cif"
   ],
   "generate_s": 8.6,
-  "inputs": "/workspace/tensorrt_bionemo/workdir/rfd4/design_family/ref/partial_input_monomer_short.cif",
+  "inputs": "/workspace/bionemo_ir/workdir/rfd4/design_family/ref/partial_input_monomer_short.cif",
   "n_draws": 63,
   "name": "partial_f05",
   "overrides": [

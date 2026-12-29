@@ -1763,7 +1763,7 @@
    "monomer-short_generated.cif"
   ],
   "generate_s": 38.9,
-  "inputs": "/workspace/tensorrt_bionemo/3rdparty/RFProteina-dev/data/benchmarks/monomer/monomer-short.cif.zst",
+  "inputs": "/workspace/bionemo_ir/3rdparty/RFProteina-dev/data/benchmarks/monomer/monomer-short.cif.zst",
   "n_draws": 146,
   "name": "monomer_short",
   "overrides": [],

@@ -303,7 +303,13 @@ class _StubTrunk(nn.Module):
         num_cycles: int = 1,
         generator: torch.Generator | None = None,
         row_generator: torch.Generator | None = None,
+        distogram_head: nn.Module | None = None,
+        distogram_bins: tuple[float, float, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Track the recycle count the trunk "ran" (the real trunk records this
+        # for summary_confidence.num_recycles; the early-stop kwargs are part
+        # of the trunk interface since !1046 but are unused by this stub).
+        self.recycle_stop_pass = num_cycles
         return s_init, z_init
 
 

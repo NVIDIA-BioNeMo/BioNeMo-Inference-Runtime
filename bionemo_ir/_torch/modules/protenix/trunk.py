@@ -30,6 +30,7 @@ from bionemo_ir._torch.layers.token_padding import pad_trunk_tokens, unpad_trunk
 from bionemo_ir._torch.layers.transformers.msa_module import MSAModuleStack
 from bionemo_ir._torch.layers.transformers.pairformer import PairformerModule
 from bionemo_ir._torch.layers.triangle_nodes import set_trimul_token_padding
+from bionemo_ir._torch.modules.protenix.summary import logits_to_score
 from bionemo_ir._torch.modules.protenix.template import ProtenixTemplateEmbedder
 from bionemo_ir.configs import BaseConfig
 from bionemo_ir.utils import str_dtype_to_torch
@@ -290,6 +291,11 @@ class ProtenixTrunk(nn.Module):
         super().__init__()
         self.config = config
         self.n_cycle = config.n_cycle
+        # AF2Complex-style recycle early stop: tolerance is read live from
+        # ``config.recycle_early_stop_tolerance`` in forward (0 disables), so a
+        # caller can toggle arms on one built model. ``recycle_stop_pass``
+        # records the cycles the last forward actually ran (engagement evidence).
+        self.recycle_stop_pass: int | None = None
         # Gate template in the recycling loop (OSS default inference uses
         # use_template=false). Module + weights still built/loaded.
         self.use_template = getattr(config, "use_template", False)
@@ -317,6 +323,21 @@ class ProtenixTrunk(nn.Module):
         set_trimul_token_padding(self, self.enable_token_pad)
         self.graph = GraphRegion(self, "_recycle_step", config.graph_optimization_config)
 
+    @staticmethod
+    def _recycle_movement(expected: torch.Tensor, prev_expected: torch.Tensor, pair_mask: torch.Tensor) -> torch.Tensor:
+        """Per-item masked RMS movement of the distogram's expected distances.
+
+        Returns a ``[B]`` tensor: each batch item is judged on its own
+        movement, so a converged structure cannot hide an unconverged one in
+        a batched forward (a batch-scalar average would stop every item once
+        the average converges). ``pair_mask`` ``[B, N, N]`` weights each pair
+        once and excludes padded pairs; with every pair valid this reduces to
+        the plain RMS movement over all pairs.
+        """
+        mask = pair_mask.to(expected.dtype)
+        sq_diff = (expected - prev_expected).square() * mask
+        return torch.sqrt(sq_diff.sum(dim=(-2, -1)) / mask.sum(dim=(-2, -1)).clamp(min=1.0))
+
     def forward(
         self,
         input_feature_dict: dict[str, Any],
@@ -329,6 +350,8 @@ class ProtenixTrunk(nn.Module):
         num_cycles: int | None = None,
         generator: torch.Generator | None = None,
         row_generator: torch.Generator | None = None,
+        distogram_head: nn.Module | None = None,
+        distogram_bins: tuple[float, float, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run ``n_cycle`` recycling iterations; return trunk ``(s, z)``.
 
@@ -339,6 +362,12 @@ class ProtenixTrunk(nn.Module):
             num_cycles: override ``config.n_cycle`` when set
             generator: CPU generator for per-cycle MSA row sampling
             row_generator: Feature-device generator for row permutations.
+            distogram_head: the model's distogram head; required for recycle
+                early stop (``config.recycle_early_stop_tolerance > 0``). The
+                caller passes it only when early stop is enabled, so the
+                disabled path stays exactly the fixed ``n_cycle`` loop.
+            distogram_bins: ``(min_bin, max_bin, no_bins)`` of the distogram
+                head (the confidence summary's ``distogram_bins``).
 
         Returns:
             ``s`` ``[B, N_token, c_s]``, ``z`` ``[B, N_token, N_token, c_z]``
@@ -413,7 +442,11 @@ class ProtenixTrunk(nn.Module):
                 )
                 for _ in range(n_items)
             ]
-        for _ in range(n_cycle):
+        prev_expected = None
+        cycles_run = n_cycle
+        stop_tolerance = self.config.recycle_early_stop_tolerance
+        stop_enabled = stop_tolerance > 0 and distogram_head is not None and distogram_bins is not None
+        for cycle in range(n_cycle):
             sampled_features = cycle_features
             if self.msa_module.n_blocks > 0 and self.msa_module.config.sample_rows and "msa" in cycle_features:
                 # CPU sampling must stay outside graph capture.
@@ -439,6 +472,22 @@ class ProtenixTrunk(nn.Module):
                 msa_mask_tensors=msa_mask_tensors,
                 template_representatives=template_representatives,
             )
+            if stop_enabled and cycle + 1 < n_cycle:
+                # AF2Complex-style early stop (openfold2 ``tolerance_reached``
+                # dialect): stop when two consecutive cycles move the
+                # distogram's expected pair distances by at most the tolerance.
+                # Runs outside the captured region; ``logits_to_score`` reads
+                # the cached device bin centers. The last cycle is skipped:
+                # its metric could only confirm a stop that is the natural
+                # loop end anyway.
+                expected = logits_to_score(distogram_head(z), *distogram_bins)
+                if prev_expected is not None:
+                    movement = self._recycle_movement(expected, prev_expected, pair_mask)
+                    if bool((movement <= stop_tolerance).all()):
+                        cycles_run = cycle + 1
+                        break
+                prev_expected = expected
+        self.recycle_stop_pass = cycles_run
         s, z = unpad_trunk_tokens(s, z, n_true=n_true)
         return s, z
 

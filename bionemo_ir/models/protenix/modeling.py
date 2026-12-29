@@ -476,7 +476,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
                     item_out,
                     item_held,
                     item_coord,
-                    num_cycles,
+                    self.trunk.recycle_stop_pass,
                     compact_output,
                     return_full_data,
                 )
@@ -744,6 +744,9 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         pair_mask = batch.get("pair_mask")
         if token_mask is not None and pair_mask is None:
             pair_mask = token_mask[:, :, None] * token_mask[:, None, :]
+        # Recycle early stop needs the real distogram head + its bin range; pass
+        # them only when enabled so the disabled path stays the fixed loop.
+        stop_enabled = self.config.trunk_config.recycle_early_stop_tolerance > 0
         s, z = self.trunk(
             batch,
             s_inputs,
@@ -754,6 +757,8 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
             num_cycles=num_cycles,
             generator=generator,
             row_generator=row_generator,
+            distogram_head=self.distogram_head if stop_enabled else None,
+            distogram_bins=tuple(self.config.confidence_summary_config.distogram_bins) if stop_enabled else None,
         )
         del s_init, z_init
         _drop_features(
@@ -817,7 +822,9 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
                 held["distogram_logits"] = distogram_logits
             if compact_output:
                 del s_inputs, s, z, distogram_logits
-            self._streaming_confidence(batch, out, held, coordinate, num_cycles, compact_output, return_full_data)
+            self._streaming_confidence(
+                batch, out, held, coordinate, self.trunk.recycle_stop_pass, compact_output, return_full_data
+            )
         elif have_conf and not compact_output:
             out.update(self.confidence_head(batch, s_inputs, s, z, coordinate, pair_mask=batch.get("pair_mask")))
         if atom_tail and (not have_summary or coordinate.shape[0] > 1):

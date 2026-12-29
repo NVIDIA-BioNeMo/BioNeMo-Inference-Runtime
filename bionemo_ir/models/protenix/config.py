@@ -420,6 +420,16 @@ class TrunkConfig(BaseConfig):
     c_s: int = _Default.c_s
     c_z: int = _Default.c_z
     n_cycle: int = _Default.n_cycle
+    recycle_early_stop_tolerance: float = Field(
+        default=0.5,
+        description=(
+            "Recycle early stop (AF2Complex criterion, openfold2's"
+            " ``recycle_early_stop_tolerance`` dialect): after each trunk cycle from the second one on, stop"
+            " recycling when the masked RMSD movement of the distogram's expected pair distances between two"
+            " consecutive cycles is at most this many Angstrom. 0 disables early stop and keeps the exact"
+            " ``n_cycle`` loop."
+        ),
+    )
     # bf16 halves resident pair state but is opt-in: it drifts from fp32 over a
     # ten-cycle recycling run.
     pair_state_dtype: str = "float32"

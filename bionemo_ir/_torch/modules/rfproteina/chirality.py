@@ -27,6 +27,8 @@ the training configuration decides.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import torch
 
 from bionemo_ir.dsl_kernels.triton.det3x3 import det3x3 as _triton_det3x3
@@ -97,6 +99,74 @@ def chiral_frames(
     return torch.where(frames)
 
 
+@dataclass(frozen=True)
+class ChiralAlignment:
+    """Static gathers and slot ownership for noise alignment; inputs stay read-only during reuse."""
+
+    valid: torch.Tensor
+    batch_index: torch.Tensor
+    origins: torch.Tensor
+    neighbors: torch.Tensor
+    present: torch.Tensor
+    packed: torch.Tensor
+    supplied: torch.Tensor
+    slot_frame: torch.Tensor
+    owned: torch.Tensor
+
+
+@torch.no_grad()
+def prepare_chirality(
+    vectors: torch.Tensor,
+    padding_mask: torch.Tensor,
+    frame_atoms: torch.Tensor,
+    slot_owner: torch.Tensor,
+    *,
+    frame_index: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> ChiralAlignment | None:
+    """Prepare immutable chirality conditioning; return ``None`` when no frame needs alignment.
+
+    Arguments have the same shapes as :func:`align_chirality`. Rebuild after changing any static
+    input. No noisy coordinates or rotations are retained.
+    """
+    batch, tokens, width = vectors.shape
+    slots = width // 3
+    valid = padding_mask.to(torch.bool)
+    batch_index, token_index, slot_index = chiral_frames(frame_atoms, valid) if frame_index is None else frame_index
+    if batch_index.numel() == 0:
+        return None
+    origins = frame_atoms[batch_index, token_index, slot_index, :_ORIGIN_ATOMS]
+    neighbors = frame_atoms[batch_index, token_index, slot_index, _ORIGIN_ATOMS:]
+    present = neighbors >= 0
+    neighbors = neighbors.clamp_min(0)
+    packed = vectors.float().reshape(batch, tokens, slots, 3)
+    supplied = packed[batch_index[:, None], neighbors, slot_index[:, None]]
+    names_real_tokens = (valid[batch_index[:, None], neighbors] | ~present).all() & valid[
+        batch_index[:, None], origins
+    ].all()
+    finite = (torch.isfinite(supplied).all(-1) | ~present).all()
+    if not bool(torch.stack([names_real_tokens, finite]).all()):
+        if not bool(names_real_tokens):
+            raise ValueError("chiral frame references padding tokens")
+        raise ValueError("nonfinite chiral conditioning or noisy coordinates")
+    frame_id = torch.zeros(batch, tokens * slots, dtype=torch.long, device=vectors.device)
+    frame_id[batch_index, token_index * slots + slot_index] = torch.arange(
+        1, batch_index.numel() + 1, device=vectors.device
+    )
+    owners = slot_owner.long()
+    slot_frame = frame_id[torch.arange(batch, device=vectors.device)[:, None, None], owners.clamp_min(0)]
+    return ChiralAlignment(
+        valid,
+        batch_index,
+        origins,
+        neighbors,
+        present,
+        packed,
+        torch.where(present[..., None], supplied, 0.0),
+        slot_frame,
+        (owners >= 0)[..., None],
+    )
+
+
 @torch.no_grad()
 def align_chirality(
     vectors: torch.Tensor,
@@ -108,6 +178,7 @@ def align_chirality(
     rotate: bool = True,
     translate: bool = False,
     frame_index: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+    prepared: ChiralAlignment | None = None,
 ) -> torch.Tensor:
     """Express packed chirality vectors in the frame of the current noisy state.
 
@@ -121,6 +192,7 @@ def align_chirality(
         translate: Add the noisy position of the frame's origin atoms, which is their midpoint.
         frame_index: :func:`chiral_frames` of ``frame_atoms`` and ``padding_mask``, when the caller holds
             them; found here otherwise.
+        prepared: Static conditioning from :func:`prepare_chirality`, rebuilt after static inputs change.
 
     Returns:
         ``[B, N, 3 * S]`` float32 vectors, zero on padding. Slots without an owner keep the supplied
@@ -133,47 +205,23 @@ def align_chirality(
     if not (rotate or translate):
         return vectors
     batch, tokens, width = vectors.shape
-    slots = width // 3
-    valid = padding_mask.to(torch.bool)
-    batch_index, token_index, slot_index = chiral_frames(frame_atoms, valid) if frame_index is None else frame_index
-    if batch_index.numel() == 0:
-        return vectors.float() * valid[..., None]
+    if prepared is None:
+        prepared = prepare_chirality(vectors, padding_mask, frame_atoms, slot_owner, frame_index=frame_index)
+    if prepared is None:
+        return vectors.float() * padding_mask.to(torch.bool)[..., None]
 
     # A host's bf16 autocast must not reach the fit: a rotation from rounded products is not a rotation.
     with torch.autocast(device_type=vectors.device.type, enabled=False):
         anchors = anchors.float()
-        origins = frame_atoms[batch_index, token_index, slot_index, :_ORIGIN_ATOMS]  # [F, 2]
-        neighbors = frame_atoms[batch_index, token_index, slot_index, _ORIGIN_ATOMS:]  # [F, K]
-        present = neighbors >= 0
-        neighbors = neighbors.clamp_min(0)  # a missing neighbour reads token 0 and is masked below
-        packed = vectors.float().reshape(batch, tokens, slots, 3)
-        supplied = packed[batch_index[:, None], neighbors, slot_index[:, None]]  # [F, K, 3]
-        origin = anchors[batch_index[:, None], origins].mean(-2, keepdim=True)  # [F, 1, 3]
-        noisy = anchors[batch_index[:, None], neighbors] - origin  # [F, K, 3]
-
-        names_real_tokens = (valid[batch_index[:, None], neighbors] | ~present).all() & valid[
-            batch_index[:, None], origins
-        ].all()
-        finite = (torch.isfinite(supplied).all(-1) | ~present).all() & (torch.isfinite(noisy).all(-1) | ~present).all()
-        # One host read for both checks; the cause is only worked out when something is wrong.
-        if not bool(torch.stack([names_real_tokens, finite]).all()):
-            if not bool(names_real_tokens):
-                raise ValueError("chiral frame references padding tokens")
+        batch_index, present = prepared.batch_index, prepared.present
+        packed, supplied, slot_frame = prepared.packed, prepared.supplied, prepared.slot_frame
+        origin = anchors[batch_index[:, None], prepared.origins].mean(-2, keepdim=True)  # [F, 1, 3]
+        noisy = anchors[batch_index[:, None], prepared.neighbors] - origin  # [F, K, 3]
+        if not bool((torch.isfinite(noisy).all(-1) | ~present).all()):
             raise ValueError("nonfinite chiral conditioning or noisy coordinates")
-
-        # Frame ids 1..F in the order found above; 0 stands for "no transform".
-        frame_id = torch.zeros(batch, tokens * slots, dtype=torch.long, device=vectors.device)
-        frame_id[batch_index, token_index * slots + slot_index] = torch.arange(
-            1, batch_index.numel() + 1, device=vectors.device
-        )
-        owners = slot_owner.long()
-        slot_frame = frame_id[
-            torch.arange(batch, device=vectors.device)[:, None, None], owners.clamp_min(0)
-        ]  # [B, N, S]
 
         aligned = packed
         if rotate:
-            supplied = torch.where(present[..., None], supplied, 0.0)
             noisy = torch.where(present[..., None], noisy, 0.0)
             noisy = noisy / torch.linalg.vector_norm(noisy, dim=-1, keepdim=True).clamp_min(_MIN_NORM)
             rotation = proper_rotation(supplied.transpose(-1, -2) @ noisy)  # [F, 3, 3]
@@ -182,5 +230,5 @@ def align_chirality(
         if translate:
             translations = torch.cat([origin.new_zeros(1, 3), origin[:, 0]])  # [F + 1, 3]
             aligned = aligned + translations[slot_frame]
-        aligned = torch.where((owners >= 0)[..., None], aligned, packed)
-        return aligned.reshape(batch, tokens, width) * valid[..., None]
+        aligned = torch.where(prepared.owned, aligned, packed)
+        return aligned.reshape(batch, tokens, width) * prepared.valid[..., None]

@@ -102,6 +102,19 @@ def test_gating_declines_cpu_and_incompatible_configs() -> None:
     assert pack_pair_transition_weights(wrong_eps, device) is None
 
 
+def _expected_b1_512_output(transition: PairTransition, z_in: torch.Tensor) -> float:
+    """Exact expected output for zero-input ``b1[0]=512, w2[0,0]=1`` across fallback paths.
+
+    SM90/SM100/SM103/SM107 equalized E4M3 ``transition_mlp_w_norm`` scales ``512 -> 400``, an exact tie between
+    E4M3 bins ``384`` and ``416`` that rounds to even ``384`` (``384 * 512 / 400 = 491.52 -> 492.0`` in BF16).
+    SM120 dynamic per-row E4M3 and all BF16/eager paths produce ``512.0``.
+    """
+    op = transition._w_norm_op
+    if op is not None and op.runs_e4m3 and op.accepts(z_in, None) and op.backend.sm_version in (90, 100, 103, 107):
+        return 492.0
+    return 512.0
+
+
 def test_e4m3_activation_range_guard_declines_clipping_weights() -> None:
     """Hidden pre-activations or LayerNorm outputs exceeding E4M3 dynamic range must be declined."""
     gamma = torch.ones(384, dtype=torch.float32)
@@ -126,7 +139,7 @@ def test_e4m3_activation_range_guard_declines_clipping_weights() -> None:
     beta_large[0] = 512.0
     assert not _activations_within_e4m3_range(gamma, beta_large, w1, b1, w2, b2)
 
-    # Unfused PairTransition produces the exact 512.0 output without clipping to 448.
+    # Fallback PairTransition must match its selected path (492 for equalized E4M3, 512 otherwise), never 448 or 532.
     if torch.cuda.is_available():
         device = torch.device("cuda")
         transition = PairTransition(c_z=384, n=2, eps=1e-5, dtype=torch.bfloat16, enable_fp8=True).to(device).eval()
@@ -141,7 +154,7 @@ def test_e4m3_activation_range_guard_declines_clipping_weights() -> None:
             transition.linear_2.bias.zero_()
             z_in = torch.zeros((1, 4, 4, 384), device=device, dtype=torch.bfloat16)
             z_out = transition(z_in)
-        assert z_out[0, 0, 0, 0].item() == pytest.approx(512.0, abs=1.0)
+        assert z_out[0, 0, 0, 0].item() == pytest.approx(_expected_b1_512_output(transition, z_in), abs=1.0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -513,4 +526,4 @@ def test_sm90_pack_pickle_post_load_weights_and_clipping_guard() -> None:
     assert pack_pair_transition_weights(clip_t, device) is None
     z_zero = torch.zeros((1, 16, 16, 384), device=device, dtype=torch.bfloat16)
     z_clip_out = clip_t(z_zero)
-    assert z_clip_out[0, 0, 0, 0].item() == pytest.approx(512.0, abs=1.0)
+    assert z_clip_out[0, 0, 0, 0].item() == pytest.approx(_expected_b1_512_output(clip_t, z_zero), abs=1.0)

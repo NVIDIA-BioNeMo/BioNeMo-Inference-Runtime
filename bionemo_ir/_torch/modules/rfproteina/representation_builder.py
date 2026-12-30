@@ -34,7 +34,15 @@ from bionemo_ir.utils import str_dtype_to_torch
 
 from . import condition_names
 from .atom_utils import angstrom_to_nanometer, finite_atom_mask
-from .chirality import CHIRAL_FRAME_ATOMS, CHIRAL_SLOT_OWNER, CHIRALITY, align_chirality, chiral_frames
+from .chirality import (
+    CHIRAL_FRAME_ATOMS,
+    CHIRAL_SLOT_OWNER,
+    CHIRALITY,
+    ChiralAlignment,
+    align_chirality,
+    chiral_frames,
+    prepare_chirality,
+)
 from .contracts import RFProteinaRepresentations
 
 if TYPE_CHECKING:
@@ -197,14 +205,14 @@ def _active_scale(active: bool | torch.Tensor, reference: torch.Tensor) -> torch
 
 
 class _CoordinateGroups(NamedTuple):
-    """A design's ``[B, N]`` coordinate groups, which of them are populated, and each populated one's rank among the
-    ``count`` distinct labels; a step only permutes the labels."""
+    """Per-sample group ranks and canonical eval labels, independent of the builder's train/eval mode."""
 
     labels: torch.Tensor
     populated: torch.Tensor
     ranks: torch.Tensor
-    count: int
+    counts: tuple[int, ...]
     labels_float: torch.Tensor
+    canonical: torch.Tensor
 
 
 class _PairFeatures(NamedTuple):
@@ -234,7 +242,7 @@ class StaticTrackParts:
     changes, and concatenates the same values in the same order as a build from the features alone.
     """
 
-    #: ``[B, N, 1]`` token mask in the builder dtype.
+    #: ``[B, N, 1]`` token mask in the projection dtype.
     valid: torch.Tensor
     #: Single features between the state's and the coordinate group.
     single_static: torch.Tensor
@@ -244,7 +252,7 @@ class StaticTrackParts:
     chiral_frames: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
     #: Chain centroids, the last single features.
     centroid: torch.Tensor
-    #: Coordinate groups, whose labels each step permutes.
+    #: Coordinate groups, canonical in eval and permuted independently per sample in training.
     coordinate_groups: _CoordinateGroups
     #: ``[B, N, 3 * cath_embedding_dim]`` CATH embeddings of the condition track.
     cath: torch.Tensor
@@ -252,8 +260,10 @@ class StaticTrackParts:
     pair_features: _PairFeatures
     #: ``True`` when every token in ``padding_mask`` is real (so ``valid`` is identically 1).
     all_valid: bool = False
-    #: Pre-concatenated static single-track suffix when neither coordinate groups nor chirality vary per step.
+    #: Pre-concatenated eval suffix when chirality is static; training uses it only without coordinate groups.
     static_tail: torch.Tensor | None = None
+    #: Static chirality gathers and ownership, when alignment changes with the noisy state.
+    chiral_alignment: ChiralAlignment | None = None
 
 
 class RFProteinaRepresentationBuilder(nn.Module):
@@ -272,10 +282,10 @@ class RFProteinaRepresentationBuilder(nn.Module):
     def __init__(self, config: RFProteinaRepresentationConfig, trunk_config: RFProteinaTrunkConfig) -> None:
         super().__init__()
         self.config = config
-        # Feature construction stays in the configured (normally FP32) dtype.
-        # Only the terminal pair AdaLN has its own reduced-precision boundary;
-        # outputs are cast once for the velocity transformer.
+        # Geometry and embeddings retain their precision; native autocast rounds only
+        # projection operands/outputs, then the pair norm stores that output dtype.
         self.dtype = config.torch_dtype
+        self.projection_dtype = str_dtype_to_torch(config.projection_dtype or config.dtype)
         self.pair_adaln_dtype = str_dtype_to_torch(config.pair_adaln_dtype)
         self.output_dtype = trunk_config.torch_dtype
         self.latent_dim = trunk_config.latent_dim
@@ -305,16 +315,18 @@ class RFProteinaRepresentationBuilder(nn.Module):
         )
         self.charge_embedding = nn.Embedding(config.num_charge_classes, config.charge_embedding_dim, dtype=self.dtype)
         self.element_embedding = nn.Embedding(config.max_atomic_number, config.element_embedding_dim, dtype=self.dtype)
-        self.single_projection = nn.Linear(config.single_input_dim, self.token_dim, bias=False, dtype=self.dtype)
+        self.single_projection = nn.Linear(
+            config.single_input_dim, self.token_dim, bias=False, dtype=self.projection_dtype
+        )
 
         self.cath_class_embedding = nn.Embedding(6, config.cath_embedding_dim, dtype=self.dtype)
         self.cath_architecture_embedding = nn.Embedding(44, config.cath_embedding_dim, dtype=self.dtype)
         self.cath_topology_embedding = nn.Embedding(1473, config.cath_embedding_dim, dtype=self.dtype)
         self.condition_projection = nn.Linear(
-            config.condition_input_dim, self.condition_dim, bias=False, dtype=self.dtype
+            config.condition_input_dim, self.condition_dim, bias=False, dtype=self.projection_dtype
         )
 
-        self.pair_projection = nn.Linear(config.pair_input_dim, self.pair_dim, bias=False, dtype=self.dtype)
+        self.pair_projection = nn.Linear(config.pair_input_dim, self.pair_dim, bias=False, dtype=self.projection_dtype)
         if config.factory_norm == "rms_norm":
             self.pair_norm = nn.RMSNorm(self.pair_dim, eps=config.norm_epsilon, dtype=self.dtype)
             self.pair_condition_norm = nn.RMSNorm(self.condition_dim, eps=config.norm_epsilon, dtype=self.dtype)
@@ -324,7 +336,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         else:
             raise ValueError(f"Unsupported representation factory norm: {config.factory_norm}")
         self.pair_condition_projection = nn.Linear(
-            config.pair_condition_input_dim, self.condition_dim, bias=False, dtype=self.dtype
+            config.pair_condition_input_dim, self.condition_dim, bias=False, dtype=self.projection_dtype
         )
         self.pair_adaln = _PairAdaptiveLayerNorm(
             self.pair_dim,
@@ -488,6 +500,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         state: Mapping[str, torch.Tensor],
         padding_mask: torch.Tensor,
         frame_index: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        prepared: ChiralAlignment | None = None,
     ) -> torch.Tensor:
         """Packed chirality vectors, in the noisy state's frame when the checkpoint was trained that way.
 
@@ -508,28 +521,48 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 rotate=rotate,
                 translate=translate,
                 frame_index=frame_index,
+                prepared=prepared,
             )
         return vectors.to(self.dtype)
 
-    def _coordinate_groups(self, static_features: Mapping[str, torch.Tensor]) -> _CoordinateGroups:
-        """The design's coordinate groups and the ranks of their distinct labels.
+    def _coordinate_groups(
+        self, static_features: Mapping[str, torch.Tensor], padding_mask: torch.Tensor | None = None
+    ) -> _CoordinateGroups:
+        """Each sample's coordinate groups and their sorted ranks, excluding padding.
 
         Finding the distinct labels waits on the device, so a rollout does it once, in :meth:`prepare`.
         """
         groups = static_features[CONDITION_COORDINATE_GROUP].long()
         populated = groups != COORDINATE_GROUP_UNKNOWN
-        labels, inverse = torch.unique(groups[populated], return_inverse=True)
+        if padding_mask is None:
+            padding_mask = static_features.get("padding_mask")
+        if padding_mask is not None:
+            valid = padding_mask.to(device=groups.device, dtype=torch.bool)
+            while valid.ndim < groups.ndim:
+                valid = valid.unsqueeze(-1)
+            populated = populated & valid
         ranks = torch.zeros_like(groups)
-        ranks[populated] = inverse
-        return _CoordinateGroups(groups, populated, ranks, len(labels), groups.to(self.dtype))
+        counts = []
+        for sample in range(groups.shape[0]):
+            labels, inverse = torch.unique(groups[sample][populated[sample]], return_inverse=True)
+            ranks[sample][populated[sample]] = inverse
+            counts.append(len(labels))
+        labels_float = groups.to(self.dtype)
+        canonical = torch.where(populated, ranks.to(self.dtype), labels_float)
+        return _CoordinateGroups(groups, populated, ranks, tuple(counts), labels_float, canonical)
 
     def _coordinate_group(self, groups: _CoordinateGroups) -> torch.Tensor:
-        """The coordinate groups with their labels randomly permuted, one draw from the sampling stream."""
-        if not groups.count:
-            # randperm(0) does not advance the RNG state; reuse the pre-cast labels directly.
-            return groups.labels_float
-        permutation = randperm(groups.count, device=groups.labels.device).to(self.dtype)
-        return torch.where(groups.populated, permutation[groups.ranks], groups.labels_float)
+        """Match native per-sample labels: stable in eval, independently permuted in training."""
+        if not self.training or not any(groups.counts):
+            return groups.canonical
+        result = groups.labels_float.clone()
+        for sample, count in enumerate(groups.counts):
+            if count:
+                permutation = randperm(count, device=groups.labels.device).to(self.dtype)
+                result[sample] = torch.where(
+                    groups.populated[sample], permutation[groups.ranks[sample]], result[sample]
+                )
+        return result
 
     def _single_static(
         self, static_features: Mapping[str, torch.Tensor], padding_mask: torch.Tensor
@@ -684,19 +717,21 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 self_conditioning["local_latents"]
                 * _active_scale(self_conditioning_active, self_conditioning["local_latents"]),
             ]
-        if parts.static_tail is not None:
+        if parts.static_tail is not None and (not self.training or not any(parts.coordinate_groups.counts)):
             features.append(parts.static_tail)
         else:
             chirality = parts.chirality
             if chirality is None:
-                chirality = self._chirality(static_features, state, padding_mask, parts.chiral_frames)
+                chirality = self._chirality(
+                    static_features, state, padding_mask, parts.chiral_frames, parts.chiral_alignment
+                )
             features += [
                 parts.single_static,
                 self._coordinate_group(parts.coordinate_groups),
                 chirality,
                 parts.centroid,
             ]
-        packed = torch.cat(features, dim=-1).to(self.dtype)
+        packed = torch.cat(features, dim=-1).to(self.projection_dtype)
         if parts.all_valid:
             return self.single_projection(packed)
         if packed.requires_grad:
@@ -781,7 +816,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         if feature is not None:
             recycle = self._recycle_feature(feature, recycle_index, recycle_depth, batch, cath.device).to(self.dtype)
             features.append(recycle.unsqueeze(1).expand(batch, tokens, -1))
-        projected = torch.cat(features, dim=-1).to(self.dtype)
+        projected = torch.cat(features, dim=-1).to(self.projection_dtype)
         if all_valid:
             return self.condition_projection(projected)
         if projected.requires_grad:
@@ -798,7 +833,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         recycle_index: int = 1,
         recycle_depth: int = 1,
     ) -> torch.Tensor:
-        valid = padding_mask.unsqueeze(-1).to(self.dtype)
+        valid = padding_mask.unsqueeze(-1).to(self.projection_dtype)
         return self._condition_from(self._time(times), self._cath(static_features), valid, recycle_index, recycle_depth)
 
     def _conditions(
@@ -829,7 +864,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 recycle[:, None, None].expand(-1, batch, tokens, -1),
             ),
             dim=-1,
-        ).to(self.dtype)
+        ).to(self.projection_dtype)
         if not all_valid:
             features = features * valid if features.requires_grad else features.mul_(valid)
         # Splitting the weights or folding passes into the GEMM's row count changes BF16 rounding.
@@ -858,7 +893,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
             raise ValueError("condition_stack requires a checkpoint whose condition carries a recycle feature")
         if recycle_depth < 1:
             raise ValueError(f"recycle_depth must be positive, got {recycle_depth}")
-        valid = padding_mask.to(torch.bool).unsqueeze(-1).to(self.dtype)
+        valid = padding_mask.to(torch.bool).unsqueeze(-1).to(self.projection_dtype)
         return self._conditions(self._time(times), self._cath(static_features), valid, recycle_depth)
 
     def _pair(
@@ -876,7 +911,10 @@ class RFProteinaRepresentationBuilder(nn.Module):
         """
         features = parts.pair_features
         # One condition row per design; the kernel's AdaLN broadcasts it over the pairs.
-        pair_condition = self.pair_condition_norm(self.pair_condition_projection(time.to(self.dtype)))
+        pair_condition = self.pair_condition_projection(time.to(self.projection_dtype))
+        pair_condition = self.pair_condition_norm(pair_condition.to(self.dtype))
+        if self.config.projection_dtype is not None:
+            pair_condition = pair_condition.to(self.projection_dtype)
         scale, bias = self.pair_adaln.modulation(pair_condition.to(self.pair_adaln_dtype))
         conditioned = None
         if features.self_conditioned is not None:
@@ -904,6 +942,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
             norm_eps=norm_eps,
             adaln_eps=self.pair_adaln.eps,
             out_dtype=self.pair_adaln_dtype,
+            projection_dtype=(self.projection_dtype if self.config.projection_dtype is not None else None),
             self_conditioning=conditioned,
             out=out,
         )
@@ -963,7 +1002,9 @@ class RFProteinaRepresentationBuilder(nn.Module):
                 config.pair_distance_min, config.pair_distance_max, bins - 1, device=padding_mask.device
             ),
             classes=torch.stack((bond, path), dim=-1).to(torch.int32),
-            scalars=torch.stack([channels[row].to(torch.float32) for row in scalar_rows], dim=-1),
+            scalars=torch.stack([channels[row].to(torch.float32) for row in scalar_rows], dim=-1)
+            .to(self.projection_dtype if self.config.projection_dtype is not None else torch.float32)
+            .float(),
             mask=padding_mask,
             weights=(
                 rows[:bins].contiguous(),
@@ -985,7 +1026,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
         """Build the parts of a design's tracks that its static features alone fix, once for its rollout.
 
         A step then builds only what its sampling state changes: the noisy coordinates and latents, the
-        coordinate-group permutation it draws, chirality aligned to the noisy state, the time and recycle
+        training-mode coordinate-group permutation it draws, chirality aligned to the noisy state, the time and recycle
         conditions, and the pair distance bins. Finding the coordinate groups' distinct labels and the chiral
         frames waits on the device, so a step that reuses these parts does neither.
 
@@ -1002,19 +1043,28 @@ class RFProteinaRepresentationBuilder(nn.Module):
         padding_mask = padding_mask.to(torch.bool)
         single_static, chirality, centroid = self._single_static(static_features, padding_mask)
         frames = None
+        alignment = None
         if chirality is None and CHIRAL_FRAME_ATOMS in static_features and CHIRAL_SLOT_OWNER in static_features:
             frames = chiral_frames(static_features[CHIRAL_FRAME_ATOMS], padding_mask)
             if frames[0].numel() == 0:
                 # Without a frame the alignment returns the supplied vectors, zero on padding, at every step.
                 chirality = (static_features[CHIRALITY].float() * padding_mask[..., None]).to(self.dtype)
-        coordinate_groups = self._coordinate_groups(static_features)
+            else:
+                alignment = prepare_chirality(
+                    static_features[CHIRALITY],
+                    padding_mask,
+                    static_features[CHIRAL_FRAME_ATOMS],
+                    static_features[CHIRAL_SLOT_OWNER],
+                    frame_index=frames,
+                )
+        coordinate_groups = self._coordinate_groups(static_features, padding_mask)
         static_tail = (
-            torch.cat((single_static, coordinate_groups.labels_float, chirality, centroid), dim=-1).to(self.dtype)
-            if chirality is not None and not coordinate_groups.count
+            torch.cat((single_static, coordinate_groups.canonical, chirality, centroid), dim=-1).to(self.dtype)
+            if chirality is not None
             else None
         )
         return StaticTrackParts(
-            valid=padding_mask.unsqueeze(-1).to(self.dtype),
+            valid=padding_mask.unsqueeze(-1).to(self.projection_dtype),
             single_static=single_static,
             chirality=chirality,
             chiral_frames=frames,
@@ -1024,6 +1074,7 @@ class RFProteinaRepresentationBuilder(nn.Module):
             pair_features=self._pair_features(static_features, padding_mask),
             all_valid=bool(padding_mask.all()),
             static_tail=static_tail,
+            chiral_alignment=alignment,
         )
 
     def forward(
@@ -1059,8 +1110,8 @@ class RFProteinaRepresentationBuilder(nn.Module):
             parts = self.prepare(static_features, padding_mask)
         time = self._time(times)
 
-        # Match upstream evaluation order; coordinate-group randomization in
-        # the single factory consumes the global random stream.
+        # Match upstream call order; training-mode coordinate-group randomization
+        # in the single factory consumes the random stream.
         if recycle_depth > 1 and self.conditions_per_recycle_pass:
             if recycle_index != 1:
                 # Keep the single-pass index validation for callers supplying an explicit index.

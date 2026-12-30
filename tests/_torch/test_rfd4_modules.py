@@ -189,6 +189,7 @@ def test_rfproteina_pretrained_config_selects_attention_backend(monkeypatch: pyt
     assert config.decoder.dtype == "float32"
     assert config.decoder.transformer_dtype == "bfloat16"
     assert config.representation.dtype == "float32"
+    assert config.representation.projection_dtype == "bfloat16"
     assert config.representation.pair_adaln_dtype == "bfloat16"
     assert config.trunk.pairwise_attention_backend == "SDPA"
     assert config.decoder.pairwise_attention_backend == "SDPA"
@@ -546,10 +547,16 @@ def test_coordinate_group_permutation_draws_from_the_sampling_stream() -> None:
     from bionemo_ir._torch.sampling.random import randn, use_generator
 
     device = torch.device("cuda")
-    builder = RFProteinaRepresentationBuilder(
-        RFProteinaRepresentationConfig(input_schema="sequence_probability", latent_dim=4, pair_adaln_dtype="float32"),
-        _small_config(latent_dim=4),
-    ).to(device)
+    builder = (
+        RFProteinaRepresentationBuilder(
+            RFProteinaRepresentationConfig(
+                input_schema="sequence_probability", latent_dim=4, pair_adaln_dtype="float32"
+            ),
+            _small_config(latent_dim=4),
+        )
+        .to(device)
+        .train()
+    )
     static = {CONDITION_COORDINATE_GROUP: torch.tensor([[0, 0, 1, 1, 2]], device=device)}
 
     def consume(stream: torch.Generator) -> torch.Tensor:
@@ -567,6 +574,58 @@ def test_coordinate_group_permutation_draws_from_the_sampling_stream() -> None:
     torch.randperm(3, device=device, generator=reference)
     expected = torch.randn(4, device=device, generator=reference)
     torch.testing.assert_close(through_seam, expected)
+
+
+@pytest.mark.parametrize("training", [False, True])
+def test_coordinate_groups_match_per_sample_reference_and_preserve_padding(training: bool) -> None:
+    from bionemo_ir._torch.modules.rfproteina.groups import CONDITION_COORDINATE_GROUP
+    from bionemo_ir._torch.sampling.random import use_generator
+
+    builder = (
+        RFProteinaRepresentationBuilder(
+            RFProteinaRepresentationConfig(latent_dim=4, pair_adaln_dtype="float32"), _small_config(latent_dim=4)
+        )
+        .cuda()
+        .train(training)
+    )
+    groups = torch.full((4, 4, 37), -1, device="cuda", dtype=torch.long)
+    groups[0, :, 1] = torch.tensor([7, 2, 7, 0], device="cuda")
+    groups[1, :, 1] = torch.tensor([40, 30, 20, 10], device="cuda")
+    groups[3, :2, 1] = 9
+    padding = torch.tensor([[True, True, True, False], [True] * 4, [True] * 4, [True] * 4], device="cuda")
+    static = {CONDITION_COORDINATE_GROUP: groups, "padding_mask": padding}
+    before = groups.clone()
+    stream = torch.Generator(device="cuda").manual_seed(7)
+    reference_stream = torch.Generator(device="cuda").manual_seed(7)
+    expected = groups.float().clone()
+    for sample in range(groups.shape[0]):
+        known = (groups[sample] != -1) & padding[sample, :, None]
+        labels, inverse = torch.unique(groups[sample][known], return_inverse=True)
+        if len(labels):
+            values = (
+                torch.randperm(len(labels), device="cuda", generator=reference_stream)
+                if training
+                else torch.arange(len(labels), device="cuda")
+            )
+            expected[sample][known] = values[inverse].float()
+    parts = builder._coordinate_groups(static)
+    assert parts.counts == (2, 4, 0, 1)
+    with use_generator(stream):
+        actual = builder._coordinate_group(parts)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        if not training:
+            order = torch.tensor([3, 1, 0, 2], device="cuda")
+            reordered = builder._coordinate_group(
+                builder._coordinate_groups({key: value[order] for key, value in static.items()})
+            )
+            torch.testing.assert_close(reordered, expected[order], rtol=0, atol=0)
+            for sample in range(groups.shape[0]):
+                alone = builder._coordinate_group(
+                    builder._coordinate_groups({key: value[sample : sample + 1] for key, value in static.items()})
+                )
+                torch.testing.assert_close(alone, expected[sample : sample + 1], rtol=0, atol=0)
+    assert torch.equal(stream.get_state(), reference_stream.get_state())
+    torch.testing.assert_close(groups, before, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("width", [2, 3])
@@ -853,6 +912,33 @@ def test_chirality_alignment_rejects_inputs_it_cannot_fit() -> None:
         chirality.align_chirality(**broken)
 
 
+@pytest.mark.parametrize("rotate,translate", [(True, False), (False, True), (True, True)])
+def test_prepared_chirality_reuses_only_static_conditioning(rotate: bool, translate: bool) -> None:
+    scene = _random_chirality_scene(torch.Generator().manual_seed(7))
+    prepared = chirality.prepare_chirality(**{key: value for key, value in scene.items() if key != "anchors"})
+    for angle in (0.0, 0.4, -0.8):
+        changed = {**scene, "anchors": scene["anchors"] @ _about_z(angle) + angle}
+        expected = chirality.align_chirality(**changed, rotate=rotate, translate=translate)
+        actual = chirality.align_chirality(**changed, rotate=rotate, translate=translate, prepared=prepared)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    changed["anchors"][0, 0, 0] = torch.nan
+    # All real anchors are covered by this scene's frames.
+    with pytest.raises(ValueError, match="nonfinite"):
+        chirality.align_chirality(**changed, rotate=rotate, translate=translate, prepared=prepared)
+
+
+def test_prepared_chirality_rejects_invalid_static_conditioning() -> None:
+    scene = _chirality_scene(_about_z(0.4))
+    static = {key: value for key, value in scene.items() if key != "anchors"}
+    scene["padding_mask"][0, 2] = False
+    with pytest.raises(ValueError, match="padding tokens"):
+        chirality.prepare_chirality(**static)
+    scene["padding_mask"][0, 2] = True
+    scene["vectors"][0, 2, 0] = torch.inf
+    with pytest.raises(ValueError, match="nonfinite"):
+        chirality.prepare_chirality(**static)
+
+
 def _numpy_chirality_reference(scene: dict[str, torch.Tensor], rotate: bool, translate: bool) -> torch.Tensor:
     """The same alignment one frame at a time, with numpy's SVD and no batching."""
     vectors, anchors = scene["vectors"].double().numpy(), scene["anchors"].double().numpy()
@@ -1069,12 +1155,14 @@ def test_representation_schema_is_read_from_checkpoint_shapes() -> None:
         rfproteina_representation_config_from_weights(mismatched)
 
 
-def test_sequence_probability_conversion_loads_moved_embeddings() -> None:
+@pytest.mark.parametrize("projection_dtype", [None, "float32", "bfloat16"])
+def test_sequence_probability_conversion_loads_moved_embeddings(projection_dtype: str | None) -> None:
     trunk = _small_config(latent_dim=4, token_dim=32, pair_dim=16, condition_dim=8)
     config = RFProteinaRepresentationConfig(
         input_schema="sequence_probability",
         latent_dim=4,
         dtype="float32",
+        projection_dtype=projection_dtype,
         pair_adaln_dtype="float32",
         factory_norm="rms_norm",
     )
@@ -1106,6 +1194,46 @@ def test_sequence_probability_conversion_loads_moved_embeddings() -> None:
     module.load_state_dict(converted, strict=True)
     torch.testing.assert_close(module.charge_embedding.weight, charge)
     torch.testing.assert_close(module.element_embedding.weight, element)
+    for name in ("single_projection", "condition_projection", "pair_projection", "pair_condition_projection"):
+        expected_dtype = torch.bfloat16 if projection_dtype == "bfloat16" else torch.float32
+        assert converted[f"{name}.weight"].dtype == expected_dtype
+        assert getattr(module, name).weight.dtype == expected_dtype
+    assert module.pair_norm.weight.dtype == module.pair_condition_norm.weight.dtype == torch.float32
+
+
+def test_representation_projection_dtype_is_explicit_and_validated() -> None:
+    config = RFProteinaRepresentationConfig()
+    assert config.projection_dtype is None
+    assert RFProteinaRepresentationConfig.model_validate(config.model_dump()).projection_dtype is None
+    for invalid in ("float16", "float64", "bf16", True):
+        with pytest.raises(ValidationError, match="projection_dtype"):
+            RFProteinaRepresentationConfig(projection_dtype=invalid)
+
+
+@pytest.mark.parametrize("factory_norm", ["layer_norm", "rms_norm"])
+def test_pair_condition_norm_casts_bf16_projection_to_fp32_on_cuda(factory_norm: str) -> None:
+    """BF16 projection_dtype with FP32 factory norms runs cleanly on CUDA."""
+    device = torch.device("cuda")
+    trunk = _small_config(latent_dim=4, dtype="bfloat16")
+    config = RFProteinaRepresentationConfig(
+        input_schema="sequence_probability",
+        latent_dim=4,
+        dtype="float32",
+        projection_dtype="bfloat16",
+        pair_adaln_dtype="bfloat16",
+        factory_norm=factory_norm,
+    )
+    builder = RFProteinaRepresentationBuilder(config, trunk).to(device).eval()
+    static, state, times = _sequence_probability_batch(device)
+    tokens = static["padding_mask"].shape[1]
+    static["condition_index-group_1_token"] = torch.zeros(1, tokens, device=device, dtype=torch.long)
+    static["molecule_iid"] = torch.zeros(1, tokens, device=device, dtype=torch.long)
+    static["token_bond_path_length"] = torch.zeros(1, tokens, tokens, device=device, dtype=torch.long)
+    parts = builder.prepare(static)
+    with torch.inference_mode():
+        pair = builder._pair(parts, state, builder._time(times), state, False)
+    assert pair.dtype == torch.bfloat16
+    assert torch.isfinite(pair).all()
 
 
 def test_rfproteina_trunk_reads_one_condition_per_recycle_pass() -> None:

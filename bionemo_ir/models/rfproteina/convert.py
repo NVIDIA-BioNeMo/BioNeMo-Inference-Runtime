@@ -365,6 +365,7 @@ def convert_rfproteina_representation_builder_torch(
     """
     _reject_unmerged_lora(weights)
     dtype = config.torch_dtype
+    projection_dtype = str_dtype_to_torch(config.projection_dtype or config.dtype)
     pair_adaln_dtype = str_dtype_to_torch(config.pair_adaln_dtype)
     out: dict[str, torch.Tensor] = {}
 
@@ -394,7 +395,7 @@ def convert_rfproteina_representation_builder_torch(
         )
     for source_index, source_name, target in single_embeddings:
         _copy(out, weights, f"{single}.feat_creators.{source_index}.{source_name}.weight", f"{target}.weight", dtype)
-    _copy(out, weights, f"{single}.linear_out.weight", "single_projection.weight", dtype)
+    _copy(out, weights, f"{single}.linear_out.weight", "single_projection.weight", projection_dtype)
 
     condition = _join(prefix, "cond_factory")
     for source_name, target in (
@@ -403,17 +404,17 @@ def convert_rfproteina_representation_builder_torch(
         ("embedding_T", "cath_topology_embedding"),
     ):
         _copy(out, weights, f"{condition}.feat_creators.2.{source_name}.weight", f"{target}.weight", dtype)
-    _copy(out, weights, f"{condition}.linear_out.weight", "condition_projection.weight", dtype)
+    _copy(out, weights, f"{condition}.linear_out.weight", "condition_projection.weight", projection_dtype)
 
     pair = _join(prefix, "pair_repr_builder")
     pair_representation = f"{pair}.init_repr_factory"
-    _copy(out, weights, f"{pair_representation}.linear_out.weight", "pair_projection.weight", dtype)
+    _copy(out, weights, f"{pair_representation}.linear_out.weight", "pair_projection.weight", projection_dtype)
     norm_parameters = ("weight", "bias") if config.factory_norm == "layer_norm" else ("weight",)
     for parameter in norm_parameters:
         _copy(out, weights, f"{pair_representation}.ln_out.{parameter}", f"pair_norm.{parameter}", dtype)
 
     pair_condition = f"{pair}.cond_factory"
-    _copy(out, weights, f"{pair_condition}.linear_out.weight", "pair_condition_projection.weight", dtype)
+    _copy(out, weights, f"{pair_condition}.linear_out.weight", "pair_condition_projection.weight", projection_dtype)
     for parameter in norm_parameters:
         _copy(out, weights, f"{pair_condition}.ln_out.{parameter}", f"pair_condition_norm.{parameter}", dtype)
     for source_name, target_name in (

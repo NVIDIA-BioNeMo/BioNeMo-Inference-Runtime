@@ -93,6 +93,7 @@ def rfd4_pair_init_kernel(
     BLOCK_EDGES: tl.constexpr,
     SCALARS: tl.constexpr,
     LAYER_NORM: tl.constexpr,
+    BF16_PROJECTION: tl.constexpr,
     BP: tl.constexpr,
 ):
     """Program ``(b * P + i, k)`` writes pairs ``(b, i, j)`` for ``j`` in block ``k`` of the ``P = padded`` tokens.
@@ -128,6 +129,8 @@ def rfd4_pair_init_kernel(
         value = tl.load(scalars_ptr + pair * SCALARS + s, in_range, 0.0)
         v += value[:, None] * tl.load(w_scalar_ptr + s * C + channel, channels, 0.0)[None, :]
 
+    if BF16_PROJECTION:
+        v = v.to(tl.bfloat16).to(tl.float32)
     weight = tl.load(norm_w_ptr + channel, channels, 0.0)
     if LAYER_NORM:
         centered = tl.where(channels[None, :], v - (tl.sum(v, 1) / C)[:, None], 0.0)
@@ -135,7 +138,9 @@ def rfd4_pair_init_kernel(
         y = centered * rstd[:, None] * weight[None, :] + tl.load(norm_b_ptr + channel, channels, 0.0)[None, :]
     else:
         y = v * tl.rsqrt(tl.sum(v * v, 1) / C + norm_eps)[:, None] * weight[None, :]
-    # The norm stores the AdaLN's dtype, which the AdaLN reads back.
+    # Native feature norms store the projection dtype before the AdaLN reads them.
+    if BF16_PROJECTION:
+        y = y.to(tl.bfloat16).to(tl.float32)
     y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
 
     rstd = tl.rsqrt(tl.sum(y * y, 1) / C + adaln_eps)
@@ -166,6 +171,7 @@ def rfd4_pair_init(
     norm_eps: float,
     adaln_eps: float,
     out_dtype: torch.dtype,
+    projection_dtype: torch.dtype | None = None,
     self_conditioning: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     out: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
@@ -186,6 +192,9 @@ def rfd4_pair_init(
         norm_eps: Pair-norm epsilon.
         adaln_eps: AdaLN RMSNorm epsilon.
         out_dtype: Output dtype, which the pair norm also rounds to.
+        projection_dtype: ``bfloat16`` rounds the accumulated projection before its norm, matching native
+            autocast. ``None`` or ``float32`` retains FP32 accumulation. Projection weights and scalar inputs
+            must already be rounded to this dtype by the caller.
         self_conditioning: For a schema that also bins the self-conditioning coordinates: those FP32 ``[B, N, 3]``
             coordinates, FP32 ``[B]`` weights of that bin (zero while self-conditioning is off) and its projection
             rows ``[K, C]``.
@@ -195,6 +204,8 @@ def rfd4_pair_init(
     Returns:
         ``[B, N, N, C]`` pair track in ``out_dtype``, a view of the first of ``out`` when given.
     """
+    if projection_dtype not in (None, torch.float32, torch.bfloat16):
+        raise ValueError(f"Unsupported pair projection dtype: {projection_dtype}")
     batch, tokens, _ = coordinates.shape
     # The kernel indexes every tensor operand as a dense array.
     w_dist, w_bond, w_path, w_scalar = (weight.contiguous() for weight in weights)
@@ -245,6 +256,7 @@ def rfd4_pair_init(
         BLOCK_EDGES=triton.next_power_of_2(max(edges.numel(), 1)),
         SCALARS=scalars.shape[-1],
         LAYER_NORM=norm_bias is not None,
+        BF16_PROJECTION=projection_dtype == torch.bfloat16,
         BP=_BLOCK_PAIRS,
         num_warps=4,
     )

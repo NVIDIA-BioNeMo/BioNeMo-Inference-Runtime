@@ -1454,7 +1454,7 @@ def test_a_step_on_prepared_static_parts_matches_a_full_build_and_never_waits_on
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
-    assert parts.coordinate_groups.count == 3
+    assert parts.coordinate_groups.counts == (2, 3)
     for track in ("single", "pair"):
         assert torch.equal(getattr(reused, track), getattr(expected, track)), track
     assert torch.equal(reused.condition, expected_stack)
@@ -1484,7 +1484,12 @@ def test_noise_aligned_chirality_finds_its_frames_once_per_rollout(frames: bool)
         torch.manual_seed(5)
         torch.cuda.set_sync_debug_mode("default" if frames else "error")
         try:
-            reused = builder(static, state, times, self_conditioning, False, mask, parts=parts)
+            from bionemo_ir._torch.modules.rfproteina import chirality as chirality_module
+
+            with patch.object(
+                chirality_module, "prepare_chirality", side_effect=AssertionError("reprepared chirality")
+            ):
+                reused = builder(static, state, times, self_conditioning, False, mask, parts=parts)
         finally:
             torch.cuda.set_sync_debug_mode("default")
 
@@ -1492,6 +1497,87 @@ def test_noise_aligned_chirality_finds_its_frames_once_per_rollout(frames: bool)
     assert parts.chiral_frames[0].numel() == int(frames)
     for track in ("single", "pair", "condition"):
         assert torch.equal(getattr(reused, track), getattr(expected, track)), track
+
+
+@pytest.mark.parametrize("prepared_training", [False, True])
+@pytest.mark.parametrize("call_training", [False, True])
+def test_prepared_coordinate_groups_follow_current_feature_mode(prepared_training: bool, call_training: bool) -> None:
+    model, static, state, times, self_conditioning, mask = _unified_builder_inputs()
+    builder = model.representation_builder.train(prepared_training)
+    with torch.inference_mode():
+        parts = builder.prepare(static, mask)
+        builder.train(call_training)
+        torch.manual_seed(19)
+        expected = builder(static, state, times, self_conditioning, False, mask)
+        expected_rng = torch.cuda.get_rng_state()
+        torch.manual_seed(19)
+        actual = builder(static, state, times, self_conditioning, False, mask, parts=parts)
+        assert torch.equal(torch.cuda.get_rng_state(), expected_rng)
+    for track in ("single", "pair", "condition"):
+        torch.testing.assert_close(getattr(actual, track), getattr(expected, track), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_bf16_feature_projections_match_native_autocast(grad_enabled: bool) -> None:
+    model, static, state, times, self_conditioning, mask = _unified_builder_inputs(factory_norm="rms_norm")
+    reference = model.representation_builder.eval()
+    builder = (
+        representation_builder_module.RFProteinaRepresentationBuilder(
+            reference.config.model_copy(update={"projection_dtype": "bfloat16"}), model.config.trunk
+        )
+        .cuda()
+        .eval()
+    )
+    builder.load_state_dict(reference.state_dict(), strict=True)
+    with torch.set_grad_enabled(grad_enabled):
+        expected_parts = reference.prepare(static, mask)
+        parts = builder.prepare(static, mask)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            expected_single = reference._single(static, state, self_conditioning, False, mask, expected_parts)
+            expected_condition = reference._condition(static, times, mask)
+            expected_stack = reference.condition_stack(static, times, mask, 3)
+        actual_single = builder._single(static, state, self_conditioning, False, mask, parts)
+        actual_condition = builder._condition(static, times, mask)
+        actual_stack = builder.condition_stack(static, times, mask, 3)
+        for actual, expected in (
+            (actual_single, expected_single),
+            (actual_condition, expected_condition),
+            (actual_stack, expected_stack),
+        ):
+            assert actual.dtype == torch.bfloat16
+            torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+        if grad_enabled:
+            (actual_single.float().sum() + actual_condition.float().sum()).backward()
+            assert builder.single_projection.weight.grad is not None
+    assert parts.valid.dtype == torch.bfloat16
+    assert parts.single_static.dtype == builder._time(times).dtype == builder.dtype == torch.float32
+    assert builder.token_type_embedding.weight.dtype == torch.float32
+
+
+@pytest.mark.parametrize("graphs", [False, True])
+def test_bf16_projection_prepared_predict_step_matches_implicit_cache(graphs: bool) -> None:
+    model, static, state, times, _, mask = _unified_builder_inputs(projection_dtype="bfloat16", factory_norm="rms_norm")
+    init_module_weights(model)
+    model.eval()
+    if graphs:
+        model.configure_graphs(capacity=1)
+    prepared = model.prepare_step_batch(static)
+    assert prepared.parts.valid.dtype == torch.bfloat16
+    with torch.inference_mode():
+        expected = model.predict_step(static, state, times, recycle_depth=2)
+        assert all(torch.isfinite(value).all() for values in expected.values() for value in values.values())
+        expected = {mode: {name: value.clone() for name, value in values.items()} for mode, values in expected.items()}
+        actual = model.predict_step(prepared, state, times, recycle_depth=2)
+        assert all(torch.isfinite(value).all() for values in actual.values() for value in values.values())
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(model.predict_step(static, state, times, recycle_depth=2), expected, rtol=0, atol=0)
+    assert model._predict_step_cache
+    if graphs:
+        assert model.graph_status()["captured"] > 0
+        assert model.graph_status()["fallback"] == 0
+    stale = dataclasses.replace(prepared, parts=dataclasses.replace(prepared.parts, valid=mask[..., None].float()))
+    with pytest.raises(ValueError, match="projection dtype"):
+        model.predict_step(stale, state, times)
 
 
 def _one_hot_pair(
@@ -1528,15 +1614,24 @@ def _one_hot_pair(
     features += [] if legacy else [same("molecule_entity_id")]
     features += [one_hot("token_bond_path_length", config.token_bond_path_bins), scalar("canonical_polymer_ordering")]
     features += [] if legacy else [scalar("na_ss_pair"), scalar("na_ss_pair_mask")]
-    projected = torch.cat(features, dim=-1) @ builder.pair_projection.weight.double().T
+    packed = torch.cat(features, dim=-1)
+    if config.projection_dtype is not None:
+        packed = packed.to(builder.projection_dtype).double()
+    projected = packed @ builder.pair_projection.weight.double().T
+    if config.projection_dtype == "bfloat16":
+        projected = projected.bfloat16().double()
     norm = builder.pair_norm
     if isinstance(norm, torch.nn.LayerNorm):
         weight, bias = norm.weight.double(), norm.bias.double()
         normed = torch.nn.functional.layer_norm(projected, norm.normalized_shape, weight, bias, norm.eps)
     else:
         normed = torch.nn.functional.rms_norm(projected, norm.normalized_shape, norm.weight.double(), norm.eps)
+    if config.projection_dtype is not None:
+        normed = normed.to(builder.projection_dtype)
     pair = normed.to(builder.pair_adaln_dtype).double()
-    condition = builder.pair_condition_norm(builder.pair_condition_projection(time.to(builder.dtype)))
+    condition = builder.pair_condition_norm(builder.pair_condition_projection(time.to(builder.projection_dtype)))
+    if config.projection_dtype is not None:
+        condition = condition.to(builder.projection_dtype)
     scale, shift = builder.pair_adaln.modulation(condition.to(builder.pair_adaln_dtype))
     pair = torch.nn.functional.rms_norm(pair, (pair.shape[-1],), eps=builder.pair_adaln.eps)
     pair = torch.sigmoid(scale.double())[:, None, None] * pair + shift.double()[:, None, None]
@@ -1545,11 +1640,12 @@ def _one_hot_pair(
 
 @pytest.mark.parametrize("norm", ["layer_norm", "rms_norm"])
 @pytest.mark.parametrize("schema", ["sequence_probability", "legacy_self_conditioned"])
-def test_pair_track_matches_the_one_hot_projection(schema: str, norm: str) -> None:
+@pytest.mark.parametrize("projection_dtype", [None, "bfloat16"])
+def test_pair_track_matches_the_one_hot_projection(schema: str, norm: str, projection_dtype: str | None) -> None:
     """One kernel builds the pair track from class indices and scalars; it matches the projection of the one-hot
     features in FP64 to the AdaLN dtype's rounding, distances on a bin edge and every static channel included."""
     model, static, _state, times, _self_conditioning, mask = _unified_builder_inputs(
-        input_schema=schema, factory_norm=norm
+        input_schema=schema, factory_norm=norm, projection_dtype=projection_dtype
     )
     builder = model.representation_builder
     config = builder.config
@@ -1560,7 +1656,7 @@ def test_pair_track_matches_the_one_hot_projection(schema: str, norm: str) -> No
         static[key] = torch.randint(0, high, (batch, tokens, tokens), device="cuda", generator=generator)
     for key in ("bond_mask", "is_aromatic", "canonical_polymer_ordering", "na_ss_pair", "na_ss_pair_mask"):
         static[key] = torch.randint(0, 2, (batch, tokens, tokens), device="cuda", generator=generator).bool()
-    static["na_ss_pair"] = static["na_ss_pair"].float() * 0.5
+    static["na_ss_pair"] = static["na_ss_pair"].float() * 0.5009
     static["molecule_iid"][:, tokens // 2 :] = 1
     static["molecule_entity_id"] = torch.zeros_like(static["molecule_iid"])
     edges = torch.linspace(config.pair_distance_min, config.pair_distance_max, config.pair_distance_bins - 1)
@@ -1575,6 +1671,10 @@ def test_pair_track_matches_the_one_hot_projection(schema: str, norm: str) -> No
     self_coordinates = torch.randn(batch, tokens, 3, device="cuda", generator=generator)
     with torch.inference_mode():
         parts = builder.prepare(static, mask)
+        if projection_dtype == "bfloat16" and schema != "legacy_self_conditioned":
+            torch.testing.assert_close(
+                parts.pair_features.scalars[..., -2], static["na_ss_pair"].bfloat16().float(), rtol=0, atol=0
+            )
         time = builder._time(times)
         for active in (False, True):
             pair = builder._pair(parts, {"bb_ca": coordinates}, time, {"bb_ca": self_coordinates}, active)
@@ -1582,6 +1682,40 @@ def test_pair_track_matches_the_one_hot_projection(schema: str, norm: str) -> No
             assert pair.dtype == builder.pair_adaln_dtype
             torch.testing.assert_close(pair.double(), expected, rtol=2**-6, atol=2**-6)
             assert (pair.double() - expected).abs().mean() < 2e-3
+
+
+def test_sparse_pair_projection_rounds_before_normalization() -> None:
+    from bionemo_ir.dsl_kernels.triton.rfd4_pair_init import rfd4_pair_init
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(7)
+    rows = [torch.randn(1, 16, device=device, generator=generator).bfloat16().float() for _ in range(3)]
+    rows.append(torch.empty(0, 16, device=device))
+    kwargs = {
+        "coordinates": torch.zeros(1, 1, 3, device=device),
+        "classes": torch.zeros(1, 1, 1, 2, device=device, dtype=torch.int32),
+        "scalars": torch.empty(1, 1, 1, 0, device=device),
+        "padding_mask": torch.ones(1, 1, device=device, dtype=torch.bool),
+        "edges": torch.empty(0, device=device),
+        "weights": tuple(rows),
+        "norm_weight": torch.ones(16, device=device),
+        "norm_bias": None,
+        "scale": torch.zeros(1, 16, device=device),
+        "bias": torch.zeros(1, 16, device=device),
+        "norm_eps": 1e-5,
+        "adaln_eps": 1e-5,
+        "out_dtype": torch.float32,
+    }
+    projected = (rows[0] + rows[1] + rows[2]).bfloat16().float()
+    normalized = torch.nn.functional.rms_norm(projected, (16,), eps=1e-5).bfloat16().float()
+    expected = (0.5 * torch.nn.functional.rms_norm(normalized, (16,), eps=1e-5))[:, None, None]
+    actual = rfd4_pair_init(**kwargs, projection_dtype=torch.bfloat16)
+    torch.testing.assert_close(actual, expected, rtol=2e-6, atol=2e-6)
+    unrounded = rfd4_pair_init(**kwargs)
+    assert (actual - unrounded).abs().max() > 1e-4
+    torch.testing.assert_close(rfd4_pair_init(**kwargs, projection_dtype=torch.float32), unrounded, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="projection dtype"):
+        rfd4_pair_init(**kwargs, projection_dtype=torch.float16)
 
 
 def test_pair_track_writes_both_padded_buffers_as_the_trunk_would_pad_it() -> None:
@@ -1939,7 +2073,7 @@ def test_predict_step_matches_partial_simulation_cuda_graphs_and_dynamic_conditi
     assert status["captured"] >= 1, status
     assert status["fallback"] == 0, status
 
-    # Isolated RNG context/seed yields bit-identical outputs when coordinate groups permute labels.
+    # Eval labels are deterministic and consume neither the global nor the supplied RNG stream.
     grp_batch = {**batch, "condition_CoordinateGroup_1_atom": torch.full((1, 8, 37), -1, device=device)}
     grp_batch["condition_CoordinateGroup_1_atom"][:, :3, 1] = 1
     grp_batch["condition_CoordinateGroup_1_atom"][:, 3:6, 1] = 2
@@ -1948,7 +2082,7 @@ def test_predict_step_matches_partial_simulation_cuda_graphs_and_dynamic_conditi
     context = SamplingContext.create(device, seed=7)
     before = context.generator.get_state()
     s2 = model.predict_step(grp_batch, x, t, recycle_depth=2, context=context, seed=999)
-    assert not torch.equal(context.generator.get_state(), before)
+    assert torch.equal(context.generator.get_state(), before)
     assert torch.equal(torch.cuda.get_rng_state(), default_rng)
     torch.testing.assert_close(s1["bb_ca"]["v"], s2["bb_ca"]["v"], rtol=0, atol=0)
 

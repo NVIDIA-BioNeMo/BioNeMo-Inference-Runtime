@@ -300,8 +300,15 @@ class RFProteinaRepresentationConfig(BaseConfig):
     pair_distance_max: float = 3.0
     token_bond_path_bins: int = 64
     num_bond_orders: int = 5
-    # FP32 except the terminal pair AdaLN; the outputs are then cast to the
-    # velocity-transformer dtype.
+    projection_dtype: Literal["float32", "bfloat16"] | None = Field(
+        default=None,
+        description=(
+            "Feature-projection operand and output precision, independent of geometry and embeddings. "
+            "None retains the feature dtype and existing sparse pair accumulation; bfloat16 matches "
+            "native autocast projection boundaries."
+        ),
+    )
+    # The terminal pair AdaLN has its own precision; outputs then take the trunk dtype.
     pair_adaln_dtype: str = "float32"
     # The 340k score network uses bias-free RMSNorm for its feature-factory
     # output norms. Earlier releases use LayerNorm, including the bias.

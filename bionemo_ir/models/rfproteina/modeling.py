@@ -420,12 +420,15 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
     #: Fixed tensor condition keys, including their explicit masks.
     condition_names: frozenset[str] = conditions.CONDITION_NAMES
 
+    #: Per-sample relabeling, excluding padding: random in train, sorted and RNG-free in eval.
+    coordinate_group_semantics_version: int = 1
+
     @property
     def schema_condition_names(self) -> frozenset[str]:
         """Condition keys and metadata for this checkpoint's representation schema."""
         return conditions.condition_names_for_schema(self.config.representation.input_schema)
 
-    #: Where the coordinate-group permutations of the feature builder come from: ``context`` draws them from the rollout
+    #: Where training-mode coordinate-group permutations come from (eval draws none): ``context`` uses the rollout
     #: stream, so each one moves the noise that follows; ``separate`` gives them a stream of their own, seeded with the
     #: rollout's seed, which is what a service does that draws them from the process-wide generator.
     permutation_stream: Literal["context", "separate"] = "context"
@@ -580,6 +583,7 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 flow,
                 latent_dim=trunk.latent_dim,
                 dtype=reference.representation.dtype,
+                projection_dtype=reference.representation.projection_dtype,
                 pair_adaln_dtype=reference.representation.pair_adaln_dtype,
                 noise_align_chirality=align_chirality,
                 noise_align_chirality_translate=align_translate,
@@ -756,9 +760,10 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
         # Passing the dtype in lets the config propagate it to the trunk.
         config = config_class(dtype="bfloat16")
         # The mixed-precision boundary: the velocity, decoder, and lazy encoder
-        # transformer stacks plus terminal pair AdaLN run in BF16. Feature
-        # construction and the autoencoder output heads stay FP32. The lazy
+        # transformer stacks, feature projections and terminal pair AdaLN run in BF16.
+        # Geometry, embeddings, feature norms and autoencoder output heads stay FP32. The lazy
         # encoder inherits the decoder precision/backend in load_encoder_weights.
+        config.representation.projection_dtype = "bfloat16"
         config.representation.pair_adaln_dtype = "bfloat16"
         config.decoder.set_dtype(torch.float32)
         config.decoder.transformer_dtype = "bfloat16"
@@ -1210,10 +1215,10 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 f"RFProteinaPreparedBatch is on {prepared.padding_mask.device}, expected model device {device}"
             )
         if prepared.parts is not None:
-            if prepared.parts.valid.dtype != self.representation_builder.dtype:
+            if prepared.parts.valid.dtype != self.representation_builder.projection_dtype:
                 raise ValueError(
                     f"RFProteinaPreparedBatch has dtype {prepared.parts.valid.dtype}, "
-                    f"expected representation builder dtype {self.representation_builder.dtype}"
+                    f"expected representation projection dtype {self.representation_builder.projection_dtype}"
                 )
             if prepared.builder_id is not None and prepared.builder_id != id(self.representation_builder):
                 raise ValueError(
@@ -1708,9 +1713,9 @@ class RFProteina(nn.Module, OptimizedModuleSetterMixin):
                 assuming it: the adapter's ``lora_alpha`` and rank scaling (``lora``), the reference-noise laws
                 (``product_flowmatcher``) and the network settings (``nn``). Each applies only where the caller
                 passed nothing for it, and a checkpoint that records none leaves the arguments as they are.
-            permutation_stream: ``context`` draws the feature builder's coordinate-group permutations from the rollout
-                stream; ``separate`` gives them a stream of their own seeded with the rollout's seed (see
-                :attr:`permutation_stream`).
+            permutation_stream: In training mode, ``context`` draws coordinate-group permutations from the rollout
+                stream; ``separate`` gives them a stream seeded with the rollout's seed. Evaluation uses canonical
+                labels without drawing permutations (see :attr:`permutation_stream`).
         """
         if permutation_stream not in ("context", "separate"):
             raise ValueError(f"permutation_stream must be 'context' or 'separate', got {permutation_stream!r}")

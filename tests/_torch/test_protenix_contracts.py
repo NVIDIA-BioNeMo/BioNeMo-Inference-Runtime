@@ -121,7 +121,7 @@ def test_protenix_forward_signature_stable():
     ]
     defaults = {name: param.default for name, param in sig.parameters.items() if name != "self"}
     assert defaults["recycling_steps"] == 3
-    assert defaults["num_sampling_steps"] == 200
+    assert defaults["num_sampling_steps"] == 25
     assert defaults["diffusion_samples"] == 1
     assert defaults["compact_output"] is None
     assert defaults["return_full_data"] is True

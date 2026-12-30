@@ -189,18 +189,24 @@ def test_frame_applies_the_augmentation() -> None:
 
 
 @pytest.mark.parametrize(
-    "config_cls, default",
-    [(ProtenixEDMSamplingConfig, "auto"), (OpenFold3EDMSamplingConfig, "auto"), (Boltz2AtomDiffusionConfig, 0)],
+    "config_cls, default, forced",
+    [
+        (ProtenixEDMSamplingConfig, "auto", {"n_step": 100}),
+        (OpenFold3EDMSamplingConfig, "auto", {}),
+        (Boltz2AtomDiffusionConfig, 0, {}),
+    ],
 )
-def test_sampling_configs_take_auto_off_or_the_evaluated_period(config_cls: type, default: int | str) -> None:
+def test_sampling_configs_take_auto_off_or_the_evaluated_period(
+    config_cls: type, default: int | str, forced: dict
+) -> None:
     assert config_cls().frame_reuse_period == default
     for setting in ("auto", 0, 4):
-        assert config_cls(frame_reuse_period=setting).frame_reuse_period == setting
+        assert config_cls(frame_reuse_period=setting, **forced).frame_reuse_period == setting
     for period in (-1, 1, 2, 3, 5, 6, 8):
         with pytest.raises(ValueError, match=r"0 \(off\) or one of \(4,\).*; got "):
-            config_cls(frame_reuse_period=period)
+            config_cls(frame_reuse_period=period, **forced)
     # Assignments are checked too, and a rejected one leaves the field as it was.
-    config = config_cls(frame_reuse_period=4)
+    config = config_cls(frame_reuse_period=4, **forced)
     for value in (3, "Auto"):
         with pytest.raises(ValueError, match="frame_reuse_period"):
             config.frame_reuse_period = value
@@ -214,10 +220,12 @@ def test_protenix_forced_period_needs_an_evaluated_n_step() -> None:
     assert ProtenixEDMSamplingConfig(n_step=75).frame_reuse_period == "auto"
     assert ProtenixEDMSamplingConfig(frame_reuse_period=0, n_step=75).frame_reuse_period == 0
     # On assignment the check runs from either field, and a rejected value is not kept.
-    config = ProtenixEDMSamplingConfig(frame_reuse_period=4)
+    # The default n_step (25, Blitz) is not an evaluated count, so the forced
+    # construction passes one explicitly.
+    config = ProtenixEDMSamplingConfig(frame_reuse_period=4, n_step=100)
     with pytest.raises(ValueError, match="only evaluated with .*; got 75"):
         config.n_step = 75
-    assert config.n_step == 200
+    assert config.n_step == 100
     config.frame_reuse_period = "auto"
     config.n_step = 75
     with pytest.raises(ValueError, match="only evaluated with .*; got 75"):

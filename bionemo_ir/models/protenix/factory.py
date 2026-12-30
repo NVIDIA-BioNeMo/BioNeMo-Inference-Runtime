@@ -53,7 +53,7 @@ class ProtenixFactory(ModelComponentsFactory):
         # Release defaults: model.N_cycle=10 (nine recycles), N_step=200, N_sample=5.
         return {
             "recycling_steps": 9,
-            "num_sampling_steps": 200,
+            "num_sampling_steps": 25,
             "diffusion_samples": 5,
             "consume_input_features": True,
             "keep_input_features": INPUT_FEATURES,

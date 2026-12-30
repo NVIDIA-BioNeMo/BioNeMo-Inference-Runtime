@@ -206,11 +206,3 @@ def test_integrator_applies_the_update_its_config_names():
         rtol=1e-12,
         atol=1e-12,
     )
-
-
-def test_boltz1_config_has_no_sampler_schedule_field():
-    """Boltz-1's config has no ``sampler_schedule`` field, so its sampler
-    keeps the checkpoint's Karras/Euler path via the getattr fallback."""
-    from bionemo_ir.models.boltz1.config import AtomDiffusionConfig as Boltz1AtomDiffusionConfig
-
-    assert "sampler_schedule" not in Boltz1AtomDiffusionConfig.model_fields

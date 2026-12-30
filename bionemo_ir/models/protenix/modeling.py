@@ -273,6 +273,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
             n_step=sd.n_step,
             use_cache=sd.enable_diffusion_shared_vars_cache,
             frame_reuse_period=sd.frame_reuse_period,
+            sampler_schedule=sd.sampler_schedule,
         )
 
         # Distogram head runs in fp32 (OSS disables autocast).
@@ -645,7 +646,7 @@ class Protenix(nn.Module, OptimizedModuleSetterMixin):
         self,
         batch: dict[str, torch.Tensor],
         recycling_steps: int = 3,
-        num_sampling_steps: int | None = 200,
+        num_sampling_steps: int | None = 25,
         diffusion_samples: int = 1,
         compact_output: bool | None = None,
         return_full_data: bool = True,

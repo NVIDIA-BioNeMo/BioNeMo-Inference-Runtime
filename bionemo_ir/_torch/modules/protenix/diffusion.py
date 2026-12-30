@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import torch
 import torch.nn as nn
@@ -36,6 +36,9 @@ from bionemo_ir._torch.modules.protenix.atom_attention import (
 from bionemo_ir._torch.sampling.contracts import SamplingContext
 from bionemo_ir._torch.sampling.edm import (
     AF3EDMIntegrator,
+    BlitzEDMIntegrator,
+    BlitzEDMIntegratorConfig,
+    BlitzScheduleConfig,
     EDMIntegratorConfig,
     EDMRolloutPlan,
     EDMScheduleConfig,
@@ -575,12 +578,23 @@ class ProtenixDiffusionSampler(nn.Module):
         n_step: int = 200,
         use_cache: bool = False,
         frame_reuse_period: FrameReusePeriod = FRAME_REUSE_AUTO,
+        sampler_schedule: Literal["karras", "blitz"] = "karras",
     ) -> None:
+        if sampler_schedule not in ("karras", "blitz"):
+            raise ValueError(f"sampler_schedule must be 'karras' or 'blitz'; got {sampler_schedule!r}")
         super().__init__()
         self.diffusion_module = diffusion_module
         self.graph = GraphRegion(self, "diffusion_module", diffusion_module.config.graph_optimization_config)
-        self.integrator = AF3EDMIntegrator(
-            EDMIntegratorConfig(gamma0=gamma0, gamma_min=gamma_min, noise_scale=noise_scale, step_scale=step_scale)
+        # The integrator config's class selects the state update: Blitz's exponential
+        # form under "blitz", the checkpoint's Euler otherwise.
+        self.sampler_schedule = sampler_schedule
+        integrator_cls, integrator_config_cls = (
+            (BlitzEDMIntegrator, BlitzEDMIntegratorConfig)
+            if sampler_schedule == "blitz"
+            else (AF3EDMIntegrator, EDMIntegratorConfig)
+        )
+        self.integrator = integrator_cls(
+            integrator_config_cls(gamma0=gamma0, gamma_min=gamma_min, noise_scale=noise_scale, step_scale=step_scale)
         )
         self.runner = GenerativeRunner()
         self.s_max = s_max
@@ -626,7 +640,15 @@ class ProtenixDiffusionSampler(nn.Module):
     def noise_schedule(
         self, n_step: int | None = None, device: torch.device | None = None, dtype: torch.dtype = torch.float32
     ) -> torch.Tensor:
-        """AF3 inference noise schedule (``[n_step + 1]``, final step -> 0)."""
+        """AF3 inference noise schedule (``[n_step + 1]``, final step -> 0).
+
+        Under the "blitz" sampler schedule the same endpoints are spaced evenly
+        in log sigma instead of Karras's rho discretisation.
+        """
+        if self.sampler_schedule == "blitz":
+            return BlitzScheduleConfig(
+                sigma_data=self.diffusion_module.sigma_data, s_max=self.s_max, s_min=self.s_min, final="zero"
+            ).build(num_steps=n_step or self.n_step, device=device, dtype=dtype)
         return EDMScheduleConfig(
             sigma_data=self.diffusion_module.sigma_data,
             s_max=self.s_max,

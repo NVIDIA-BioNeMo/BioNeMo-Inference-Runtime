@@ -18,6 +18,8 @@ Defaults track the ``protenix-v2`` checkpoint (ByteDance OSS
 ``configs_base.py`` + ``configs_model_type.py`` overrides).
 """
 
+from typing import Literal
+
 from pydantic import ConfigDict, Field, ValidationInfo, field_validator
 
 from bionemo_ir._torch.graph_optimization.config import CUDAGraphOptimizationConfig, NamedDimTies
@@ -270,7 +272,7 @@ class EDMSamplingConfig(BaseConfig):
     # Check assignments too: the documented way to change ``frame_reuse_period`` is to assign it.
     model_config = ConfigDict(validate_assignment=True)
 
-    n_step: int = 200
+    n_step: int = 25
     s_max: float = 160.0
     s_min: float = 4e-4
     rho: float = 7.0
@@ -278,6 +280,16 @@ class EDMSamplingConfig(BaseConfig):
     gamma_min: float = 1.0
     noise_scale_lambda: float = 1.003
     step_scale_eta: float = 1.5
+    sampler_schedule: Literal["karras", "blitz"] = Field(
+        default="blitz",
+        description=(
+            "Blitz discretisation of the diffusion sampler (training-free; the denoiser is the checkpoint's"
+            ' own). "blitz" (default) keeps the same noise endpoints and churn but spaces the levels evenly'
+            " in log sigma and takes the exponential update x' = r^S x + (1 - r^S) D with r = sigma_next /"
+            " sigma_hat, which stays stable at the large steps a reduced n_step affords."
+            ' "karras" is the checkpoint\'s rho-discretized noise schedule with the Euler update.'
+        ),
+    )
     enable_diffusion_shared_vars_cache: bool = True
     frame_reuse_period: FrameReuseSetting = Field(
         default="auto",

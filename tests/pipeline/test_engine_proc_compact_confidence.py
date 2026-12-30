@@ -90,7 +90,7 @@ def test_protenix_merges_release_runtime_defaults() -> None:
 
     assert resolved == {
         "recycling_steps": 9,
-        "num_sampling_steps": 200,
+        "num_sampling_steps": 25,
         "diffusion_samples": 2,
         "consume_input_features": True,
         "keep_input_features": INPUT_FEATURES,

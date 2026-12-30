@@ -31,7 +31,7 @@ from pydantic import AfterValidator
 
 from bionemo_ir._torch.layers.random_augmentation import RigidFrame
 from bionemo_ir._torch.sampling.contracts import SamplingContext
-from bionemo_ir._torch.sampling.edm import AF3EDMIntegrator, EDMIntegratorConfig, EDMRolloutPlan
+from bionemo_ir._torch.sampling.edm import AF3EDMIntegrator, EDMDenoiseStep, EDMIntegratorConfig, EDMRolloutPlan
 
 __all__ = [
     "FRAME_REUSE_AUTO",
@@ -232,6 +232,7 @@ class FrameReuseEDMIntegrator(AF3EDMIntegrator):
 
     def __init__(self, parent: AF3EDMIntegrator, schedule: FrameReuseSchedule) -> None:
         super().__init__(parent.config, parent.hook_pipeline)
+        self._parent = parent
         self.schedule = schedule
         self.current_step = -1
         self.fresh_calls = 0
@@ -257,6 +258,16 @@ class FrameReuseEDMIntegrator(AF3EDMIntegrator):
         self.current_step = step_index
         state, self._frame = plan.augment(state, context.generator)
         return state
+
+    def complete_step(self, step: EDMDenoiseStep) -> torch.Tensor:
+        """The wrapped integrator's own state update.
+
+        Delegating — rather than inheriting :class:`AF3EDMIntegrator`'s Euler
+        update — keeps a wrapped :class:`BlitzEDMIntegrator` on its exponential
+        update; for a Karras parent the delegate resolves to the same Euler
+        update as before.
+        """
+        return self._parent.complete_step(step)
 
     def predict(self, x_noisy: torch.Tensor, fresh: Callable[[], torch.Tensor]) -> torch.Tensor:
         """Evaluate the network, or map the previous prediction into the current frame.

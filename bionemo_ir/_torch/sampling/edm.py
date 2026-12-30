@@ -394,10 +394,17 @@ def create_geometric_schedule(
     if s_max < s_min:
         raise ValueError("s_max must be greater than or equal to s_min")
 
+    # Compute in at least float32: PyTorch routes scalar-base power through
+    # tensor power in the operand dtype, so a float16 request would round
+    # ``s_min / s_max`` to zero and collapse every interior level, and a
+    # bfloat16 index sequence rounds adjacent indices together at long
+    # schedules. Build the index and the progression in ``compute_dtype``;
+    # the requested dtype only shapes the returned tensor.
+    compute_dtype = dtype if dtype in (torch.float32, torch.float64) else torch.float32
     if num_points == 1:
-        t = torch.zeros(1, device=device, dtype=dtype)
+        t = torch.zeros(1, device=device, dtype=compute_dtype)
     else:
-        t = torch.arange(num_points, device=device, dtype=dtype) / (num_points - 1)
+        t = torch.arange(num_points, device=device, dtype=compute_dtype) / (num_points - 1)
     sigmas = sigma_data * s_max * (s_min / s_max) ** t
     if final == "zero":
         sigmas[-1] = 0
@@ -405,7 +412,7 @@ def create_geometric_schedule(
         sigmas = F.pad(sigmas, (0, 1), value=0.0)
     elif final != "keep":
         raise ValueError(f"Unknown final mode: {final!r}")
-    return sigmas
+    return sigmas.to(dtype)
 
 
 def edm_churn(

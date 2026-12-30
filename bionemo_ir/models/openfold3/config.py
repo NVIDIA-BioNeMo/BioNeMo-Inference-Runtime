@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Literal
+
 from pydantic import ConfigDict, Field
 
 from bionemo_ir._torch.graph_optimization.config import CUDAGraphOptimizationConfig, NamedDimTies
@@ -255,6 +257,16 @@ class EDMSamplingConfig(BaseConfig):
     noise_scale: float = 1.003
     step_scale: float = 1.5
     use_conditioning: bool = True
+    sampler_schedule: Literal["karras", "blitz"] = Field(
+        default="blitz",
+        description=(
+            "Blitz discretisation of the diffusion sampler (training-free; the denoiser is the checkpoint's"
+            ' own). "blitz" (default) keeps the same noise endpoints and churn but spaces the levels evenly'
+            " in log sigma and takes the exponential update x' = r^S x + (1 - r^S) D with r = sigma_next /"
+            " sigma_hat, which stays stable at the large steps a reduced no_rollout_steps affords."
+            ' "karras" is the checkpoint\'s rho-discretized noise schedule with the Euler update.'
+        ),
+    )
     frame_reuse_period: FrameReuseSetting = Field(
         default="auto",
         description=(
@@ -382,7 +394,7 @@ class OpenFold3Config(BaseConfig):
     num_recycles: int = 3
     n_query: int = _Default.n_query
     n_key: int = _Default.n_key
-    no_rollout_steps: int = 200
+    no_rollout_steps: int = 25
     no_rollout_samples: int = 1
     # fp32 LayerNorm → cast to trunk dtype (bf16-mixed without autocast).
     trunk_ln_high_precision: bool = True

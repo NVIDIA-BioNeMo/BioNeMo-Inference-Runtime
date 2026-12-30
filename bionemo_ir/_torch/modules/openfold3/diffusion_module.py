@@ -37,6 +37,8 @@ from bionemo_ir._torch.modules.openfold3.sequence_local_atom_attention import (
 from bionemo_ir._torch.modules.openfold3.utils.atomize_utils import compute_atom_broadcast_index, prepare_atom_reduction
 from bionemo_ir._torch.sampling import (
     AF3EDMIntegrator,
+    BlitzEDMIntegrator,
+    BlitzEDMIntegratorConfig,
     EDMIntegratorConfig,
     EDMRolloutPlan,
     GenerativeRunner,
@@ -336,8 +338,18 @@ class OpenFold3DiffusionSampler(nn.Module):
         self.diffusion_module = diffusion_module
         self.graph = GraphRegion(self, "diffusion_module", diffusion_module.config.graph_optimization_config)
         self.use_conditioning = config.use_conditioning
-        self.integrator = AF3EDMIntegrator(
-            EDMIntegratorConfig(
+        # The integrator config's class selects the state update: Blitz's exponential
+        # form under "blitz", the checkpoint's Euler otherwise.
+        self.sampler_schedule = getattr(config, "sampler_schedule", "karras")
+        if self.sampler_schedule not in ("karras", "blitz"):
+            raise ValueError(f"sampler_schedule must be 'karras' or 'blitz'; got {self.sampler_schedule!r}")
+        integrator_cls, integrator_config_cls = (
+            (BlitzEDMIntegrator, BlitzEDMIntegratorConfig)
+            if self.sampler_schedule == "blitz"
+            else (AF3EDMIntegrator, EDMIntegratorConfig)
+        )
+        self.integrator = integrator_cls(
+            integrator_config_cls(
                 gamma0=config.gamma_0,
                 gamma_min=config.gamma_min,
                 noise_scale=config.noise_scale,

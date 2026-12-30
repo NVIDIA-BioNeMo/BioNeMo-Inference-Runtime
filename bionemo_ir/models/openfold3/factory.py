@@ -51,7 +51,7 @@ class OpenFold3Factory(ModelComponentsFactory):
         #   diffusion_samples  → no_rollout_samples (parallel rollout samples)
         return {
             "recycling_steps": 3,
-            "num_sampling_steps": 200,
+            "num_sampling_steps": 25,
             "diffusion_samples": 1,
         }
 

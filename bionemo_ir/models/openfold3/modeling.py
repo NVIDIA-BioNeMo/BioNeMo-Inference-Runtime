@@ -51,7 +51,7 @@ from bionemo_ir._torch.modules.openfold3.embedders import (
     TemplateEmbedderAllAtom,
 )
 from bionemo_ir._torch.modules.openfold3.utils.atomize_utils import prepare_atom_reduction
-from bionemo_ir._torch.sampling import EDMScheduleConfig
+from bionemo_ir._torch.sampling import BlitzScheduleConfig, EDMScheduleConfig
 from bionemo_ir._torch.sampling.frame_reuse import require_forced_reuse
 from bionemo_ir._torch.utils import (
     CHUNK_REGISTRY,
@@ -505,13 +505,28 @@ class OpenFold3(nn.Module, OptimizedModuleSetterMixin):
                 zij_trunk=zij_trunk,
             )
 
-        noise_schedule = EDMScheduleConfig(
-            sigma_data=self.noise_schedule.sigma_data,
-            s_max=self.noise_schedule.s_max,
-            s_min=self.noise_schedule.s_min,
-            rho=self.noise_schedule.p,
-            final="keep",
-        ).build(num_steps=int(no_rollout_steps_eff), dtype=si_input.dtype, device=si_input.device)
+        # Under the "blitz" sampler schedule the same endpoints are spaced
+        # evenly in log sigma instead of Karras's rho discretisation. Test
+        # stubs may replace the sampler without the attribute; they mean the
+        # checkpoint's own schedule.
+        if getattr(self.diffusion_sampler, "sampler_schedule", "karras") == "blitz":
+            noise_schedule = BlitzScheduleConfig(
+                sigma_data=self.noise_schedule.sigma_data,
+                s_max=self.noise_schedule.s_max,
+                s_min=self.noise_schedule.s_min,
+                final="keep",
+            )
+        else:
+            noise_schedule = EDMScheduleConfig(
+                sigma_data=self.noise_schedule.sigma_data,
+                s_max=self.noise_schedule.s_max,
+                s_min=self.noise_schedule.s_min,
+                rho=self.noise_schedule.p,
+                final="keep",
+            )
+        noise_schedule = noise_schedule.build(
+            num_steps=int(no_rollout_steps_eff), dtype=si_input.dtype, device=si_input.device
+        )
 
         atom_positions_predicted = self.diffusion_sampler(
             batch=batch,
@@ -548,7 +563,7 @@ class OpenFold3(nn.Module, OptimizedModuleSetterMixin):
         self,
         batch: dict[str, torch.Tensor],
         recycling_steps: int = 3,
-        num_sampling_steps: int | None = 200,
+        num_sampling_steps: int | None = 25,
         diffusion_samples: int = 1,
         sampling_seed: int | None = None,
     ):

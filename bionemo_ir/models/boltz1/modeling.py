@@ -303,7 +303,7 @@ class Boltz1(nn.Module, OptimizedModuleSetterMixin):
         self,
         feed_dict: dict[str, torch.Tensor],
         recycling_steps: int = 3,
-        num_sampling_steps: int | None = 200,
+        num_sampling_steps: int | None = 25,
         diffusion_samples: int = 1,
         max_parallel_samples: int | None = None,
         steering_args: BoltzSteeringParams = None,

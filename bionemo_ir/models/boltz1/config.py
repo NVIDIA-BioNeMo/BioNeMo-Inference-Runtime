@@ -12,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from typing import Literal
+
 from pydantic import Field, model_validator
 
 from bionemo_ir._torch.graph_optimization.config import CUDAGraphOptimizationConfig
@@ -105,7 +107,17 @@ class AtomDiffusionConfig(BaseConfig):
     alignment_reverse_diff: bool = True
     synchronize_sigmas: bool = True
     accumulate_token_repr: bool = True
-    num_sampling_steps: int = 200
+    num_sampling_steps: int = 25
+    sampler_schedule: Literal["karras", "blitz"] = Field(
+        default="blitz",
+        description=(
+            "Blitz discretisation of the diffusion sampler (training-free; the denoiser is the checkpoint's"
+            ' own). "blitz" (default) keeps the same noise endpoints and churn but spaces the levels evenly'
+            " in log sigma and takes the exponential update x' = r^S x + (1 - r^S) D with r = sigma_next /"
+            " sigma_hat, which stays stable at the large steps a reduced num_sampling_steps affords."
+            ' "karras" is the checkpoint\'s rho-discretized noise schedule with the Euler update.'
+        ),
+    )
     token_s: int = _Default.token_s
     dim_fourier: int = 256
     version: str = "v1"

@@ -38,7 +38,7 @@ class Boltz1Factory(ModelComponentsFactory):
     def get_default_runtime_args(cls) -> dict[str, Any]:
         return {
             "recycling_steps": 3,
-            "num_sampling_steps": 200,
+            "num_sampling_steps": 25,
             "diffusion_samples": 1,
         }
 

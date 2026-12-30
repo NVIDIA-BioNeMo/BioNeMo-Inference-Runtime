@@ -41,6 +41,11 @@ include cpp/kernels/claude_kit_*/*.cu
 include cpp/kernels/claude_kit_*/*.cuh
 include cpp/kernels/claude_kit_*/*.h
 include cpp/kernels/claude_kit_*/NOTICE.md
+# The RFProteina SM90 pair-transition extension: CMake names its sources
+# explicitly, like the Claude Kit kernels above.
+include cpp/kernels/kf_pair_transition_sm90/*.cpp
+include cpp/kernels/kf_pair_transition_sm90/*.cu
+include cpp/kernels/kf_pair_transition_sm90/*.h
 include cpp/kernels/cutedsl_*/*.cpp
 include cpp/kernels/cutedsl_*/*.h
 include cpp/kernels/cutedsl_*/cubins/index.json

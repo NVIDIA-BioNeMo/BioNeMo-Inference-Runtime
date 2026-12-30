@@ -208,6 +208,48 @@ def test_manifest_patterns_do_not_walk_local_build_trees(monkeypatch: pytest.Mon
         assert tail and tail[0] in {"index.json", "records", "packs"}
 
 
+def test_sdist_ships_every_tracked_native_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every tracked file under cpp/ reaches the sdist, unless MANIFEST.in prunes it.
+
+    The release wheels build from the unpacked sdist, and MR pipelines build no
+    wheel: build:extension compiles the checkout, where every file exists. So a
+    kernel directory MANIFEST.in does not match passes every MR job and breaks
+    the first main wheel build at CMake configure ("Cannot find source file").
+    kf_pair_transition_sm90 did exactly that. Listing the whole tree, not the
+    files CMake names, catches the next new directory without parsing CMake. A
+    `prune` line is the one way to leave a directory out, and it says so on purpose.
+    """
+    from setuptools.command import egg_info
+
+    monkeypatch.chdir(REPO_ROOT)
+    filelist = egg_info.FileList()
+    pruned: list[str] = []
+    for raw_line in (REPO_ROOT / "MANIFEST.in").read_text().splitlines():
+        line = raw_line.strip()
+        if line and not line.startswith("#"):
+            filelist.process_template_line(line)
+            action, *operands = line.split()
+            if action == "prune":
+                pruned += [operand.rstrip("/") + "/" for operand in operands]
+    shipped = set(filelist.files)
+
+    # safe.directory: the GPU jobs run the suite as a user other than the checkout's owner.
+    git = ["git", "-c", f"safe.directory={REPO_ROOT}"]
+    probe = subprocess.run(
+        [*git, "rev-parse", "--is-inside-work-tree"], cwd=REPO_ROOT, check=False, capture_output=True
+    )
+    if probe.returncode != 0:
+        pytest.skip("Tracked files require checkout metadata")
+    tracked = subprocess.run(
+        [*git, "ls-files", "-z", "--", "cpp"], cwd=REPO_ROOT, check=True, capture_output=True, text=True
+    ).stdout.split("\0")
+    tracked = [path for path in tracked if path]
+    assert tracked, "git ls-files found nothing under cpp/"
+
+    missing = sorted(path for path in tracked if path not in shipped and not path.startswith(tuple(pruned)))
+    assert not missing, f"tracked under cpp/ but not in the sdist; add a MANIFEST.in pattern for them: {missing}"
+
+
 def test_families_do_not_ship_private_cmake() -> None:
     assert not list(KERNELS_DIR.glob("cutedsl_*/CMakeLists.txt"))
 

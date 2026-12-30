@@ -683,6 +683,7 @@ class PotentialGuidanceHook:
         boltz2: bool = False,
         device: torch.device = None,
         feature_dict: dict[str, torch.Tensor] = None,
+        sampler_schedule: str = "karras",
     ) -> None:
         """Initialize Boltz potential guidance as a two-sided denoise hook.
 
@@ -706,6 +707,7 @@ class PotentialGuidanceHook:
         self.potentials = []
         self.num_sampling_steps = num_sampling_steps
         self.step_scale = step_scale
+        self.sampler_schedule = sampler_schedule
         self.device = device
         self.feature_dict = feature_dict
         self.batch_size = atom_mask.shape[0]
@@ -835,7 +837,6 @@ class PotentialGuidanceHook:
         noise_var: float,
         feed_dict: dict[str, torch.Tensor],
     ) -> None:
-
         if not self.need_fk_resampling(noise_var):
             return
 
@@ -897,7 +898,14 @@ class PotentialGuidanceHook:
                     )
             guidance_update -= energy_gradient
         atom_coords_denoised += guidance_update
-        self.scaled_guidance_update = guidance_update * -1 * self.step_scale * (sigma_t - t_hat) / t_hat
+        # Cache the weight the selected integrator applies to this displacement:
+        # the resampling likelihood compares eps with eps + scaled_guidance_update,
+        # so the cached weight must match the state update's weight on the guided
+        # prediction (Euler: -S (r - 1); Blitz exponential: 1 - r^S).
+        if self.sampler_schedule == "blitz":
+            self.scaled_guidance_update = guidance_update * (1 - (sigma_t / t_hat) ** self.step_scale)
+        else:
+            self.scaled_guidance_update = guidance_update * -1 * self.step_scale * (sigma_t - t_hat) / t_hat
         return atom_coords_denoised
 
     def fk_resampling(
@@ -1084,14 +1092,27 @@ class BoltzEDMIntegrator(
         state = step.state
         if step.noisy_atom_coords is None or state.atom_coords_denoised is None:
             raise RuntimeError("Boltz post-denoise hooks removed required Euler state")
-        state.atom_coords = edm_sampling.edm_euler_update(
+        state.atom_coords = self._state_update(
             step.noisy_atom_coords,
             state.atom_coords_denoised,
             step.sigma_hat,
             step.sigma_next,
-            self.config.step_scale,
         )
         return state
+
+    def _state_update(
+        self,
+        x_noisy: torch.Tensor,
+        x_denoised: torch.Tensor,
+        sigma_hat: float,
+        sigma_next: float,
+    ) -> torch.Tensor:
+        """The state update the integrator config names: Blitz exponential, else Euler."""
+        if isinstance(self.config, edm_sampling.BlitzEDMIntegratorConfig):
+            return edm_sampling.edm_exponential_update(
+                x_noisy, x_denoised, sigma_hat, sigma_next, self.config.step_scale
+            )
+        return edm_sampling.edm_euler_update(x_noisy, x_denoised, sigma_hat, sigma_next, self.config.step_scale)
 
 
 class BoltzFrameReuseEDMIntegrator(BoltzEDMIntegrator):
@@ -1177,12 +1198,25 @@ class BoltzDiffusionSampler(nn.Module):
         self.gamma_min = atom_diffusion_config.gamma_min
         self.noise_scale = atom_diffusion_config.noise_scale
         self.step_scale = atom_diffusion_config.step_scale
+        # Blitz discretisation ("blitz", the Boltz-2 default: geometric schedule + exponential
+        # update; "karras": the checkpoint's own sampler). Boltz-1's config has no field,
+        # so getattr keeps it on the checkpoint's sampler there.
+        self.sampler_schedule = getattr(atom_diffusion_config, "sampler_schedule", "karras")
         score_model_config = config.score_model
         self.diffusion_module = diffusion_module
         self.atoms_per_window_queries = getattr(score_model_config, "atoms_per_window_queries", None)
         self.graph = GraphRegion(self, "_denoise_step", score_model_config.graph_optimization_config)
         self.runner = GenerativeRunner()
-        self.edm_integrator_config = edm_sampling.EDMIntegratorConfig(
+        # The integrator config's class selects the state update: Blitz's exponential
+        # form under "blitz", the checkpoint's Euler otherwise (see ``_state_update``).
+        if self.sampler_schedule not in ("karras", "blitz"):
+            raise ValueError(f"sampler_schedule must be 'karras' or 'blitz'; got {self.sampler_schedule!r}")
+        integrator_config_cls = (
+            edm_sampling.BlitzEDMIntegratorConfig
+            if self.sampler_schedule == "blitz"
+            else edm_sampling.EDMIntegratorConfig
+        )
+        self.edm_integrator_config = integrator_config_cls(
             gamma0=self.gamma0,
             gamma_min=self.gamma_min,
             noise_scale=self.noise_scale,
@@ -1313,9 +1347,15 @@ class BoltzDiffusionSampler(nn.Module):
 
     def sample_schedule(self, num_sampling_steps=None):
         # Shared AF3 schedule: Boltz uses ``num_sampling_steps`` points and
-        # appends a trailing 0 (``final="append_zero"``).
+        # appends a trailing 0 (``final="append_zero"``). Under the "blitz"
+        # sampler schedule the same endpoints are spaced evenly in log
+        # sigma instead of Karras's rho discretisation.
         # Built on the host: the rollout plan validates it and derives the
         # per-step Python scalars there, then moves one copy to the device.
+        if getattr(self, "sampler_schedule", "karras") == "blitz":
+            return edm_sampling.BlitzScheduleConfig(
+                sigma_data=self.sigma_data, s_max=self.sigma_max, s_min=self.sigma_min, final="append_zero"
+            ).build(num_steps=num_sampling_steps, dtype=torch.float32)
         return edm_sampling.EDMScheduleConfig(
             sigma_data=self.sigma_data, s_max=self.sigma_max, s_min=self.sigma_min, rho=self.rho, final="append_zero"
         ).build(num_steps=num_sampling_steps, dtype=torch.float32)
@@ -1339,6 +1379,7 @@ class BoltzDiffusionSampler(nn.Module):
             device=self.device,
             num_sampling_steps=num_sampling_steps,
             feature_dict=feature_dict,
+            sampler_schedule=getattr(self, "sampler_schedule", "karras"),
         )
         resolved_multiplicity = potential_guidance.multiplicity
 

@@ -14,6 +14,8 @@
 # limitations under the License.
 
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
 from bionemo_ir._torch.graph_optimization.config import (
@@ -208,7 +210,7 @@ class AtomDiffusionConfig(BaseConfig):
     alignment_reverse_diff: bool = True
     synchronize_sigmas: bool = True
     accumulate_token_repr: bool = False
-    num_sampling_steps: int = 50
+    num_sampling_steps: int = 25
     token_s: int = _Default.token_s
     dim_fourier: int = 256
     version: str = "v2"
@@ -219,6 +221,16 @@ class AtomDiffusionConfig(BaseConfig):
             " reuse the previous prediction, mapped into each step's frame, in between. 0 (default) is exact;"
             ' "auto" uses period 4 when the rollout has 200 or 400 steps and no steering, and runs exact otherwise;'
             " 4 forces reuse, and the model rejects other step counts and steering before it runs the trunk."
+        ),
+    )
+    sampler_schedule: Literal["karras", "blitz"] = Field(
+        default="blitz",
+        description=(
+            "Blitz discretisation of the diffusion sampler (training-free; the denoiser is the checkpoint's"
+            ' own). "blitz" (default) keeps the same noise endpoints and churn but spaces the levels evenly'
+            " in log sigma and takes the exponential update x' = r^S x + (1 - r^S) D with r = sigma_next /"
+            " sigma_hat, which stays stable at the large steps a reduced num_sampling_steps affords."
+            ' "karras" is the checkpoint\'s rho-discretized noise schedule with the Euler update.'
         ),
     )
 

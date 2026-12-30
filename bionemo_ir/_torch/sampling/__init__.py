@@ -43,19 +43,27 @@ from .runner import GenerativeRunner, SamplingCancelled
 if TYPE_CHECKING:
     from .edm import (
         AF3EDMIntegrator,
+        BlitzEDMIntegrator,
+        BlitzEDMIntegratorConfig,
+        BlitzScheduleConfig,
         EDMDenoiseStep,
         EDMIntegratorConfig,
         EDMRolloutPlan,
         EDMScheduleConfig,
         create_edm_schedule,
+        create_geometric_schedule,
         edm_churn,
         edm_euler_update,
+        edm_exponential_update,
     )
 
 __all__ = [
     "AF3EDMIntegrator",
     "AfterDenoiseHook",
     "BeforeDenoiseHook",
+    "BlitzEDMIntegrator",
+    "BlitzEDMIntegratorConfig",
+    "BlitzScheduleConfig",
     "DenoiseHookPipeline",
     "DenoiseIntegratorTemplate",
     "EDMDenoiseStep",
@@ -78,8 +86,10 @@ __all__ = [
     "SamplingScheduleConfig",
     "StepIntegrator",
     "create_edm_schedule",
+    "create_geometric_schedule",
     "edm_churn",
     "edm_euler_update",
+    "edm_exponential_update",
     "flow_euler_update",
     "velocity_to_clean_endpoint",
 ]

@@ -38,6 +38,18 @@ AF3-style churn gating instead of the paper's
 ``S_churn / N`` plus ``[S_min, S_max]`` rule, and ``step_scale`` can scale the
 Euler update. Protein-specific rigid augmentation and hooks are also outside
 Algorithm 2.
+
+Two discretisations of the same sampler are implemented here. The Karras one
+(``EDMScheduleConfig`` + ``EDMIntegratorConfig`` + ``AF3EDMIntegrator``) is the
+checkpoint's own. The Blitz one (``BlitzScheduleConfig`` +
+``BlitzEDMIntegratorConfig`` + ``BlitzEDMIntegrator``) trades them for
+training-free alternatives from "Blitz: accelerating the diffusion modules of
+AlphaFold3 and Boltz-2": noise levels evenly spaced in log sigma (the Karras
+schedule's rho -> infinity limit, same endpoints) and the exponential update
+``x' = r^S x + (1 - r^S) D`` with ``r = sigma_next / sigma_hat``. At a large
+step the Euler coefficient on ``x`` goes negative (``r < 1/3`` at
+``step_scale=1.5``) and the walk overshoots; the exponential form stays stable,
+so far fewer steps are usable. Churn is kept.
 """
 
 from __future__ import annotations
@@ -103,6 +115,44 @@ class EDMScheduleConfig(SamplingScheduleConfig[torch.Tensor]):
 
 
 @dataclass(frozen=True)
+class BlitzScheduleConfig(SamplingScheduleConfig[torch.Tensor]):
+    """Parameters for the Blitz geometric noise schedule.
+
+    The Blitz discretisation of the same schedule algorithm
+    :class:`EDMScheduleConfig` builds: the noise levels are evenly spaced in
+    log sigma between ``sigma_data * s_max`` and ``sigma_data * s_min`` (the
+    Karras schedule's ``rho -> infinity`` limit, identical endpoints), and the
+    same ``final`` terminal policies apply.
+    """
+
+    sigma_data: float
+    s_max: float
+    s_min: float
+    final: EDMFinalMode = "keep"
+
+    def build(
+        self,
+        num_steps: int,
+        device: torch.device | None = None,
+        dtype: torch.dtype = torch.float32,
+    ) -> torch.Tensor:
+        """Build a schedule with exactly ``num_steps`` EDM intervals.
+
+        ``device`` defaults to CPU when omitted.
+        """
+        num_points = num_steps if self.final == "append_zero" else num_steps + 1
+        return create_geometric_schedule(
+            num_points=num_points,
+            sigma_data=self.sigma_data,
+            s_max=self.s_max,
+            s_min=self.s_min,
+            device=device,
+            dtype=dtype,
+            final=self.final,
+        )
+
+
+@dataclass(frozen=True)
 class EDMIntegratorConfig(SamplingIntegratorConfig):
     """Parameters for the AF3 adaptation of EDM Algorithm 2.
 
@@ -133,6 +183,18 @@ class EDMIntegratorConfig(SamplingIntegratorConfig):
     def churn_rates(self, sigma_next: torch.Tensor) -> torch.Tensor:
         """Select churn rates for scalar or vector noise levels."""
         return torch.where(sigma_next > self.gamma_min, sigma_next.new_tensor(self.gamma0), sigma_next.new_zeros(()))
+
+
+@dataclass(frozen=True)
+class BlitzEDMIntegratorConfig(EDMIntegratorConfig):
+    """Parameters for the Blitz adaptation of EDM Algorithm 2.
+
+    The churn and noise fields are the checkpoint dialect's own (Boltz-2's
+    ``gamma0`` / ``gamma_min`` / ``noise_scale``), exactly as
+    :class:`EDMIntegratorConfig` reads them; Blitz only replaces the state
+    update. An integrator selects :func:`edm_exponential_update` when the
+    step's config is this class, and :func:`edm_euler_update` otherwise.
+    """
 
 
 @dataclass(frozen=True)
@@ -300,6 +362,52 @@ def create_edm_schedule(
     return sigmas
 
 
+def create_geometric_schedule(
+    num_points: int,
+    sigma_data: float,
+    s_max: float,
+    s_min: float,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+    final: EDMFinalMode = "keep",
+) -> torch.Tensor:
+    """Build the Blitz geometric noise levels: evenly spaced in log sigma.
+
+    The Blitz discretisation of the schedule :func:`create_edm_schedule`
+    builds — the Karras interpolation's ``rho -> infinity`` limit — so the
+    endpoints ``sigma_data * s_max`` and ``sigma_data * s_min`` match exactly
+    and every intermediate level sits at a constant log-ratio step. Blitz
+    replaces the schedule to keep every step's ratio ``r`` comparable: at the
+    few steps a fast rollout affords, the Karras schedule's dense tail spends
+    its steps where the walk is already settled. ``final`` follows the same
+    model-specific terminal conventions as :func:`create_edm_schedule`.
+    ``device`` defaults to CPU when omitted. Unlike the Karras schedule, both
+    endpoints must be positive: the levels are a geometric progression.
+    """
+    if device is None:
+        device = torch.device("cpu")
+    min_points = 1 if final == "append_zero" else 2
+    if num_points < min_points:
+        raise ValueError(f"num_points must be at least {min_points}")
+    if sigma_data <= 0 or s_max <= 0 or s_min <= 0:
+        raise ValueError("sigma_data, s_max and s_min must be positive for the geometric schedule")
+    if s_max < s_min:
+        raise ValueError("s_max must be greater than or equal to s_min")
+
+    if num_points == 1:
+        t = torch.zeros(1, device=device, dtype=dtype)
+    else:
+        t = torch.arange(num_points, device=device, dtype=dtype) / (num_points - 1)
+    sigmas = sigma_data * s_max * (s_min / s_max) ** t
+    if final == "zero":
+        sigmas[-1] = 0
+    elif final == "append_zero":
+        sigmas = F.pad(sigmas, (0, 1), value=0.0)
+    elif final != "keep":
+        raise ValueError(f"Unknown final mode: {final!r}")
+    return sigmas
+
+
 def edm_churn(
     state: torch.Tensor,
     sigma_last: torch.Tensor,
@@ -343,6 +451,35 @@ def edm_euler_update(
         return euler_update(x_noisy, x_denoised, sigma_hat, sigma_next, step_scale)
     direction = (x_noisy - x_denoised) / sigma_hat
     return x_noisy + step_scale * (sigma_next - sigma_hat) * direction
+
+
+def edm_exponential_update(
+    x_noisy: torch.Tensor,
+    x_denoised: torch.Tensor,
+    sigma_hat: torch.Tensor | float,
+    sigma_next: torch.Tensor | float,
+    step_scale: float,
+) -> torch.Tensor:
+    """Apply the Blitz exponential update from ``sigma_hat`` to ``sigma_next``.
+
+    The Blitz implementation of the update :func:`edm_euler_update` applies:
+    with ``r = sigma_next / sigma_hat`` the step is
+    ``x' = r^S x + (1 - r^S) D`` where ``D`` is
+    ``D_theta(x_noisy; sigma_hat)`` and ``S`` is ``step_scale``. The Euler
+    step ``x + S (r - 1) (x - D)`` puts a negative coefficient on ``x`` once
+    ``r < 1 - 1/S`` (``r < 1/3`` at AF3's ``S = 1.5``), so a large step
+    overshoots; the exponential form keeps that coefficient at ``r^S >= 0``
+    and stays stable, which is what lets a geometric schedule run far fewer
+    steps. ``sigma_next == 0`` gives ``r = 0`` and returns ``D`` exactly.
+    """
+    if isinstance(sigma_hat, float) and isinstance(sigma_next, float):
+        # Python noise levels fold the whole update into one fused kernel:
+        # r^S x + (1 - r^S) D == lerp(x, D, 1 - r^S) with r = sigma_next / sigma_hat.
+        return torch.lerp(x_noisy, x_denoised, 1.0 - (sigma_next / sigma_hat) ** step_scale)
+    r = sigma_next / sigma_hat
+    # ``**`` (not ``Tensor.pow``) so Python-int noise levels work too: int/int
+    # division yields a float, which has no ``.pow``.
+    return torch.lerp(x_noisy, x_denoised, 1 - r**step_scale)
 
 
 class AF3EDMIntegrator(
@@ -412,5 +549,22 @@ class AF3EDMIntegrator(
         if step.denoised_state is None:
             raise RuntimeError("EDM step is missing its denoised prediction")
         return edm_euler_update(
+            step.noisy_state, step.denoised_state, step.sigma_hat, step.sigma_next, self.config.step_scale
+        )
+
+
+class BlitzEDMIntegrator(AF3EDMIntegrator):
+    """Run the tensor AF3 first-order adaptation of EDM Algorithm 2 with Blitz's update.
+
+    Identical lifecycle, churn and schedule handling to
+    :class:`AF3EDMIntegrator`; only the state update is Blitz's exponential
+    form. Pair it with :class:`BlitzScheduleConfig` for the full Blitz
+    discretisation.
+    """
+
+    def complete_step(self, step: EDMDenoiseStep) -> torch.Tensor:
+        if step.denoised_state is None:
+            raise RuntimeError("EDM step is missing its denoised prediction")
+        return edm_exponential_update(
             step.noisy_state, step.denoised_state, step.sigma_hat, step.sigma_next, self.config.step_scale
         )

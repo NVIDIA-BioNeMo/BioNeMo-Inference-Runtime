@@ -93,11 +93,7 @@ HREF_RE = re.compile(r'(?P<prefix>\bhref=")(?P<target>[^"]+)(?P<suffix>")')
 FENCE_RE = re.compile(r"\s*(`{3,}|~{3,})")
 EXTERNAL_RE = re.compile(r"^(?:https?:|mailto:|tel:|ftp:)")
 INTERNAL_GITHUB_RE = re.compile(rf"^https://{re.escape(GITHUB_REPOSITORY)}/(?:blob|tree)/main/")
-ALLOWED_INTERNAL_GITHUB_LINKS = frozenset(
-    {
-        f"https://{GITHUB_REPOSITORY}/blob/main/skills/model-onboard/SKILL.md",
-    }
-)
+ALLOWED_INTERNAL_GITHUB_LINKS: frozenset[str] = frozenset()
 GITHUB_CONTENT_RE = re.compile(rf"^https://{re.escape(GITHUB_REPOSITORY)}/(?:blob|tree)/[^/]+/(?P<relative>[^?#]+)")
 
 

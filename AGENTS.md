@@ -82,19 +82,9 @@ Daily loop is in [`docs/dev.md`][dev]. See also
 
 ## Agent skills
 
-The `bench-perf-oss`, `make-data-pipeline`, and `model-onboard` playbooks
-live in `skills/`.
+The `bench-perf-oss` playbook lives in `skills/`.
 The other task-specific playbooks live in `.agents/skills/`.
 
-- `make-data-pipeline` — porting an open-source data pipeline into the BioIR
-  pipeline architecture. The procedure lives in
-  `docs/advanced/port-data-pipeline.md` and
-  `docs/advanced/validate-data-pipeline.md`. Level 2 is one full
-  `build_workflow` run of the manifest, serial and Ray.
-- `model-onboard` — implementing an upstream pretrained model natively in
-  BioIR, with checkpoint conversion, numerical validation, and data pipeline
-  integration when requested. The procedure lives in
-  `docs/advanced/port-model.md`.
 - `scan-mem-opt-patterns` — cutting activation memory or diagnosing large-`N`
   OOM in a pairwise-representation model.
 - `bench-perf-oss` — benchmark BioIR vs OSS **folding** `model.forward()`

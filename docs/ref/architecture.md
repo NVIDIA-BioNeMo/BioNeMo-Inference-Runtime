@@ -614,11 +614,10 @@ rather than failing the batch — a bad request does not take down the run.
 - [Coding guidelines][coding] — the rules this code is written to.
 - [Advanced guides][custom-model] — accelerate a custom model, and port and
   validate a new model's data pipeline.
-- [Agent skills][nvidia-skills] — install BioIR's published skills
-  (`bioir-model-onboard`, `bioir-make-data-pipeline`, `bioir-bench-perf-oss`)
-  without cloning this repository; see [docs.nvidia.com/skills][skills-docs]
-  for setup instructions, or browse the source playbooks in [`skills/`][skills]
-  and [`.agents/skills/`][agent-skills].
+- [Agent skills][nvidia-skills] — install BioIR's published skill
+  (`bioir-bench-perf-oss`) without cloning this repository; see
+  [docs.nvidia.com/skills][skills-docs] for setup instructions, or browse the
+  source playbooks in [`skills/`][skills] and [`.agents/skills/`][agent-skills].
 
 [agent-skills]: ../../.agents/skills
 [api]: api.md

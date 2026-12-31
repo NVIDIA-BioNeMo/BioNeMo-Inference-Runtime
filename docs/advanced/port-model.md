@@ -16,12 +16,10 @@ and evidence of correctness. Full pipeline support also connects the model
 to BioIR's tokenizer, feature generators, postprocessor, and factory
 registry. Decide whether that integration is in scope before starting.
 
-For an agent-driven port, use the [model-onboard skill][skill]. If you want
-to replace one module inside your existing model, follow [Accelerate a
-Custom Model][modules]. If the network already exists and you need its data
-path, follow [Port a Data Pipeline][pipeline].
+If you want to replace one module inside your existing model, follow
+[Accelerate a Custom Model][modules]. If the network already exists and you
+need its data path, follow [Port a Data Pipeline][pipeline].
 
-[skill]: ../../skills/model-onboard/SKILL.md
 [modules]: accelerate-custom-model.md
 [pipeline]: port-data-pipeline.md
 

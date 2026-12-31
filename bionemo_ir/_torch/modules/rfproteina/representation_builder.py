@@ -20,7 +20,7 @@ import functools
 import math
 import threading
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -264,6 +264,13 @@ class StaticTrackParts:
     static_tail: torch.Tensor | None = None
     #: Static chirality gathers and ownership, when alignment changes with the noisy state.
     chiral_alignment: ChiralAlignment | None = None
+
+
+def _batch_uniform(tensors: Sequence[torch.Tensor]) -> bool:
+    """Return whether every tensor repeats its first batch element along dim 0."""
+    # Tensors already broadcast along dim 0 (stride 0) need no device comparison.
+    checks = [tensor.eq(tensor[:1]).all() for tensor in tensors if tensor.shape[0] > 1 and tensor.stride(0) != 0]
+    return True if not checks else bool(torch.stack(checks).all())
 
 
 class RFProteinaRepresentationBuilder(nn.Module):
@@ -970,12 +977,34 @@ class RFProteinaRepresentationBuilder(nn.Module):
             raise ValueError(f"pair projection takes {rows.shape[0]} features, expected {tail + (1 if legacy else 3)}")
 
         batch, tokens = padding_mask.shape
-        zeros = torch.zeros((batch, tokens, tokens), device=padding_mask.device)
-        index_group = static_features[CONDITION_INDEX_GROUP].long()
-        molecule = static_features["molecule_iid"].long()
-        path = static_features["token_bond_path_length"].long().clamp(max=paths - 1)
+        index_group_raw = static_features[CONDITION_INDEX_GROUP]
+        molecule_raw = static_features["molecule_iid"]
+        path_raw = static_features["token_bond_path_length"]
         has_bond = "bond_order" in static_features
-        bond = static_features["bond_order"].long() if has_bond else torch.full_like(path, -1)
+        static_inputs = [index_group_raw, molecule_raw, path_raw]
+        if has_bond:
+            static_inputs.append(static_features["bond_order"])
+        optional_scalar_keys = ["bond_mask", "is_aromatic", "canonical_polymer_ordering"]
+        if not legacy:
+            optional_scalar_keys.extend((NA_SS_PAIR, NA_SS_PAIR_MASK))
+            if "molecule_entity_id" in static_features:
+                static_inputs.append(static_features["molecule_entity_id"])
+        for key in optional_scalar_keys:
+            if key in static_features:
+                static_inputs.append(static_features[key])
+
+        # When every design in the batch shares static target features, store and read a single [1, N, N, *] copy.
+        shared = batch > 1 and _batch_uniform(static_inputs)
+        feature_batch = 1 if shared else batch
+
+        def take(tensor: torch.Tensor) -> torch.Tensor:
+            return tensor[:1] if shared else tensor
+
+        zeros = torch.zeros((feature_batch, tokens, tokens), device=padding_mask.device)
+        index_group = take(index_group_raw).long()
+        molecule = take(molecule_raw).long()
+        path = take(path_raw).long().clamp(max=paths - 1)
+        bond = take(static_features["bond_order"]).long() if has_bond else torch.full_like(path, -1)
         # One host read for the class ranges the one-hot encoding requires.
         if not bool(((bond >= 0 if has_bond else bond == -1) & (bond < orders) & (path >= 0)).all()):
             raise ValueError(f"bond_order must lie in [0, {orders}) and token_bond_path_length must be non-negative")
@@ -983,18 +1012,26 @@ class RFProteinaRepresentationBuilder(nn.Module):
         def same(ids: torch.Tensor) -> torch.Tensor:
             return ids.unsqueeze(-1) == ids.unsqueeze(-2)
 
+        def scalar(key: str) -> torch.Tensor:
+            return take(static_features[key]) if key in static_features else zeros
+
         # The scalar channels by their projection column, which also orders them.
         channels = {
-            start: static_features.get("bond_mask", zeros),
-            after_bond: static_features.get("is_aromatic", zeros),
+            start: scalar("bond_mask"),
+            after_bond: scalar("is_aromatic"),
             after_bond + 1: same(index_group),
             after_bond + 2: same(molecule),
-            tail: static_features.get("canonical_polymer_ordering", zeros),
+            tail: scalar("canonical_polymer_ordering"),
         }
         if not legacy:
-            channels[after_bond + 3] = same(static_features.get("molecule_entity_id", molecule).long())
-            channels[tail + 1] = static_features.get(NA_SS_PAIR, zeros)
-            channels[tail + 2] = static_features.get(NA_SS_PAIR_MASK, zeros)
+            entity = (
+                take(static_features["molecule_entity_id"]).long()
+                if "molecule_entity_id" in static_features
+                else molecule
+            )
+            channels[after_bond + 3] = same(entity)
+            channels[tail + 1] = scalar(NA_SS_PAIR)
+            channels[tail + 2] = scalar(NA_SS_PAIR_MASK)
         scalar_rows = sorted(channels)
         norm = self.pair_norm
         return _PairFeatures(

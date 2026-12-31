@@ -1748,8 +1748,8 @@ def test_pair_track_reads_strided_feature_views() -> None:
     builder = model.representation_builder
 
     def strided(t: torch.Tensor) -> torch.Tensor:
-        # The same values, stored with the first two axes swapped.
-        return t.transpose(0, 1).contiguous().transpose(0, 1)
+        # The same values, stored with the last two axes swapped (non-contiguous even when dim 0 has size 1).
+        return t.transpose(-2, -1).contiguous().transpose(-2, -1)
 
     with torch.inference_mode():
         parts = builder.prepare(static, mask)

@@ -61,7 +61,18 @@ def _distance_bin(coords_ptr, row, b, j, tokens, in_range, edges_ptr, EDGES: tl.
     return tl.sum((edges[None, :] < distance[:, None]).to(tl.int32), 1)
 
 
-@triton.jit(do_not_specialize=["tokens", "padded", "norm_eps", "adaln_eps", "self_conditioned", "second"])
+@triton.jit(
+    do_not_specialize=[
+        "tokens",
+        "padded",
+        "classes_batch_stride",
+        "scalars_batch_stride",
+        "norm_eps",
+        "adaln_eps",
+        "self_conditioned",
+        "second",
+    ]
+)
 def rfd4_pair_init_kernel(
     coords_ptr,
     classes_ptr,
@@ -83,6 +94,8 @@ def rfd4_pair_init_kernel(
     out2_ptr,
     tokens,
     padded,
+    classes_batch_stride,
+    scalars_batch_stride,
     norm_eps,
     adaln_eps,
     self_conditioned,
@@ -100,7 +113,8 @@ def rfd4_pair_init_kernel(
 
     Pairs with a token at or past ``tokens`` are padding and get zeros. A nonzero ``self_conditioned`` adds the
     self-conditioning distance bin, and a nonzero ``second`` writes the pairs to ``out2_ptr`` as well; otherwise
-    those pointers are not read.
+    those pointers are not read. ``classes_batch_stride`` and ``scalars_batch_stride`` are either ``0`` (batch-0
+    broadcast) or ``tokens * tokens`` (per-design static pair inputs).
     """
     out_row = tl.program_id(0).to(tl.int64)
     b = out_row // padded
@@ -109,8 +123,11 @@ def rfd4_pair_init_kernel(
     stored = j < padded
     in_range = (j < tokens) & (i < tokens)
     # Row i of the unpadded inputs; a padding row reads the last real one and keeps none of it.
-    row = b * tokens + tl.minimum(i, tokens - 1)
-    pair = row * tokens + j
+    row_i = tl.minimum(i, tokens - 1)
+    row = b * tokens + row_i
+    pair_local = row_i * tokens + j
+    class_pair = b * classes_batch_stride + pair_local
+    scalar_pair = b * scalars_batch_stride + pair_local
     channel = tl.arange(0, BLOCK_C)
     channels = channel < C
     live = in_range[:, None] & channels[None, :]
@@ -121,12 +138,12 @@ def rfd4_pair_init_kernel(
         self_bin = _distance_bin(self_coords_ptr, row, b, j, tokens, in_range, edges_ptr, EDGES, BLOCK_EDGES)
         active = tl.load(self_active_ptr + b)
         v += active * tl.load(w_self_ptr + self_bin[:, None] * C + channel[None, :], live, 0.0)
-    bond = tl.load(classes_ptr + pair * 2, in_range, -1)
+    bond = tl.load(classes_ptr + class_pair * 2, in_range, -1)
     v += tl.load(w_bond_ptr + bond[:, None] * C + channel[None, :], live & (bond >= 0)[:, None], 0.0)
-    path = tl.load(classes_ptr + pair * 2 + 1, in_range, 0)
+    path = tl.load(classes_ptr + class_pair * 2 + 1, in_range, 0)
     v += tl.load(w_path_ptr + path[:, None] * C + channel[None, :], live, 0.0)
     for s in tl.static_range(SCALARS):
-        value = tl.load(scalars_ptr + pair * SCALARS + s, in_range, 0.0)
+        value = tl.load(scalars_ptr + scalar_pair * SCALARS + s, in_range, 0.0)
         v += value[:, None] * tl.load(w_scalar_ptr + s * C + channel, channels, 0.0)[None, :]
 
     if BF16_PROJECTION:
@@ -156,6 +173,15 @@ def rfd4_pair_init_kernel(
         tl.store(out2_ptr + offsets, out, store)
 
 
+def _prepare_static_pair(tensor: torch.Tensor, batch: int, tokens: int, name: str) -> tuple[torch.Tensor, int]:
+    """Validate a static pair input and preserve batch-0 broadcast without materializing ``B`` copies."""
+    if tensor.ndim != 4 or tensor.shape[0] not in (1, batch) or tensor.shape[1:3] != (tokens, tokens):
+        raise ValueError(f"{name} must have shape (1 or {batch}, {tokens}, {tokens}, C), got {tuple(tensor.shape)}")
+    if tensor.shape[0] > 1 and tensor.stride(0) == 0:
+        tensor = tensor[:1]
+    return tensor.contiguous(), (0 if tensor.shape[0] == 1 else tokens * tokens)
+
+
 def rfd4_pair_init(
     coordinates: torch.Tensor,
     classes: torch.Tensor,
@@ -179,8 +205,9 @@ def rfd4_pair_init(
 
     Args:
         coordinates: FP32 ``[B, N, 3]`` noisy backbone coordinates.
-        classes: int32 ``[B, N, N, 2]`` bond-order class (``-1`` for none) and bond-path bin per pair.
-        scalars: FP32 ``[B, N, N, S]`` scalar pair channels.
+        classes: int32 ``[B, N, N, 2]`` or broadcast ``[1, N, N, 2]`` bond-order class (``-1`` for none) and
+            bond-path bin per pair.
+        scalars: FP32 ``[B, N, N, S]`` or broadcast ``[1, N, N, S]`` scalar pair channels.
         padding_mask: ``[B, N]`` mask of real tokens; pairs with a padding token are written as zeros.
         edges: FP32 ``[K - 1]`` sorted distance-bin edges, binned as ``torch.bucketize`` does.
         weights: FP32 projection rows ``[K, C]`` per distance bin, ``[num_bond_orders, C]`` per bond order,
@@ -210,6 +237,12 @@ def rfd4_pair_init(
     # The kernel indexes every tensor operand as a dense array.
     w_dist, w_bond, w_path, w_scalar = (weight.contiguous() for weight in weights)
     channels = w_dist.shape[1]
+    classes, classes_batch_stride = _prepare_static_pair(classes, batch, tokens, "classes")
+    if classes.shape[-1] != 2:
+        raise ValueError(f"classes must have 2 channels, got {classes.shape[-1]}")
+    scalars, scalars_batch_stride = _prepare_static_pair(scalars, batch, tokens, "scalars")
+    if scalars.shape[-1] != w_scalar.shape[0]:
+        raise ValueError(f"scalars has {scalars.shape[-1]} channels, expected {w_scalar.shape[0]}")
     if out is None:
         # One new tensor, which both output pointers name and the kernel stores once.
         out = (torch.empty((batch, tokens, tokens, channels), device=coordinates.device, dtype=out_dtype),) * 2
@@ -227,8 +260,8 @@ def rfd4_pair_init(
     self_coords, self_active, w_self = (coordinates, edges, w_dist) if self_conditioning is None else self_conditioning
     rfd4_pair_init_kernel[(batch * padded, triton.cdiv(padded, _BLOCK_PAIRS))](
         coordinates.contiguous(),
-        classes.contiguous(),
-        scalars.contiguous(),
+        classes,
+        scalars,
         padding_mask.contiguous(),
         edges.contiguous(),
         w_dist,
@@ -246,6 +279,8 @@ def rfd4_pair_init(
         second,
         tokens,
         padded,
+        classes_batch_stride,
+        scalars_batch_stride,
         norm_eps,
         adaln_eps,
         int(self_conditioning is not None),
